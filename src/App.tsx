@@ -24,7 +24,7 @@ import ChatPanel from "./components/ChatPanel";
 import MusicPanel from "./components/MusicPanel";
 import SettingsPanel from "./components/SettingsPanel";
 import ChatOverlayWindow from "./components/ChatOverlayWindow";
-import type { ChatConfig, ChatMessage, ChatOverlayState, FlightCheckStatus } from "./types";
+import type { ChatConfig, ChatMessage, ChatOverlayState, FlightCheckStatus, UpdateCheckResult } from "./types";
 import {
   isDirectMentionOrSuperChat,
   playHeadphoneChime,
@@ -46,6 +46,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<Tab>("mic");
   const [flight, setFlight] = useState<FlightCheckStatus | null>(null);
   const [webOverlay, setWebOverlay] = useState<ChatOverlayState | null>(null);
+  const [updateAvailableTag, setUpdateAvailableTag] = useState<string | null>(null);
   const chatCfgRef = useRef<ChatConfig | null>(null);
   const lastChimeRef = useRef<number>(0);
   const lastAnyChatMsgRef = useRef<number>(0);
@@ -83,6 +84,13 @@ export default function App() {
         })
         .catch(() => {});
     }
+    invoke<UpdateCheckResult>("check_for_updates")
+      .then((res) => {
+        if (!cancelled && res.update_available && res.latest) {
+          setUpdateAvailableTag(res.latest.tag_name);
+        }
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
       clearInterval(timer);
@@ -177,8 +185,18 @@ export default function App() {
                 }`}
               >
                 <Icon className={`w-4 h-4 ${active ? "text-indigo-400" : ""}`} />
-                <div>
-                  <div className="text-xs font-bold">{t.label}</div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-xs font-bold flex items-center justify-between gap-2">
+                    <span>{t.label}</span>
+                    {t.id === "settings" && updateAvailableTag && (
+                      <span
+                        className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-[9px] font-bold text-emerald-300"
+                        title={`Update available: ${updateAvailableTag}`}
+                      >
+                        Update
+                      </span>
+                    )}
+                  </div>
                   <div className="text-[10px] text-zinc-500">{t.sub}</div>
                 </div>
               </button>

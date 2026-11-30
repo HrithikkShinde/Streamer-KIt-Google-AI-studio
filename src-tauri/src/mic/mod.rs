@@ -18,6 +18,19 @@ const DSP_SAMPLE_RATE: f32 = 48000.0;
 const LOOKAHEAD_SAMPLES: usize = 96; // 2.0 ms @ 48 kHz (tight ultra-low latency!)
 const LIMITER_LOOKAHEAD: usize = 48; // 1.0 ms @ 48 kHz
 
+#[cfg(windows)]
+fn boost_realtime_audio_thread() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+#[cfg(not(windows))]
+fn boost_realtime_audio_thread() {}
+
 static SHARED_HUSH: Lazy<Option<Arc<Hush>>> = Lazy::new(|| Hush::new().ok().map(Arc::new));
 
 fn default_ai_engine() -> String {
@@ -693,7 +706,9 @@ impl MicDspProcessor {
         let mut raw_prim = raw_vad;
         let mut raw_hush_lsnr = if raw_vad > 0.55 { 10.0 } else { -12.0 };
 
-        if let Some(ref mut hush) = self.hush_stream {
+        let run_hush = ai_on || cfg.noise_gate.speech_only;
+        if run_hush {
+            if let Some(ref mut hush) = self.hush_stream {
             let mut in_16k = [0.0_f32; 160];
             let mut out_16k = [0.0_f32; 160];
             let mut in_sq = 0.0_f32;
@@ -723,6 +738,7 @@ impl MicDspProcessor {
             };
             let snr_norm = ((raw_hush_lsnr + 8.0) / 22.0).clamp(0.0, 1.0);
             raw_prim = (retention * 0.65 + snr_norm * 0.35).clamp(0.0, 1.0);
+            }
         }
 
         // --- STAGE 1B: Pristine Single-STFT 48kHz DeepFilterNet3 Audio Path ---
@@ -1116,8 +1132,8 @@ impl LinearResampler {
 }
 
 /// Smooth bidirectional clock-drift compensation for the decoupled WASAPI output ring buffer.
-/// Prevents BOTH overflow latency buildup (mic crystal faster than cable) AND periodic rhythmic
-/// underrun "tap tap tap" clicks (virtual cable clock faster than USB mic crystal).
+/// Keeps latency tightly bounded (~25ms low-lat / ~40ms safe) and prevents BOTH latency drift
+/// buildup AND periodic rhythmic underrun clicks.
 fn push_with_drift_compensation(
     q: &mut VecDeque<f32>,
     out_final: &[f32],
@@ -1125,17 +1141,21 @@ fn push_with_drift_compensation(
     low_lat: bool,
 ) {
     let target_len = if low_lat {
-        (out_sr / 25).max(1920) // ~40 ms steady cushion
+        (out_sr / 40).max(1200) // ~25 ms steady cushion @ 48 kHz
     } else {
-        (out_sr / 16).max(2880) // ~60 ms steady cushion
+        (out_sr / 25).max(1920) // ~40 ms steady cushion @ 48 kHz
     };
-    let low_water_len = target_len / 2; // ~20 ms / 30 ms
-    let soft_drift_len = target_len + target_len / 2; // ~60 ms / 90 ms
-    let hard_cap_len = target_len * 3; // ~120 ms / 180 ms
+    let low_water_len = if low_lat {
+        (out_sr * 15 / 1000).max(720) // ~15 ms safety floor
+    } else {
+        (out_sr * 22 / 1000).max(1056) // ~22 ms safety floor
+    };
+    let soft_drift_len = target_len + (out_sr / 100).max(480); // +10 ms above target
+    let hard_cap_len = target_len + (out_sr * 35 / 1000).max(1680); // ~60 ms / ~75 ms strict ceiling
 
     if q.len() > soft_drift_len && out_final.len() >= 120 {
-        // Output ring drifting slightly high: smoothly shrink frame by 2 samples (~0.4%)
-        let target_n = out_final.len() - 2;
+        // Output ring drifting high: smoothly shrink frame by 4 samples (~0.8%, inaudible pitch shift)
+        let target_n = out_final.len().saturating_sub(4).max(1);
         let last_idx = out_final.len() - 1;
         for k in 0..target_n {
             let pos = (k as f64) * (last_idx as f64) / ((target_n - 1).max(1) as f64);
@@ -1145,8 +1165,8 @@ fn push_with_drift_compensation(
             q.push_back(out_final[i0] + (out_final[i1] - out_final[i0]) * frac);
         }
     } else if q.len() < low_water_len && out_final.len() >= 120 {
-        // Output ring drifting slightly low (cable clock faster than mic): smoothly stretch +2 samples
-        let target_n = out_final.len() + 2;
+        // Output ring drifting low (cable clock faster than mic): smoothly stretch +4 samples
+        let target_n = out_final.len() + 4;
         let last_idx = out_final.len() - 1;
         for k in 0..target_n {
             let pos = (k as f64) * (last_idx as f64) / ((target_n - 1).max(1) as f64);
@@ -1165,6 +1185,29 @@ fn push_with_drift_compensation(
             q.pop_front();
         }
     }
+}
+
+/// Trims stale excess input samples if a transient OS/game stall backed up the raw queue,
+/// ensuring live voice latency snaps straight back instead of drifting seconds behind.
+fn trim_stale_input_backlog(q: &mut VecDeque<f32>, in_sr: usize, low_lat: bool) -> usize {
+    let max_fresh = if low_lat {
+        (in_sr * 45 / 1000).max(2160) // 45 ms trigger
+    } else {
+        (in_sr * 70 / 1000).max(3360) // 70 ms trigger
+    };
+    let keep_fresh = if low_lat {
+        (in_sr * 20 / 1000).max(960) // snap down to 20 ms
+    } else {
+        (in_sr * 30 / 1000).max(1440) // snap down to 30 ms
+    };
+    if q.len() > max_fresh {
+        let drop_n = q.len().saturating_sub(keep_fresh);
+        for _ in 0..drop_n {
+            q.pop_front();
+        }
+        return drop_n;
+    }
+    0
 }
 
 /// Click-free underrun handler for WASAPI output callbacks:
@@ -1912,29 +1955,49 @@ impl MicEngine {
             let low_lat_dsp = low_lat_flag.clone();
             let (dsp_ready_tx, dsp_ready_rx) = std::sync::mpsc::channel::<()>();
 
-            // Spawn Dedicated DSP Worker Thread (loads DeepFilterNet3 + Hush BEFORE WASAPI streams start!)
+            // Spawn Dedicated Real-Time DSP Worker Thread (boosted priority + pre-warmed BEFORE WASAPI starts!)
             let dsp_worker = std::thread::spawn(move || {
+                boost_realtime_audio_thread();
                 let mut in_resampler = LinearResampler::new(in_sr, 48000);
                 let mut out_resampler = LinearResampler::new(48000, out_sr);
                 let mut dsp = MicDspProcessor::new();
+
+                // Pre-warm DeepFilterNet3 + Hush + RNNoise with 3 silent frames so startup never stalls!
+                let mut cached_ver = settings_version.load(Ordering::Relaxed);
+                let mut cfg_snapshot = settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let silent_in = [0.0_f32; FRAME_SIZE];
+                let mut silent_out = [0.0_f32; FRAME_SIZE];
+                for _ in 0..3 {
+                    dsp.process_frame(&silent_in, &mut silent_out, &cfg_snapshot, cached_ver);
+                }
+
                 let _ = dsp_ready_tx.send(());
-                let mut accum_48k: VecDeque<f32> = VecDeque::with_capacity(4096);
-                let mut chunk_tmp: Vec<f32> = Vec::with_capacity(2048);
+                let mut accum_48k: VecDeque<f32> = VecDeque::with_capacity(2048);
+                let mut chunk_tmp: Vec<f32> = Vec::with_capacity(1024);
+                let mut buf_48k: Vec<f32> = Vec::with_capacity(1152);
+                let mut out_48k_all: Vec<f32> = Vec::with_capacity(2048);
+                let mut out_final: Vec<f32> = Vec::with_capacity(2176);
 
                 while !stop_worker_dsp.load(Ordering::Relaxed) {
                     chunk_tmp.clear();
+                    let low_lat = low_lat_dsp.load(Ordering::Relaxed);
                     {
                         let (lock, cvar) = &*raw_pair_dsp;
                         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while q.is_empty() && !stop_worker_dsp.load(Ordering::Relaxed) {
                             let (guard, _) = cvar
-                                .wait_timeout(q, std::time::Duration::from_millis(20))
+                                .wait_timeout(q, std::time::Duration::from_millis(12))
                                 .unwrap_or_else(|e| e.into_inner());
                             q = guard;
                         }
+                        // Snap back to live audio if an OS/game stall ever backed up raw input!
+                        let _ = trim_stale_input_backlog(&mut q, in_sr as usize, low_lat);
                         while let Some(s) = q.pop_front() {
                             chunk_tmp.push(s);
-                            if chunk_tmp.len() >= 2048 {
+                            if chunk_tmp.len() >= 960 {
                                 break;
                             }
                         }
@@ -1950,7 +2013,7 @@ impl MicEngine {
                     }
                     in_bits.store((20.0 * (in_peak + 1e-6).log10()).to_bits(), Ordering::Relaxed);
 
-                    let mut buf_48k = Vec::with_capacity(chunk_tmp.len() + 64);
+                    buf_48k.clear();
                     in_resampler.process(&chunk_tmp, &mut buf_48k);
 
                     if recording_test.load(Ordering::Relaxed) {
@@ -1963,15 +2026,26 @@ impl MicEngine {
                         }
                     }
 
-                    accum_48k.extend(buf_48k);
+                    accum_48k.extend(buf_48k.iter().copied());
+                    // Prevent unbounded accumulation inside the 48kHz staging buffer
+                    let max_accum = FRAME_SIZE * 4;
+                    if accum_48k.len() > max_accum {
+                        let drop_n = accum_48k.len() - FRAME_SIZE * 2;
+                        for _ in 0..drop_n {
+                            accum_48k.pop_front();
+                        }
+                    }
 
-                    let cfg_snapshot = settings
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
                     let ver = settings_version.load(Ordering::Relaxed);
+                    if ver != cached_ver {
+                        cfg_snapshot = settings
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        cached_ver = ver;
+                    }
 
-                    let mut out_48k_all = Vec::with_capacity(accum_48k.len());
+                    out_48k_all.clear();
                     let mut out_peak = 0.0_f32;
                     let is_muted = muted_flag.load(Ordering::Relaxed);
 
@@ -2007,28 +2081,26 @@ impl MicEngine {
                         prim_bits.store(dsp.last_primary_prob.to_bits(), Ordering::Relaxed);
                         gate_open.store(dsp.last_gate_open, Ordering::Relaxed);
 
-                        let mut out_final = Vec::with_capacity(out_48k_all.len() + 64);
+                        out_final.clear();
                         out_resampler.process(&out_48k_all, &mut out_final);
 
                         if let Ok(mut q) = out_ring_dsp.lock() {
-                            let low_lat = low_lat_dsp.load(Ordering::Relaxed);
                             push_with_drift_compensation(&mut q, &out_final, out_sr as usize, low_lat);
                         }
                     }
                 }
             });
 
-            // Wait until DeepFilterNet3 + Hush models are fully loaded BEFORE starting WASAPI output,
-            // so the output ring prefill is NEVER drained to 0 during startup initialization!
+            // Wait until DeepFilterNet3 + Hush models are fully loaded & warmed up BEFORE starting WASAPI!
             let _ = dsp_ready_rx.recv();
 
-            // Pre-fill output ring with ~40ms (or ~60ms) of silence matching target steady cushion
+            // Pre-fill output ring with tight ~25ms (or ~40ms) steady cushion
             if let Ok(mut q) = out_ring.lock() {
                 let low_lat = low_lat_flag.load(Ordering::Relaxed);
                 let prefill = if low_lat {
-                    ((out_sr as usize) / 25).clamp(1920, 3840)
+                    ((out_sr as usize) / 40).clamp(1200, 2400)
                 } else {
-                    ((out_sr as usize) / 16).clamp(2880, 5760)
+                    ((out_sr as usize) / 25).clamp(1920, 3840)
                 };
                 q.resize(prefill, 0.0);
             }
@@ -2042,8 +2114,12 @@ impl MicEngine {
                 };
 
             let want_low_lat = low_lat_flag.load(Ordering::Relaxed);
-            // Generous 250ms input slack so raw samples are NEVER dropped before STFT overlap-add!
-            let max_raw_in = ((in_sr as usize) / 4).max(12000);
+            // Tightly bounded raw input cap (65ms low-lat / 95ms safe) so input can NEVER accumulate 1-2s delay!
+            let max_raw_in = if want_low_lat {
+                ((in_sr as usize) * 65 / 1000).max(3120)
+            } else {
+                ((in_sr as usize) * 95 / 1000).max(4560)
+            };
 
             let in_stream = match in_fmt {
                 SampleFormat::F32 => {
@@ -2547,6 +2623,16 @@ mod dsp_probe {
         assert!(
             first_resumed.abs() < 0.05,
             "Underrun exit must ramp smoothly instead of jumping to 0.8 (got {first_resumed})"
+        );
+
+        // Verify stale input backlog trims immediately back to 20ms (never stays 1-2s behind)
+        let mut stale_in: VecDeque<f32> = VecDeque::from(vec![0.1_f32; 48000]); // 1.0s stall
+        let dropped = trim_stale_input_backlog(&mut stale_in, 48000, true);
+        assert!(dropped > 40000, "Must shed stale 1s backlog immediately");
+        assert!(
+            stale_in.len() <= 960,
+            "Fresh input tail must snap back to <=20ms, got {}",
+            stale_in.len()
         );
     }
 }

@@ -9,8 +9,12 @@ import {
   Lock,
   CheckCircle2,
   ExternalLink,
+  Download,
+  RefreshCw,
+  RotateCcw,
+  AlertTriangle,
 } from "lucide-react";
-import type { AppGlobalSettings, HwMicStatus } from "../types";
+import type { AppGlobalSettings, HwMicStatus, ReleaseEntry, UpdateCheckResult } from "../types";
 
 function Toggle({
   checked,
@@ -41,7 +45,43 @@ export default function SettingsPanel() {
   const [hwMic, setHwMic] = useState<HwMicStatus | null>(null);
   const [savedBanner, setSavedBanner] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingTag, setInstallingTag] = useState<string | null>(null);
+  const [confirmRollbackTag, setConfirmRollbackTag] = useState<string | null>(null);
+  const [updateStatusMsg, setUpdateStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const savedTimerRef = useRef<number | null>(null);
+
+  const checkForUpdates = async () => {
+    setCheckingUpdates(true);
+    setUpdateStatusMsg(null);
+    try {
+      const res = await invoke<UpdateCheckResult>("check_for_updates");
+      setUpdateResult(res);
+    } catch (e) {
+      setUpdateStatusMsg({ ok: false, text: String(e) });
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const installVersion = async (release: ReleaseEntry) => {
+    setInstallingTag(release.tag_name);
+    setConfirmRollbackTag(null);
+    setUpdateStatusMsg(null);
+    try {
+      const msg = await invoke<string>("install_release_version", {
+        assetUrl: release.asset_url,
+        assetName: release.asset_name,
+        tagName: release.tag_name,
+      });
+      setUpdateStatusMsg({ ok: true, text: msg });
+    } catch (e) {
+      setUpdateStatusMsg({ ok: false, text: String(e) });
+    } finally {
+      setInstallingTag(null);
+    }
+  };
 
   const refreshAll = async () => {
     const [s, m] = await Promise.all([
@@ -57,6 +97,7 @@ export default function SettingsPanel() {
   useEffect(() => {
     if (!inDesktopRuntime) return;
     refreshAll().catch(() => {});
+    checkForUpdates().catch(() => {});
     const id = setInterval(() => {
       invoke<HwMicStatus>("get_hw_mic_status").then(setHwMic).catch(() => {});
     }, 2000);
@@ -363,6 +404,182 @@ export default function SettingsPanel() {
           </span>
           <ExternalLink className="w-3.5 h-3.5 text-zinc-500 flex-shrink-0" />
         </div>
+      </div>
+
+      {/* SECTION 4: AUTO-UPDATES & VERSION ROLLBACK */}
+      <div className="bg-[#1e222b] border border-white/10 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Download className="w-4 h-4 text-emerald-400 mt-0.5 flex-shrink-0" />
+            <div>
+              <div className="text-sm font-semibold text-zinc-100">
+                App Updates &amp; Version Rollback
+              </div>
+              <div className="text-xs text-zinc-400 mt-0.5">
+                Installed:{" "}
+                <span className="font-mono text-zinc-200">
+                  {updateResult?.current.current_build_tag ?? "v0.1.0"}
+                </span>{" "}
+                — update in one click or roll back to any older release if a new build has bugs.
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={checkingUpdates || installingTag !== null}
+            onClick={() => checkForUpdates()}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#252a34] hover:bg-[#303643] border border-white/10 text-xs font-semibold text-zinc-200 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-indigo-400 ${checkingUpdates ? "animate-spin" : ""}`} />
+            {checkingUpdates ? "Checking..." : "Check for Updates"}
+          </button>
+        </div>
+
+        {updateStatusMsg && (
+          <div
+            className={`px-3.5 py-2.5 rounded-lg border text-xs flex items-center gap-2 ${
+              updateStatusMsg.ok
+                ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-200"
+                : "bg-rose-500/10 border-rose-500/30 text-rose-200"
+            }`}
+          >
+            {updateStatusMsg.ok ? (
+              <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+            )}
+            <span>{updateStatusMsg.text}</span>
+          </div>
+        )}
+
+        {updateResult && updateResult.update_available && updateResult.latest && (
+          <div className="bg-emerald-500/10 border border-emerald-500/35 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold text-emerald-300">
+                New Update Available: {updateResult.latest.name}
+              </div>
+              <div className="text-[11px] text-zinc-300">
+                Tag <span className="font-mono">{updateResult.latest.tag_name}</span> •{" "}
+                {(updateResult.latest.asset_size_bytes / (1024 * 1024)).toFixed(1)} MB
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={installingTag !== null}
+              onClick={() => installVersion(updateResult.latest!)}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white shadow disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {installingTag === updateResult.latest.tag_name ? "Downloading & Installing..." : "Update Now"}
+            </button>
+          </div>
+        )}
+
+        {updateResult && !updateResult.update_available && (
+          <div className="bg-[#151820] border border-white/5 rounded-lg px-3.5 py-2 text-xs text-emerald-300 flex items-center gap-2">
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            You are running the latest available release.
+          </div>
+        )}
+
+        {updateResult && updateResult.releases.length > 0 && (
+          <div className="space-y-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+              <RotateCcw className="w-3.5 h-3.5" />
+              Available Versions &amp; Rollback History
+            </div>
+            <div className="bg-[#151820] border border-white/10 rounded-lg divide-y divide-white/5 max-h-60 overflow-y-auto">
+              {updateResult.releases.map((rel) => {
+                const isBusy = installingTag === rel.tag_name;
+                const isConfirming = confirmRollbackTag === rel.tag_name;
+                const dateLabel = rel.published_at
+                  ? new Date(rel.published_at).toLocaleDateString(undefined, {
+                      month: "short",
+                      day: "numeric",
+                      year: "numeric",
+                    })
+                  : "";
+                return (
+                  <div
+                    key={rel.tag_name}
+                    className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-zinc-100 truncate">{rel.name}</span>
+                        {rel.is_current && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/35 text-[10px] font-bold text-indigo-200">
+                            Installed
+                          </span>
+                        )}
+                        {rel.is_newer && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/35 text-[10px] font-bold text-emerald-200">
+                            Newer
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-zinc-500 font-mono">
+                        {rel.tag_name} • {(rel.asset_size_bytes / (1024 * 1024)).toFixed(1)} MB
+                        {dateLabel ? ` • ${dateLabel}` : ""}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {rel.is_current ? (
+                        <button
+                          type="button"
+                          disabled={installingTag !== null}
+                          onClick={() => installVersion(rel)}
+                          className="px-2.5 py-1 rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-semibold text-zinc-300 disabled:opacity-50"
+                        >
+                          {isBusy ? "Installing..." : "Reinstall"}
+                        </button>
+                      ) : rel.is_newer ? (
+                        <button
+                          type="button"
+                          disabled={installingTag !== null}
+                          onClick={() => installVersion(rel)}
+                          className="px-2.5 py-1 rounded-md bg-emerald-600/80 hover:bg-emerald-500 text-[11px] font-bold text-white disabled:opacity-50"
+                        >
+                          {isBusy ? "Downloading..." : "Install Update"}
+                        </button>
+                      ) : isConfirming ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={installingTag !== null}
+                            onClick={() => installVersion(rel)}
+                            className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-500 text-[11px] font-bold text-white disabled:opacity-50"
+                          >
+                            {isBusy ? "Rolling Back..." : "Confirm Rollback"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRollbackTag(null)}
+                            className="px-2 py-1 rounded-md bg-white/5 hover:bg-white/10 text-[11px] text-zinc-400"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={installingTag !== null}
+                          onClick={() => setConfirmRollbackTag(rel.tag_name)}
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-[11px] font-semibold text-amber-200 disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Roll Back
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

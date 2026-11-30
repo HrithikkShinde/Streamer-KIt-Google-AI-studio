@@ -278,3 +278,32 @@ export interface HwMicStatus {
   locked: boolean;
   target_pct: number;
 }
+
+export interface AppVersionInfo {
+  current_version: string;
+  current_build_tag: string;
+  current_build_number: number | null;
+  repo_slug: string;
+}
+
+export interface ReleaseEntry {
+  tag_name: string;
+  name: string;
+  published_at: string;
+  notes: string;
+  asset_name: string;
+  asset_url: string;
+  asset_size_bytes: number;
+  build_number: number | null;
+  is_current: boolean;
+  is_newer: boolean;
+  is_older: boolean;
+}
+
+export interface UpdateCheckResult {
+  current: AppVersionInfo;
+  update_available: boolean;
+  latest: ReleaseEntry | null;
+  releases: ReleaseEntry[];
+  checked_at: string;
+}

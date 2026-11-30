@@ -637,8 +637,16 @@ export default function MicPanel() {
           <select
             value={selectedInput}
             onChange={(e) => {
-              setSelectedInput(e.target.value);
-              persistPrefs(e.target.value, selectedOutput, autoStartMic, favorites);
+              const nextIn = e.target.value;
+              setSelectedInput(nextIn);
+              persistPrefs(nextIn, selectedOutput, autoStartMic, favorites);
+              if (meters.running) {
+                setError(null);
+                invoke("start_mic_engine", {
+                  inputDevice: nextIn || null,
+                  outputDevice: selectedOutput === "None (Metering Only)" ? null : selectedOutput,
+                }).catch((err) => setError(String(err)));
+              }
             }}
             className="bg-[#14171d] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-zinc-200 max-w-[200px]"
           >
@@ -651,8 +659,16 @@ export default function MicPanel() {
           <select
             value={selectedOutput}
             onChange={(e) => {
-              setSelectedOutput(e.target.value);
-              persistPrefs(selectedInput, e.target.value, autoStartMic, favorites);
+              const nextOut = e.target.value;
+              setSelectedOutput(nextOut);
+              persistPrefs(selectedInput, nextOut, autoStartMic, favorites);
+              if (meters.running) {
+                setError(null);
+                invoke("start_mic_engine", {
+                  inputDevice: selectedInput || null,
+                  outputDevice: nextOut === "None (Metering Only)" ? null : nextOut,
+                }).catch((err) => setError(String(err)));
+              }
             }}
             className="bg-[#14171d] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-zinc-200 max-w-[215px]"
           >

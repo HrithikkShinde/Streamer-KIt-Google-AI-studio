@@ -20,6 +20,8 @@ WizardStyle=modern
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=force
+RestartApplications=yes
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
 [Languages]

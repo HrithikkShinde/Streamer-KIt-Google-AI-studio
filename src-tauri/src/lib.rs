@@ -4,6 +4,7 @@ mod mic;
 mod router;
 mod server;
 mod settings;
+mod updater;
 
 use chat::{ChatAggregator, ChatConfig, ChatMessage, ChatOverlayState, ChatStatus};
 use chrono::Utc;
@@ -25,6 +26,10 @@ use settings::{
     get_or_set_physical_mic_volume, AppGlobalSettings, AppSettingsManager, HwMicStatus,
 };
 use std::sync::Arc;
+use updater::{
+    check_github_releases, current_version_info, download_and_launch_installer, AppVersionInfo,
+    UpdateCheckResult,
+};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -83,6 +88,35 @@ fn update_app_settings(
     }
 
     saved
+}
+
+#[tauri::command]
+fn get_app_version_info() -> AppVersionInfo {
+    current_version_info()
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    check_github_releases().await
+}
+
+#[tauri::command]
+async fn install_release_version(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asset_url: String,
+    asset_name: String,
+    tag_name: String,
+) -> Result<String, String> {
+    let msg = download_and_launch_installer(&asset_url, &asset_name, &tag_name).await?;
+    // Cleanly release mic streams & exit so Inno Setup replaces StreamerKit.exe immediately
+    state.mic.stop();
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(650));
+        app_handle.exit(0);
+    });
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -1352,6 +1386,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_app_settings,
             update_app_settings,
+            get_app_version_info,
+            check_for_updates,
+            install_release_version,
             get_hw_mic_status,
             set_hw_mic_volume,
             hide_main_to_tray,

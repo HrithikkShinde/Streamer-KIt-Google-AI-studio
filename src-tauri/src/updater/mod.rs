@@ -1,0 +1,437 @@
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub const REPO_SLUG: &str = "HrithikkShinde/Streamer-KIt-Google-AI-studio";
+const RELEASES_API_URL: &str =
+    "https://api.github.com/repos/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases?per_page=15";
+const ALLOWED_DOWNLOAD_PREFIX: &str =
+    "https://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/";
+const MIN_INSTALLER_BYTES: u64 = 1_000_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppVersionInfo {
+    pub current_version: String,
+    pub current_build_tag: String,
+    pub current_build_number: Option<u64>,
+    pub repo_slug: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseEntry {
+    pub tag_name: String,
+    pub name: String,
+    pub published_at: String,
+    pub notes: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub asset_size_bytes: u64,
+    pub build_number: Option<u64>,
+    pub is_current: bool,
+    pub is_newer: bool,
+    pub is_older: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub current: AppVersionInfo,
+    pub update_available: bool,
+    pub latest: Option<ReleaseEntry>,
+    pub releases: Vec<ReleaseEntry>,
+    pub checked_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    name: Option<String>,
+    body: Option<String>,
+    draft: bool,
+    published_at: Option<String>,
+    assets: Vec<GitHubAsset>,
+}
+
+pub fn current_version_info() -> AppVersionInfo {
+    let ver = env!("CARGO_PKG_VERSION").to_string();
+    let tag = option_env!("STREAMER_KIT_BUILD_TAG")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("v{ver}-local"));
+    let build_num = option_env!("STREAMER_KIT_BUILD_NUM")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| parse_build_number(&tag));
+    AppVersionInfo {
+        current_version: ver,
+        current_build_tag: tag,
+        current_build_number: build_num,
+        repo_slug: REPO_SLUG.to_string(),
+    }
+}
+
+pub fn parse_build_number(tag: &str) -> Option<u64> {
+    let low = tag.trim().to_ascii_lowercase();
+    if let Some(idx) = low.rfind("build.") {
+        let digits: String = low[idx + 6..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            return digits.parse::<u64>().ok();
+        }
+    }
+    if let Some(idx) = low.rfind("build-") {
+        let digits: String = low[idx + 6..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            return digits.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+pub fn parse_semver_tuple(tag: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Returns `Some(Ordering)` comparing candidate release against current running app.
+pub fn compare_release_to_current(
+    candidate_tag: &str,
+    candidate_build: Option<u64>,
+    current: &AppVersionInfo,
+) -> std::cmp::Ordering {
+    if candidate_tag.eq_ignore_ascii_case(&current.current_build_tag) {
+        return std::cmp::Ordering::Equal;
+    }
+    let cand_sv = parse_semver_tuple(candidate_tag);
+    let cur_sv = parse_semver_tuple(&current.current_version);
+    if let (Some(cs), Some(rs)) = (cand_sv, cur_sv) {
+        if cs != rs {
+            return cs.cmp(&rs);
+        }
+    }
+    if let (Some(cb), Some(rb)) = (candidate_build, current.current_build_number) {
+        return cb.cmp(&rb);
+    }
+    if candidate_build.is_some() && current.current_build_number.is_none() {
+        // Local dev/unnumbered build vs CI numbered build: treat numbered release as newer unless tags match
+        return std::cmp::Ordering::Greater;
+    }
+    std::cmp::Ordering::Less
+}
+
+pub fn is_valid_installer_filename(name: &str) -> bool {
+    let n = name.trim();
+    if n.len() < 12 || n.len() > 120 {
+        return false;
+    }
+    if n.contains('/') || n.contains('\\') || n.contains("..") {
+        return false;
+    }
+    let low = n.to_ascii_lowercase();
+    if !low.starts_with("streamerkit-setup-") || !low.ends_with(".exe") {
+        return false;
+    }
+    n.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+pub fn is_trusted_release_download_url(url: &str) -> bool {
+    let u = url.trim();
+    if !u.starts_with(ALLOWED_DOWNLOAD_PREFIX) {
+        return false;
+    }
+    if u.contains('@') || u.contains("..") || u.contains('?') || u.contains('#') {
+        return false;
+    }
+    let rest = &u[ALLOWED_DOWNLOAD_PREFIX.len()..];
+    let Some(last_slash) = rest.rfind('/') else {
+        return false;
+    };
+    let tag_part = &rest[..last_slash];
+    let file_part = &rest[last_slash + 1..];
+    if tag_part.is_empty() || tag_part.contains('/') {
+        return false;
+    }
+    is_valid_installer_filename(file_part)
+}
+
+fn is_trusted_redirect_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "github.com"
+        || h == "objects.githubusercontent.com"
+        || h == "release-assets.githubusercontent.com"
+        || h == "github-releases.githubusercontent.com"
+}
+
+pub async fn check_github_releases() -> Result<UpdateCheckResult, String> {
+    let current = current_version_info();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent(format!("StreamerKit/{}", current.current_version))
+        .build()
+        .map_err(|e| format!("Failed to initialize update HTTP client: {e}"))?;
+
+    let resp = client
+        .get(RELEASES_API_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach GitHub Releases: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub Releases returned HTTP {}", resp.status()));
+    }
+
+    let raw_releases: Vec<GitHubRelease> = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse GitHub Releases response: {e}"))?;
+
+    let mut releases: Vec<ReleaseEntry> = Vec::new();
+    for rel in raw_releases {
+        if rel.draft {
+            continue;
+        }
+        let installer_asset = rel.assets.into_iter().find(|a| {
+            is_valid_installer_filename(&a.name)
+                && is_trusted_release_download_url(&a.browser_download_url)
+        });
+        let Some(asset) = installer_asset else {
+            continue;
+        };
+
+        let build_number = parse_build_number(&rel.tag_name);
+        let ord = compare_release_to_current(&rel.tag_name, build_number, &current);
+        let is_current = ord == std::cmp::Ordering::Equal;
+        let is_newer = ord == std::cmp::Ordering::Greater;
+        let is_older = ord == std::cmp::Ordering::Less;
+
+        let display_name = rel
+            .name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| rel.tag_name.clone());
+
+        releases.push(ReleaseEntry {
+            tag_name: rel.tag_name,
+            name: display_name,
+            published_at: rel.published_at.unwrap_or_default(),
+            notes: rel.body.unwrap_or_default().trim().to_string(),
+            asset_name: asset.name,
+            asset_url: asset.browser_download_url,
+            asset_size_bytes: asset.size,
+            build_number,
+            is_current,
+            is_newer,
+            is_older,
+        });
+    }
+
+    // Sort newest build first (highest build number or newest publish date)
+    releases.sort_by(|a, b| {
+        b.build_number
+            .cmp(&a.build_number)
+            .then_with(|| b.published_at.cmp(&a.published_at))
+    });
+
+    let latest = releases.first().cloned();
+    let update_available = latest.as_ref().map(|r| r.is_newer).unwrap_or(false);
+
+    Ok(UpdateCheckResult {
+        current,
+        update_available,
+        latest,
+        releases,
+        checked_at: Utc::now().to_rfc3339(),
+    })
+}
+
+pub async fn download_and_launch_installer(
+    asset_url: &str,
+    asset_name: &str,
+    tag_name: &str,
+) -> Result<String, String> {
+    if !is_valid_installer_filename(asset_name) {
+        return Err("Refused update: invalid installer filename.".into());
+    }
+    if !is_trusted_release_download_url(asset_url) {
+        return Err("Refused update: untrusted release download URL.".into());
+    }
+
+    let safe_tag: String = tag_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(40)
+        .collect();
+    let unique_name = if safe_tag.is_empty() {
+        asset_name.to_string()
+    } else {
+        format!("StreamerKit-Setup-{safe_tag}.exe")
+    };
+
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while downloading update");
+        }
+        let url = attempt.url();
+        let is_https = url.scheme() == "https";
+        let trusted = url
+            .host_str()
+            .map(is_trusted_redirect_host)
+            .unwrap_or(false);
+        if is_https && trusted {
+            attempt.follow()
+        } else {
+            attempt.error("Blocked redirect to untrusted host")
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(policy)
+        .timeout(Duration::from_secs(180))
+        .user_agent(format!("StreamerKit/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Failed to create download client: {e}"))?;
+
+    let resp = client
+        .get(asset_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download installer: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Installer download failed with HTTP {}",
+            resp.status()
+        ));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Interrupted while reading installer bytes: {e}"))?;
+
+    if (bytes.len() as u64) < MIN_INSTALLER_BYTES {
+        return Err(format!(
+            "Downloaded installer looks incomplete ({} bytes).",
+            bytes.len()
+        ));
+    }
+    if bytes.len() < 2 || bytes[0] != b'M' || bytes[1] != b'Z' {
+        return Err("Downloaded file is not a valid Windows executable.".into());
+    }
+
+    let update_dir = std::env::temp_dir().join("StreamerKitUpdates");
+    std::fs::create_dir_all(&update_dir)
+        .map_err(|e| format!("Could not prepare update folder: {e}"))?;
+
+    let final_path: PathBuf = update_dir.join(&unique_name);
+    let part_path: PathBuf = update_dir.join(format!("{unique_name}.part"));
+
+    std::fs::write(&part_path, &bytes)
+        .map_err(|e| format!("Could not save installer to disk: {e}"))?;
+    if final_path.exists() {
+        let _ = std::fs::remove_file(&final_path);
+    }
+    std::fs::rename(&part_path, &final_path)
+        .map_err(|e| format!("Could not finalize downloaded installer: {e}"))?;
+
+    #[cfg(windows)]
+    {
+        use std::process::Command;
+        Command::new(&final_path)
+            .args([
+                "/SP-",
+                "/SILENT",
+                "/CLOSEAPPLICATIONS",
+                "/RESTARTAPPLICATIONS",
+                "/MERGETASKS=!installstreamcable",
+            ])
+            .spawn()
+            .map_err(|e| format!("Failed to launch installer: {e}"))?;
+        Ok(format!(
+            "Installer for {tag_name} launched — Streamer Kit will update and relaunch automatically."
+        ))
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(format!(
+            "Downloaded installer to {} (Windows required to execute).",
+            final_path.display()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_trusted_urls_and_rejects_spoofing() {
+        assert!(is_trusted_release_download_url(
+            "https://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/v0.1.0-build.7/StreamerKit-Setup-0.1.0.exe"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "http://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/v0.1.0-build.7/StreamerKit-Setup-0.1.0.exe"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "https://evil.example/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/v1/StreamerKit-Setup-0.1.0.exe"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "https://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/v1/../../evil.exe"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "https://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/v1/not-streamer-kit.exe"
+        ));
+    }
+
+    #[test]
+    fn validates_installer_filenames() {
+        assert!(is_valid_installer_filename("StreamerKit-Setup-0.1.0.exe"));
+        assert!(!is_valid_installer_filename("../StreamerKit-Setup-0.1.0.exe"));
+        assert!(!is_valid_installer_filename("StreamerKit-Setup-0.1.0.bat"));
+        assert!(!is_valid_installer_filename("StreamerKit.exe"));
+    }
+
+    #[test]
+    fn parses_and_compares_build_numbers_for_update_and_rollback() {
+        assert_eq!(parse_build_number("v0.1.0-build.12"), Some(12));
+        assert_eq!(parse_build_number("v0.2.0-build-3"), Some(3));
+        assert_eq!(parse_build_number("latest-build"), None);
+
+        let cur = AppVersionInfo {
+            current_version: "0.1.0".into(),
+            current_build_tag: "v0.1.0-build.5".into(),
+            current_build_number: Some(5),
+            repo_slug: REPO_SLUG.into(),
+        };
+        assert_eq!(
+            compare_release_to_current("v0.1.0-build.6", Some(6), &cur),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_release_to_current("v0.1.0-build.5", Some(5), &cur),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            compare_release_to_current("v0.1.0-build.4", Some(4), &cur),
+            std::cmp::Ordering::Less
+        );
+    }
+}

@@ -850,15 +850,19 @@ impl AudioRouter {
         });
 
         std::thread::spawn(move || {
-            // Request 1 ms Windows multimedia timer resolution so 10 ms mixer sleeps don't stretch to 15.6 ms!
+            // Request 1 ms Windows multimedia timer resolution + HIGHEST audio thread priority
             #[cfg(windows)]
             {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                };
                 #[link(name = "winmm")]
                 extern "system" {
                     fn timeBeginPeriod(uPeriod: u32) -> u32;
                 }
                 unsafe {
                     let _ = timeBeginPeriod(1);
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 }
             }
             const HOP: usize = 480; // 10.0 ms @ 48 kHz

@@ -2,6 +2,7 @@ import type { InvokeArgs } from "@tauri-apps/api/core";
 import type { Event, EventCallback, UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppGlobalSettings,
+  AppVersionInfo,
   AudioDeviceInfo,
   AvailableAppInfo,
   ChatConfig,
@@ -17,10 +18,12 @@ import type {
   NowPlayingInfo,
   OutputCableOption,
   PersistedMicProfile,
+  ReleaseEntry,
   RouterMeterSnapshot,
   RouterState,
   SonarMicPreset,
   StripConfig,
+  UpdateCheckResult,
 } from "../types";
 
 const STORAGE_KEY_MIC = "streamer_kit_web_mic_v1";
@@ -1596,6 +1599,76 @@ class WebSandboxRuntime {
         saveStorage(STORAGE_KEY_APP, this.appSettings);
         this.emit("app-settings-updated", this.appSettings);
         return { ...this.appSettings } as T;
+      }
+
+      case "get_app_version_info": {
+        const info: AppVersionInfo = {
+          current_version: "0.1.0",
+          current_build_tag: "v0.1.0-web-preview",
+          current_build_number: null,
+          repo_slug: "HrithikkShinde/Streamer-KIt-Google-AI-studio",
+        };
+        return info as T;
+      }
+
+      case "check_for_updates": {
+        const current: AppVersionInfo = {
+          current_version: "0.1.0",
+          current_build_tag: "v0.1.0-web-preview",
+          current_build_number: null,
+          repo_slug: "HrithikkShinde/Streamer-KIt-Google-AI-studio",
+        };
+        const resp = await fetch(
+          "https://api.github.com/repos/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases?per_page=15",
+          { headers: { Accept: "application/vnd.github+json" } }
+        );
+        if (!resp.ok) {
+          throw new Error(`GitHub Releases returned HTTP ${resp.status}`);
+        }
+        const raw = (await resp.json()) as Array<{
+          tag_name: string;
+          name?: string;
+          body?: string;
+          draft?: boolean;
+          published_at?: string;
+          assets?: Array<{ name: string; browser_download_url: string; size: number }>;
+        }>;
+        const releases: ReleaseEntry[] = [];
+        for (const r of raw) {
+          if (r.draft) continue;
+          const asset = (r.assets ?? []).find(
+            (as) => /^streamerkit-setup-.*\.exe$/i.test(as.name) && as.browser_download_url.startsWith("https://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/")
+          );
+          if (!asset) continue;
+          const m = r.tag_name.match(/build[.-](\d+)/i);
+          const buildNum = m ? Number(m[1]) : null;
+          releases.push({
+            tag_name: r.tag_name,
+            name: r.name?.trim() || r.tag_name,
+            published_at: r.published_at ?? "",
+            notes: (r.body ?? "").trim(),
+            asset_name: asset.name,
+            asset_url: asset.browser_download_url,
+            asset_size_bytes: asset.size,
+            build_number: buildNum,
+            is_current: false,
+            is_newer: true,
+            is_older: false,
+          });
+        }
+        const result: UpdateCheckResult = {
+          current,
+          update_available: releases.length > 0,
+          latest: releases[0] ?? null,
+          releases,
+          checked_at: new Date().toISOString(),
+        };
+        return result as T;
+      }
+
+      case "install_release_version": {
+        const tag = String(a.tagName ?? a.tag_name ?? "");
+        return `In the installed Windows desktop app, clicking this downloads and runs StreamerKit-Setup for ${tag} automatically.` as T;
       }
 
       case "get_hw_mic_status": {
