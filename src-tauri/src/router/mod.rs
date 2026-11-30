@@ -330,7 +330,7 @@ impl AudioRouter {
 
     pub fn set_stream_cable(&self, device_name: String, custom_label: Option<String>) -> RouterState {
         {
-            let mut cfg = self.config.lock().unwrap();
+            let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
             cfg.stream_output_device = device_name;
             if let Some(lbl) = custom_label {
                 if !lbl.trim().is_empty() {
@@ -344,8 +344,12 @@ impl AudioRouter {
     }
 
     pub fn get_state(&self) -> RouterState {
-        let mut cfg = self.config.lock().unwrap().clone();
-        let available_apps = self.discovered_apps.lock().unwrap().clone();
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let available_apps = self
+            .discovered_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mon_dev = cpal::default_host()
             .default_output_device()
             .and_then(|d| d.name().ok())
@@ -402,7 +406,7 @@ impl AudioRouter {
 
     pub fn update_strip(&self, updated: StripConfig) -> RouterState {
         {
-            let mut cfg = self.config.lock().unwrap();
+            let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(st) = cfg.strips.iter_mut().find(|s| s.id == updated.id) {
                 *st = updated;
             }
@@ -418,7 +422,7 @@ impl AudioRouter {
         let valid_strip = strip_id.filter(|s| STRIP_IDS.contains(&s.as_str()));
 
         let removed = {
-            let mut cfg = self.config.lock().unwrap();
+            let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref sid) = valid_strip {
                 cfg.app_assignments.insert(clean_key.clone(), sid.clone());
                 false
@@ -456,7 +460,7 @@ impl AudioRouter {
         auto_duck_enabled: bool,
     ) -> RouterState {
         {
-            let mut cfg = self.config.lock().unwrap();
+            let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
             cfg.monitor_master_volume = monitor_master_volume.clamp(0.0, 1.0);
             cfg.stream_master_volume = stream_master_volume.clamp(0.0, 1.25);
             cfg.monitor_master_muted = monitor_master_muted;
@@ -492,7 +496,7 @@ impl AudioRouter {
 
     pub fn restore_all_sessions_on_exit(&self) {
         self.preview_mode.store(false, Ordering::SeqCst);
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let discovered = discover_windows_apps();
         let mut restore_targets = HashMap::new();
         for (pid, key, _, _, has_audio) in discovered {
@@ -519,7 +523,7 @@ impl AudioRouter {
 
     fn sync_windows_sessions_now(&self) {
         let discovered = discover_windows_apps();
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let preview = self.preview_mode.load(Ordering::Relaxed);
 
         let mut list = Vec::new();
@@ -911,6 +915,7 @@ impl AudioRouter {
                     }
                     keep
                 });
+                smooth_inv_comp.retain(|pid, _| routed_pids.contains(pid));
                 for &pid in &routed_pids {
                     taps.entry(pid).or_insert_with(|| ProcessAudioTap::spawn(pid));
                 }
@@ -1077,12 +1082,15 @@ impl AudioRouter {
                         for f in 0..HOP {
                             cq.push_back((soft_limit(live_mix[f].0), soft_limit(live_mix[f].1)));
                         }
-                        // Healthy ~60 ms cushion with ~120 ms hard cap (zero jitter drops on Hi-Fi Cable!)
+                        // Gentle clock-drift trim (1 stereo frame per 10ms = 0.2% inaudible adjustment)
+                        // keeps latency anchored near ~50-80 ms without abrupt audio cuts.
                         if cq.len() > 5760 {
-                            let drop_n = cq.len().saturating_sub(1920);
+                            let drop_n = cq.len().saturating_sub(2400);
                             for _ in 0..drop_n {
                                 cq.pop_front();
                             }
+                        } else if cq.len() > 3840 {
+                            let _ = cq.pop_front();
                         }
                     }
                 }
@@ -1126,6 +1134,33 @@ fn soft_limit(x: f32) -> f32 {
 /// 2. Every open visible desktop app window (`EnumWindows` + `ApplicationFrameHost` UWP child unwrap)
 ///    so apps that haven't played audio yet can still be pre-selected in `+ App` immediately.
 #[cfg(windows)]
+struct ComStaGuard {
+    should_uninit: bool,
+}
+
+#[cfg(windows)]
+impl ComStaGuard {
+    unsafe fn init() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
     use windows::core::{Interface, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
@@ -1133,9 +1168,7 @@ fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
         eRender, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2,
         IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     };
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1196,7 +1229,7 @@ fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
     let self_pid = std::process::id();
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com_guard = ComStaGuard::init();
 
         // Pass 1: Enumerate audio sessions across ALL active playback endpoints
         if let Ok(enumerator) =
@@ -1436,16 +1469,14 @@ fn apply_windows_session_volumes(targets: &HashMap<u32, (f32, bool)>) {
         eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
         ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     };
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
     if targets.is_empty() {
         return;
     }
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com_guard = ComStaGuard::init();
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {

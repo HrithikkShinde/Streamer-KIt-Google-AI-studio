@@ -484,49 +484,110 @@ async fn run_twitch_irc(
     tx: broadcast::Sender<ChatMessage>,
     status: Arc<Mutex<ChatStatus>>,
 ) {
+    const WS_CONNECT_TIMEOUT_SECS: u64 = 15;
+    const IDLE_PING_SECS: u64 = 180;
+    const PONG_TIMEOUT_SECS: u64 = 30;
     let url = "wss://irc-ws.chat.twitch.tv:443";
+
     loop {
-        match tokio_tungstenite::connect_async(url).await {
-            Ok((mut ws, _)) => {
-                let _ = ws
+        let connect_res = tokio::time::timeout(
+            std::time::Duration::from_secs(WS_CONNECT_TIMEOUT_SECS),
+            tokio_tungstenite::connect_async(url),
+        )
+        .await;
+
+        match connect_res {
+            Ok(Ok((mut ws, _))) => {
+                let init_ok = ws
                     .send(Message::Text(
                         "CAP REQ :twitch.tv/tags twitch.tv/commands".into(),
                     ))
-                    .await;
-                let _ = ws.send(Message::Text("PASS SCHMOOPIIE".into())).await;
-                let _ = ws.send(Message::Text("NICK justinfan73921".into())).await;
-                let _ = ws.send(Message::Text(format!("JOIN #{channel}"))).await;
+                    .await
+                    .is_ok()
+                    && ws.send(Message::Text("PASS SCHMOOPIIE".into())).await.is_ok()
+                    && ws
+                        .send(Message::Text("NICK justinfan73921".into()))
+                        .await
+                        .is_ok()
+                    && ws
+                        .send(Message::Text(format!("JOIN #{channel}")))
+                        .await
+                        .is_ok();
 
-                if let Ok(mut st) = status.lock() {
-                    st.twitch_connected = true;
-                }
+                if init_ok {
+                    if let Ok(mut st) = status.lock() {
+                        st.twitch_connected = true;
+                        st.last_error = None;
+                    }
 
-                while let Some(item) = ws.next().await {
-                    match item {
-                        Ok(Message::Text(raw)) => {
-                            for line in raw.lines() {
-                                if line.starts_with("PING") {
-                                    let _ = ws
-                                        .send(Message::Text("PONG :tmi.twitch.tv".into()))
-                                        .await;
-                                    continue;
+                    let mut awaiting_pong = false;
+                    loop {
+                        let wait_secs = if awaiting_pong {
+                            PONG_TIMEOUT_SECS
+                        } else {
+                            IDLE_PING_SECS
+                        };
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(wait_secs),
+                            ws.next(),
+                        )
+                        .await
+                        {
+                            Err(_) => {
+                                if awaiting_pong {
+                                    break;
                                 }
-                                if let Some(parsed) = parse_twitch_privmsg(line) {
-                                    let _ = tx.send(parsed);
+                                awaiting_pong = true;
+                                if ws
+                                    .send(Message::Text("PING :tmi.twitch.tv".into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Ok(Some(item)) => {
+                                awaiting_pong = false;
+                                match item {
+                                    Ok(Message::Text(raw)) => {
+                                        for line in raw.lines() {
+                                            if line.starts_with("PING") {
+                                                if ws
+                                                    .send(Message::Text("PONG :tmi.twitch.tv".into()))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                            if let Some(parsed) = parse_twitch_privmsg(line) {
+                                                let _ = tx.send(parsed);
+                                            }
+                                        }
+                                    }
+                                    Ok(Message::Ping(p)) => {
+                                        if ws.send(Message::Pong(p)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Ok(Message::Close(_)) | Err(_) => break,
+                                    _ => {}
                                 }
                             }
                         }
-                        Ok(Message::Ping(p)) => {
-                            let _ = ws.send(Message::Pong(p)).await;
-                        }
-                        Ok(Message::Close(_)) | Err(_) => break,
-                        _ => {}
                     }
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 if let Ok(mut st) = status.lock() {
                     st.last_error = Some(format!("Twitch connect error: {e}"));
+                }
+            }
+            Err(_) => {
+                if let Ok(mut st) = status.lock() {
+                    st.last_error = Some("Twitch connect timed out; retrying...".into());
                 }
             }
         }
@@ -554,13 +615,20 @@ fn parse_twitch_privmsg(line: &str) -> Option<ChatMessage> {
         line
     };
 
-    let (_, msg_part) = rest.split_once(" PRIVMSG #")?;
+    let (prefix, msg_part) = rest.split_once(" PRIVMSG #")?;
     let (_, text) = msg_part.split_once(" :")?;
+
+    let irc_login = prefix
+        .trim()
+        .strip_prefix(':')
+        .and_then(|p| p.split('!').next())
+        .filter(|s| !s.is_empty());
 
     let author = tags
         .get("display-name")
         .copied()
         .filter(|s| !s.is_empty())
+        .or(irc_login)
         .unwrap_or("TwitchUser")
         .to_string();
     let color = tags
@@ -602,22 +670,62 @@ fn build_youtube_target_url(input: &str) -> String {
         return String::new();
     }
     if s.starts_with("http://") || s.starts_with("https://") {
-        let lower = s.to_lowercase();
-        if !(lower.contains("youtube.com/") || lower.contains("youtu.be/")) {
+        let after_scheme = s
+            .strip_prefix("https://")
+            .or_else(|| s.strip_prefix("http://"))
+            .unwrap_or("");
+        let (authority, path_and_query) = match after_scheme.find(['/', '?', '#']) {
+            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+            None => (after_scheme, ""),
+        };
+        if authority.is_empty()
+            || authority.contains('@')
+            || authority.contains(':')
+            || authority.chars().any(char::is_whitespace)
+        {
             return String::new();
         }
-        if s.contains("youtube.com/@") && !s.ends_with("/live") && !s.contains("/watch") {
-            return format!("{}/live", s.trim_end_matches('/'));
+        let host = authority.to_ascii_lowercase();
+        let allowed_host = matches!(
+            host.as_str(),
+            "youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be"
+        );
+        if !allowed_host {
+            return String::new();
         }
-        return s.to_string();
+        let normalized = format!("https://{host}{path_and_query}");
+        if host != "youtu.be"
+            && path_and_query.starts_with("/@")
+            && !path_and_query.ends_with("/live")
+            && !path_and_query.contains("/watch")
+        {
+            return format!("{}/live", normalized.trim_end_matches('/'));
+        }
+        return normalized;
     }
     if s.starts_with('@') {
-        let handle = s.trim_end_matches("/live").trim_end_matches('/');
+        let handle: String = s
+            .trim_end_matches("/live")
+            .trim_end_matches('/')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '@' | '_' | '-' | '.'))
+            .collect();
+        if handle.len() <= 1 {
+            return String::new();
+        }
         return format!("https://www.youtube.com/{handle}/live");
     }
     if let Some(pos) = s.find("youtube.com/@") {
-        let rest = s[pos..].trim_end_matches("/live").trim_end_matches('/');
-        return format!("https://www.{rest}/live");
+        let rest: String = s[pos + "youtube.com/".len()..]
+            .trim_end_matches("/live")
+            .trim_end_matches('/')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '@' | '_' | '-' | '.'))
+            .collect();
+        if rest.len() <= 1 {
+            return String::new();
+        }
+        return format!("https://www.youtube.com/{rest}/live");
     }
     // Extract Video ID if partial path or bare 11-char ID
     let vid = if let Some(pos) = s.find("v=") {
@@ -642,6 +750,7 @@ fn build_youtube_target_url(input: &str) -> String {
 }
 
 /// Zero-API-key YouTube Live Chat poller using Innertube `get_live_chat` continuation
+/// Automatically retries with capped backoff if the stream is not yet live or temporarily drops.
 async fn run_youtube_chat(
     raw_input: String,
     platform_tag: &'static str,
@@ -650,9 +759,8 @@ async fn run_youtube_chat(
 ) {
     let watch_url = build_youtube_target_url(&raw_input);
     if watch_url.is_empty() {
-        if let Ok(mut st) = status.lock() {
-            st.last_error = Some(format!("YouTube ({platform_tag}): invalid YouTube URL/ID"));
-        }
+        let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_error = Some(format!("YouTube ({platform_tag}): invalid YouTube URL/ID"));
         return;
     }
 
@@ -662,149 +770,193 @@ async fn run_youtube_chat(
         .build()
         .unwrap_or_default();
 
-    let html = match client.get(&watch_url).send().await {
-        Ok(resp) => resp.text().await.unwrap_or_default(),
-        Err(e) => {
-            if let Ok(mut st) = status.lock() {
-                st.last_error = Some(format!("YouTube ({platform_tag}) fetch error: {e}"));
-            }
-            return;
-        }
-    };
-
-    let api_key = extract_between(&html, "\"INNERTUBE_API_KEY\":\"", "\"").unwrap_or_default();
-    let mut continuation = extract_between(&html, "\"continuation\":\"", "\"").unwrap_or_default();
-
-    if api_key.is_empty() || continuation.is_empty() {
-        if let Ok(mut st) = status.lock() {
-            st.last_error = Some(format!(
-                "YouTube ({platform_tag}): no active live chat found at '{raw_input}'"
-            ));
-        }
-        return;
-    }
-
-    if let Ok(mut st) = status.lock() {
-        if platform_tag == "yt-h" {
-            st.yt_h_connected = true;
-        } else {
-            st.yt_v_connected = true;
-        }
-    }
-
-    let endpoint =
-        format!("https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?key={api_key}");
+    let mut retry_delay_secs: u64 = 3;
 
     loop {
-        let body = serde_json::json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20250101.00.00"
+        let html = match client.get(&watch_url).send().await {
+            Ok(resp) => resp.text().await.unwrap_or_default(),
+            Err(e) => {
+                {
+                    let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_error = Some(format!("YouTube ({platform_tag}) fetch error: {e}"));
                 }
-            },
-            "continuation": continuation
-        });
-
-        let Ok(resp) = client.post(&endpoint).json(&body).send().await else {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            continue;
+                tokio::time::sleep(std::time::Duration::from_secs(retry_delay_secs)).await;
+                retry_delay_secs = (retry_delay_secs * 2).min(15);
+                continue;
+            }
         };
 
-        let Ok(json): Result<serde_json::Value, _> = resp.json().await else {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let api_key = extract_between(&html, "\"INNERTUBE_API_KEY\":\"", "\"").unwrap_or_default();
+        // Anchor continuation lookup inside `liveChatRenderer` so we never grab comment/recommendation tokens
+        let mut continuation = html
+            .find("\"liveChatRenderer\"")
+            .and_then(|pos| extract_between(&html[pos..], "\"continuation\":\"", "\""))
+            .or_else(|| {
+                html.find("\"liveChatContinuation\"")
+                    .and_then(|pos| extract_between(&html[pos..], "\"continuation\":\"", "\""))
+            })
+            .or_else(|| extract_between(&html, "\"continuation\":\"", "\""))
+            .unwrap_or_default();
+
+        if api_key.is_empty() || continuation.is_empty() {
+            {
+                let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                if platform_tag == "yt-h" {
+                    st.yt_h_connected = false;
+                } else {
+                    st.yt_v_connected = false;
+                }
+                st.last_error = Some(format!(
+                    "YouTube ({platform_tag}): waiting for active live chat at '{raw_input}'..."
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(retry_delay_secs)).await;
+            retry_delay_secs = (retry_delay_secs * 2).min(15);
             continue;
-        };
+        }
 
-        let chat_cont = &json["continuationContents"]["liveChatContinuation"];
-        if let Some(actions) = chat_cont["actions"].as_array() {
-            for act in actions {
-                let item = &act["addChatItemAction"]["item"];
-                let (renderer, is_superchat) =
-                    if item["liveChatTextMessageRenderer"].is_object() {
-                        (&item["liveChatTextMessageRenderer"], false)
-                    } else if item["liveChatPaidMessageRenderer"].is_object() {
-                        (&item["liveChatPaidMessageRenderer"], true)
-                    } else {
-                        continue;
-                    };
+        retry_delay_secs = 3;
+        {
+            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+            if platform_tag == "yt-h" {
+                st.yt_h_connected = true;
+            } else {
+                st.yt_v_connected = true;
+            }
+            st.last_error = None;
+        }
 
-                let author = renderer["authorName"]["simpleText"]
-                    .as_str()
-                    .unwrap_or("YouTubeUser")
-                    .to_string();
-                let id = renderer["id"]
-                    .as_str()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| next_fallback_id(platform_tag));
-                let mut text = String::new();
-                if is_superchat {
-                    if let Some(amt) = renderer["purchaseAmountText"]["simpleText"].as_str() {
-                        text.push_str(&format!("[{amt}] "));
+        let endpoint =
+            format!("https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?key={api_key}");
+        let mut consecutive_poll_errors: u32 = 0;
+
+        loop {
+            let body = serde_json::json!({
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": "2.20250101.00.00"
                     }
+                },
+                "continuation": continuation
+            });
+
+            let Ok(resp) = client.post(&endpoint).json(&body).send().await else {
+                consecutive_poll_errors += 1;
+                if consecutive_poll_errors >= 5 {
+                    break;
                 }
-                if let Some(runs) = renderer["message"]["runs"].as_array() {
-                    for r in runs {
-                        if let Some(t) = r["text"].as_str() {
-                            text.push_str(t);
-                        } else if let Some(em) = r["emoji"]["shortcuts"][0].as_str() {
-                            text.push_str(em);
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                continue;
+            };
+
+            let Ok(json): Result<serde_json::Value, _> = resp.json().await else {
+                consecutive_poll_errors += 1;
+                if consecutive_poll_errors >= 5 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                continue;
+            };
+
+            consecutive_poll_errors = 0;
+
+            let chat_cont = &json["continuationContents"]["liveChatContinuation"];
+            if let Some(actions) = chat_cont["actions"].as_array() {
+                for act in actions {
+                    let item = &act["addChatItemAction"]["item"];
+                    let (renderer, is_superchat) =
+                        if item["liveChatTextMessageRenderer"].is_object() {
+                            (&item["liveChatTextMessageRenderer"], false)
+                        } else if item["liveChatPaidMessageRenderer"].is_object() {
+                            (&item["liveChatPaidMessageRenderer"], true)
+                        } else {
+                            continue;
+                        };
+
+                    let author = renderer["authorName"]["simpleText"]
+                        .as_str()
+                        .unwrap_or("YouTubeUser")
+                        .to_string();
+                    let id = renderer["id"]
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| next_fallback_id(platform_tag));
+                    let mut text = String::new();
+                    if is_superchat {
+                        if let Some(amt) = renderer["purchaseAmountText"]["simpleText"].as_str() {
+                            text.push_str(&format!("[{amt}] "));
                         }
                     }
-                }
-                if !text.is_empty() {
-                    let mut badges = vec![platform_tag.to_uppercase()];
-                    if is_superchat {
-                        badges.push("SUPERCHAT".into());
+                    if let Some(runs) = renderer["message"]["runs"].as_array() {
+                        for r in runs {
+                            if let Some(t) = r["text"].as_str() {
+                                text.push_str(t);
+                            } else if let Some(em) = r["emoji"]["shortcuts"][0].as_str() {
+                                text.push_str(em);
+                            }
+                        }
                     }
-                    let _ = tx.send(ChatMessage {
-                        id,
-                        platform: platform_tag.into(),
-                        author,
-                        color: if is_superchat {
-                            "#FACC15".into()
-                        } else if platform_tag == "yt-h" {
-                            "#FF4E45".into()
-                        } else {
-                            "#FF8A00".into()
-                        },
-                        text,
-                        badges,
-                        timestamp: Utc::now().to_rfc3339(),
-                    });
+                    if !text.is_empty() {
+                        let mut badges = vec![platform_tag.to_uppercase()];
+                        if is_superchat {
+                            badges.push("SUPERCHAT".into());
+                        }
+                        let _ = tx.send(ChatMessage {
+                            id,
+                            platform: platform_tag.into(),
+                            author,
+                            color: if is_superchat {
+                                "#FACC15".into()
+                            } else if platform_tag == "yt-h" {
+                                "#FF4E45".into()
+                            } else {
+                                "#FF8A00".into()
+                            },
+                            text,
+                            badges,
+                            timestamp: Utc::now().to_rfc3339(),
+                        });
+                    }
                 }
             }
-        }
 
-        // Advance continuation token
-        let next_cont =
-            chat_cont["continuations"][0]["invalidationContinuationData"]["continuation"]
-                .as_str()
+            // Advance continuation token
+            let next_cont =
+                chat_cont["continuations"][0]["invalidationContinuationData"]["continuation"]
+                    .as_str()
+                    .or_else(|| {
+                        chat_cont["continuations"][0]["timedContinuationData"]["continuation"]
+                            .as_str()
+                    });
+            if let Some(nc) = next_cont {
+                continuation = nc.to_string();
+            } else {
+                // Re-fetch watch page to obtain a fresh continuation token
+                break;
+            }
+
+            let wait_ms = chat_cont["continuations"][0]["timedContinuationData"]["timeoutMs"]
+                .as_u64()
                 .or_else(|| {
-                    chat_cont["continuations"][0]["timedContinuationData"]["continuation"].as_str()
-                });
-        if let Some(nc) = next_cont {
-            continuation = nc.to_string();
-        } else {
-            break;
+                    chat_cont["continuations"][0]["invalidationContinuationData"]["timeoutMs"]
+                        .as_u64()
+                })
+                .unwrap_or(2000)
+                .clamp(1000, 6000);
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
         }
 
-        let wait_ms = chat_cont["continuations"][0]["timedContinuationData"]["timeoutMs"]
-            .as_u64()
-            .or_else(|| {
-                chat_cont["continuations"][0]["invalidationContinuationData"]["timeoutMs"].as_u64()
-            })
-            .unwrap_or(2000)
-            .clamp(1000, 6000);
-        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-    }
-
-    if let Ok(mut st) = status.lock() {
-        if platform_tag == "yt-h" {
-            st.yt_h_connected = false;
-        } else {
-            st.yt_v_connected = false;
+        {
+            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+            if platform_tag == "yt-h" {
+                st.yt_h_connected = false;
+            } else {
+                st.yt_v_connected = false;
+            }
         }
+        tokio::time::sleep(std::time::Duration::from_secs(retry_delay_secs)).await;
+        retry_delay_secs = (retry_delay_secs * 2).min(15);
     }
 }
 
@@ -820,116 +972,176 @@ async fn run_kick_chat(
     tx: broadcast::Sender<ChatMessage>,
     status: Arc<Mutex<ChatStatus>>,
 ) {
-    let chatroom_id = {
-        let explicit_digits: String = explicit_chatroom_id
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        if !explicit_digits.is_empty() {
-            explicit_digits
-        } else {
-            // Attempt Kick v2 channel lookup
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                .build()
-                .unwrap_or_default();
-            let url = format!("https://kick.com/api/v2/channels/{channel}");
-            match client.get(&url).send().await {
-                Ok(resp) => resp
-                    .json::<serde_json::Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v["chatroom"]["id"].as_u64().map(|id| id.to_string()))
-                    .unwrap_or_default(),
-                Err(_) => String::new(),
-            }
-        }
-    };
-
-    if chatroom_id.is_empty() {
-        if let Ok(mut st) = status.lock() {
-            st.last_error = Some(format!(
-                "Kick: could not auto-resolve chatroom ID for '{channel}'. Enter Kick Chatroom ID directly."
-            ));
-        }
-        return;
-    }
-
+    const WS_CONNECT_TIMEOUT_SECS: u64 = 15;
+    const IDLE_PING_SECS: u64 = 60;
+    const PONG_TIMEOUT_SECS: u64 = 30;
     let ws_url =
         "wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0&flash=false";
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .build()
+        .unwrap_or_default();
+
+    let mut resolved_chatroom_id: String = explicit_chatroom_id
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    let mut retry_delay_secs: u64 = 3;
+
     loop {
-        match tokio_tungstenite::connect_async(ws_url).await {
-            Ok((mut ws, _)) => {
+        if resolved_chatroom_id.is_empty() {
+            let url = format!("https://kick.com/api/v2/channels/{channel}");
+            match client.get(&url).send().await {
+                Ok(resp) => {
+                    if let Ok(v) = resp.json::<serde_json::Value>().await {
+                        if let Some(id) = v["chatroom"]["id"].as_u64() {
+                            resolved_chatroom_id = id.to_string();
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+
+            if resolved_chatroom_id.is_empty() {
+                if let Ok(mut st) = status.lock() {
+                    st.kick_connected = false;
+                    st.last_error = Some(format!(
+                        "Kick: could not auto-resolve chatroom ID for '{channel}' (retrying). Enter Kick Chatroom ID directly if blocked."
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(retry_delay_secs)).await;
+                retry_delay_secs = (retry_delay_secs * 2).min(15);
+                continue;
+            }
+        }
+
+        let connect_res = tokio::time::timeout(
+            std::time::Duration::from_secs(WS_CONNECT_TIMEOUT_SECS),
+            tokio_tungstenite::connect_async(ws_url),
+        )
+        .await;
+
+        match connect_res {
+            Ok(Ok((mut ws, _))) => {
                 let sub = serde_json::json!({
                     "event": "pusher:subscribe",
                     "data": {
                         "auth": "",
-                        "channel": format!("chatrooms.{chatroom_id}.v2")
+                        "channel": format!("chatrooms.{resolved_chatroom_id}.v2")
                     }
                 });
-                let _ = ws.send(Message::Text(sub.to_string())).await;
-                if let Ok(mut st) = status.lock() {
-                    st.kick_connected = true;
-                }
+                if ws.send(Message::Text(sub.to_string())).await.is_ok() {
+                    retry_delay_secs = 3;
+                    if let Ok(mut st) = status.lock() {
+                        st.kick_connected = true;
+                        st.last_error = None;
+                    }
 
-                while let Some(item) = ws.next().await {
-                    match item {
-                        Ok(Message::Text(raw)) => {
-                            if let Ok(ev) = serde_json::from_str::<serde_json::Value>(&raw) {
-                                let ev_name = ev["event"].as_str().unwrap_or("");
-                                if ev_name == "pusher:ping" {
-                                    let _ = ws
-                                        .send(Message::Text(r#"{"event":"pusher:pong","data":{}}"#.into()))
-                                        .await;
-                                    continue;
+                    let mut awaiting_pong = false;
+                    loop {
+                        let wait_secs = if awaiting_pong {
+                            PONG_TIMEOUT_SECS
+                        } else {
+                            IDLE_PING_SECS
+                        };
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(wait_secs),
+                            ws.next(),
+                        )
+                        .await
+                        {
+                            Err(_) => {
+                                if awaiting_pong {
+                                    break;
                                 }
-                                if ev_name == "App\\Events\\ChatMessageEvent" {
-                                    if let Some(data_str) = ev["data"].as_str() {
-                                        if let Ok(data) =
-                                            serde_json::from_str::<serde_json::Value>(data_str)
-                                        {
-                                            let author = data["sender"]["username"]
-                                                .as_str()
-                                                .unwrap_or("KickUser")
-                                                .to_string();
-                                            let color = data["sender"]["identity"]["color"]
-                                                .as_str()
-                                                .unwrap_or("#53FC18")
-                                                .to_string();
-                                            let text =
-                                                data["content"].as_str().unwrap_or("").to_string();
-                                            let id = data["id"]
-                                                .as_str()
-                                                .map(|s| s.to_string())
-                                                .unwrap_or_else(|| next_fallback_id("kick"));
-                                            if !text.is_empty() {
-                                                let _ = tx.send(ChatMessage {
-                                                    id,
-                                                    platform: "kick".into(),
-                                                    author,
-                                                    color,
-                                                    text,
-                                                    badges: vec!["KICK".into()],
-                                                    timestamp: Utc::now().to_rfc3339(),
-                                                });
+                                awaiting_pong = true;
+                                if ws
+                                    .send(Message::Text(
+                                        r#"{"event":"pusher:ping","data":{}}"#.into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Ok(Some(item)) => {
+                                awaiting_pong = false;
+                                match item {
+                                    Ok(Message::Text(raw)) => {
+                                        if let Ok(ev) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                            let ev_name = ev["event"].as_str().unwrap_or("");
+                                            if ev_name == "pusher:ping" {
+                                                if ws
+                                                    .send(Message::Text(
+                                                        r#"{"event":"pusher:pong","data":{}}"#.into(),
+                                                    ))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                            if ev_name == "App\\Events\\ChatMessageEvent" {
+                                                if let Some(data_str) = ev["data"].as_str() {
+                                                    if let Ok(data) =
+                                                        serde_json::from_str::<serde_json::Value>(data_str)
+                                                    {
+                                                        let author = data["sender"]["username"]
+                                                            .as_str()
+                                                            .unwrap_or("KickUser")
+                                                            .to_string();
+                                                        let color = data["sender"]["identity"]["color"]
+                                                            .as_str()
+                                                            .unwrap_or("#53FC18")
+                                                            .to_string();
+                                                        let text =
+                                                            data["content"].as_str().unwrap_or("").to_string();
+                                                        let id = data["id"]
+                                                            .as_str()
+                                                            .map(|s| s.to_string())
+                                                            .unwrap_or_else(|| next_fallback_id("kick"));
+                                                        if !text.is_empty() {
+                                                            let _ = tx.send(ChatMessage {
+                                                                id,
+                                                                platform: "kick".into(),
+                                                                author,
+                                                                color,
+                                                                text,
+                                                                badges: vec!["KICK".into()],
+                                                                timestamp: Utc::now().to_rfc3339(),
+                                                            });
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
+                                    Ok(Message::Ping(p)) => {
+                                        if ws.send(Message::Pong(p)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Ok(Message::Close(_)) | Err(_) => break,
+                                    _ => {}
                                 }
                             }
                         }
-                        Ok(Message::Ping(p)) => {
-                            let _ = ws.send(Message::Pong(p)).await;
-                        }
-                        Ok(Message::Close(_)) | Err(_) => break,
-                        _ => {}
                     }
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 if let Ok(mut st) = status.lock() {
                     st.last_error = Some(format!("Kick WS error: {e}"));
+                }
+            }
+            Err(_) => {
+                if let Ok(mut st) = status.lock() {
+                    st.last_error = Some("Kick WS connect timed out; retrying...".into());
                 }
             }
         }
@@ -937,6 +1149,49 @@ async fn run_kick_chat(
         if let Ok(mut st) = status.lock() {
             st.kick_connected = false;
         }
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(retry_delay_secs)).await;
+        retry_delay_secs = (retry_delay_secs * 2).min(15);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn youtube_url_validator_rejects_spoofed_hosts() {
+        assert_eq!(
+            build_youtube_target_url("https://evil.example/youtube.com/watch?v=abc12345678"),
+            ""
+        );
+        assert_eq!(
+            build_youtube_target_url("http://127.0.0.1:8080/youtube.com/live"),
+            ""
+        );
+        assert_eq!(
+            build_youtube_target_url("https://youtube.com@evil.example/live"),
+            ""
+        );
+        assert_eq!(
+            build_youtube_target_url("https://www.youtube.com/@MyChannel"),
+            "https://www.youtube.com/@MyChannel/live"
+        );
+        assert_eq!(
+            build_youtube_target_url("http://youtu.be/dQw4w9WgXcQ"),
+            "https://youtu.be/dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            build_youtube_target_url("dQw4w9WgXcQ"),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+    }
+
+    #[test]
+    fn twitch_parser_falls_back_to_irc_login_when_display_name_blank() {
+        let line = "@badge-info=;badges=moderator/1;color=#00FF7F;display-name=;id=msg-1 :coolviewer!coolviewer@coolviewer.tmi.twitch.tv PRIVMSG #streamer :gg wp!";
+        let parsed = parse_twitch_privmsg(line).expect("should parse valid PRIVMSG");
+        assert_eq!(parsed.author, "coolviewer");
+        assert_eq!(parsed.text, "gg wp!");
+        assert_eq!(parsed.badges, vec!["moderator".to_string()]);
     }
 }

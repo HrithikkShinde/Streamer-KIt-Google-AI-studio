@@ -1253,6 +1253,10 @@ pub struct MicEngine {
 
 impl MicEngine {
     pub fn new() -> Self {
+        Self::new_with_latency(true)
+    }
+
+    pub fn new_with_latency(ultra_low_latency: bool) -> Self {
         let builtin_presets = load_prebuilt_sonar_presets();
         let default_preset = builtin_presets
             .iter()
@@ -1348,7 +1352,7 @@ impl MicEngine {
             profile: Arc::new(Mutex::new(profile)),
             settings_version: Arc::new(AtomicU64::new(1)),
             builtin_presets,
-            ultra_low_latency: Arc::new(AtomicBool::new(true)),
+            ultra_low_latency: Arc::new(AtomicBool::new(ultra_low_latency)),
             muted: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
             input_db_bits: Arc::new(AtomicU32::new((-90.0_f32).to_bits())),
@@ -1409,7 +1413,11 @@ impl MicEngine {
     }
 
     pub fn save_custom_preset(&self, name: String) -> Vec<SonarMicPreset> {
-        let s = self.settings.lock().unwrap().clone();
+        let s = self
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let id = format!("custom-{}", chrono::Utc::now().timestamp_millis());
         let preset = SonarMicPreset {
             id: id.clone(),
@@ -1451,7 +1459,10 @@ impl MicEngine {
     }
 
     pub fn get_profile(&self) -> PersistedMicProfile {
-        self.profile.lock().unwrap().clone()
+        self.profile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn update_settings(&self, next: MicDspSettings) -> MicDspSettings {
@@ -1466,11 +1477,17 @@ impl MicEngine {
     pub fn apply_preset(&self, preset_id: &str) -> Option<MicDspSettings> {
         let preset = self.all_presets().into_iter().find(|p| p.id == preset_id)?;
         let updated = {
-            let mut s = self.settings.lock().ok()?;
+            let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
             s.active_preset_id = preset.id;
             s.parametric_eq_enabled = preset.parametric_eq_enabled;
             s.filters = preset.filters;
             s.aec_enabled = preset.aec_enabled;
+            if preset.is_custom {
+                s.noise_gate = preset.noise_gate;
+                s.compressor = preset.compressor;
+                s.noise_reduction = preset.noise_reduction;
+                s.ai_noise_canceling = preset.ai_noise_canceling;
+            }
             s.clone()
         };
         self.settings_version.fetch_add(1, Ordering::SeqCst);
@@ -1637,7 +1654,7 @@ impl MicEngine {
             let stop_dsp_worker = stop_dsp.clone();
 
             // Dedicated DSP Producer Thread for Test Loopback (keeps WASAPI callback 100% tiny & glitch-free!)
-            let join_handle = std::thread::spawn(move || {
+            let dsp_join_handle = std::thread::spawn(move || {
                 let mut dsp = MicDspProcessor::new();
                 let mut resampler = LinearResampler::new(48000, out_sr);
                 let mut cursor: usize = 0;
@@ -1653,7 +1670,7 @@ impl MicEngine {
                         cursor = (cursor + 1) % clip_copy.len();
                     }
                     let mut frame_out = [0.0_f32; FRAME_SIZE];
-                    let cfg = settings.lock().unwrap().clone();
+                    let cfg = settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let ver = settings_version.load(Ordering::Relaxed);
                     dsp.process_frame(&frame_in, &mut frame_out, &cfg, ver);
 
@@ -1718,6 +1735,7 @@ impl MicEngine {
                 ),
                 _ => {
                     stop_dsp.store(true, Ordering::SeqCst);
+                    let _ = dsp_join_handle.join();
                     let _ = ready_tx.send(Err(format!("Unsupported output format: {fmt:?}")));
                     return;
                 }
@@ -1727,12 +1745,14 @@ impl MicEngine {
                 Ok(s) => s,
                 Err(e) => {
                     stop_dsp.store(true, Ordering::SeqCst);
+                    let _ = dsp_join_handle.join();
                     let _ = ready_tx.send(Err(format!("Test playback failed: {e}")));
                     return;
                 }
             };
             if let Err(e) = stream.play() {
                 stop_dsp.store(true, Ordering::SeqCst);
+                let _ = dsp_join_handle.join();
                 let _ = ready_tx.send(Err(format!("Test playback start failed: {e}")));
                 return;
             }
@@ -1741,6 +1761,7 @@ impl MicEngine {
             let _ = rx.recv();
             stop_dsp.store(true, Ordering::SeqCst);
             drop(stream);
+            let _ = dsp_join_handle.join();
             playing_flag.store(false, Ordering::SeqCst);
         });
 
@@ -1759,6 +1780,7 @@ impl MicEngine {
 
     pub fn stop(&self) {
         self.stop_test_record();
+        self.stop_test_playback();
         if let Ok(mut tx) = self.stop_tx.lock() {
             if let Some(sender) = tx.take() {
                 let _ = sender.send(());
@@ -1902,11 +1924,11 @@ impl MicEngine {
                     chunk_tmp.clear();
                     {
                         let (lock, cvar) = &*raw_pair_dsp;
-                        let mut q = lock.lock().unwrap();
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while q.is_empty() && !stop_worker_dsp.load(Ordering::Relaxed) {
                             let (guard, _) = cvar
                                 .wait_timeout(q, std::time::Duration::from_millis(20))
-                                .unwrap();
+                                .unwrap_or_else(|e| e.into_inner());
                             q = guard;
                         }
                         while let Some(s) = q.pop_front() {
@@ -1942,7 +1964,10 @@ impl MicEngine {
 
                     accum_48k.extend(buf_48k);
 
-                    let cfg_snapshot = settings.lock().unwrap().clone();
+                    let cfg_snapshot = settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     let ver = settings_version.load(Ordering::Relaxed);
 
                     let mut out_48k_all = Vec::with_capacity(accum_48k.len());
@@ -2060,8 +2085,28 @@ impl MicEngine {
                         None,
                     )
                 }
+                SampleFormat::I32 => {
+                    let pair = raw_pair_in.clone();
+                    in_dev.build_input_stream(
+                        &make_stream_cfg(&in_cfg, want_low_lat),
+                        move |data: &[i32], _| {
+                            let (lock, cvar) = &*pair;
+                            if let Ok(mut q) = lock.lock() {
+                                for frame in data.chunks(in_ch.max(1)) {
+                                    if q.len() >= max_raw_in {
+                                        q.pop_front();
+                                    }
+                                    q.push_back((frame[0] as f64 / 2_147_483_648.0) as f32);
+                                }
+                                cvar.notify_one();
+                            }
+                        },
+                        |err| eprintln!("Mic input error: {err}"),
+                        None,
+                    )
+                }
                 SampleFormat::U16 => {
-                    let pair = raw_pair_in;
+                    let pair = raw_pair_in.clone();
                     in_dev.build_input_stream(
                         &make_stream_cfg(&in_cfg, want_low_lat),
                         move |data: &[u16], _| {
@@ -2082,6 +2127,8 @@ impl MicEngine {
                 }
                 other => {
                     stop_worker.store(true, Ordering::SeqCst);
+                    raw_pair.1.notify_all();
+                    let _ = dsp_worker.join();
                     let _ =
                         ready_tx.send(Err(format!("Unsupported mic sample format: {other:?}")));
                     return;
@@ -2092,6 +2139,8 @@ impl MicEngine {
                 Ok(s) => s,
                 Err(e) => {
                     stop_worker.store(true, Ordering::SeqCst);
+                    raw_pair.1.notify_all();
+                    let _ = dsp_worker.join();
                     let _ = ready_tx.send(Err(format!("Failed to open mic stream: {e}")));
                     return;
                 }
@@ -2241,6 +2290,9 @@ impl MicEngine {
                     }
                     other => {
                         stop_worker.store(true, Ordering::SeqCst);
+                        raw_pair.1.notify_all();
+                        drop(in_stream);
+                        let _ = dsp_worker.join();
                         let _ = ready_tx
                             .send(Err(format!("Unsupported output format: {other:?}")));
                         return;
@@ -2250,6 +2302,9 @@ impl MicEngine {
                     Ok(s) => Some(s),
                     Err(e) => {
                         stop_worker.store(true, Ordering::SeqCst);
+                        raw_pair.1.notify_all();
+                        drop(in_stream);
+                        let _ = dsp_worker.join();
                         let _ = ready_tx
                             .send(Err(format!("Failed to open output stream '{out_name}': {e}")));
                         return;
@@ -2261,12 +2316,20 @@ impl MicEngine {
 
             if let Err(e) = in_stream.play() {
                 stop_worker.store(true, Ordering::SeqCst);
+                raw_pair.1.notify_all();
+                drop(in_stream);
+                drop(out_stream);
+                let _ = dsp_worker.join();
                 let _ = ready_tx.send(Err(format!("Failed to start mic capture: {e}")));
                 return;
             }
             if let Some(ref os) = out_stream {
                 if let Err(e) = os.play() {
                     stop_worker.store(true, Ordering::SeqCst);
+                    raw_pair.1.notify_all();
+                    drop(in_stream);
+                    drop(out_stream);
+                    let _ = dsp_worker.join();
                     let _ = ready_tx.send(Err(format!("Failed to start output playback: {e}")));
                     return;
                 }

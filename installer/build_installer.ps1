@@ -4,6 +4,7 @@ Set-Location $Root
 
 Write-Host "[1/4] Building Frontend (Vite + TypeScript)..." -ForegroundColor Cyan
 npm.cmd run build
+if ($LASTEXITCODE -ne 0) { throw "Frontend Vite build failed (exit code $LASTEXITCODE)." }
 
 Write-Host "[2/4] Building Release Binary (Rust + Tauri)..." -ForegroundColor Cyan
 if (-not $env:CARGO_TARGET_DIR) {
@@ -16,7 +17,9 @@ if (-not $env:CARGO_TARGET_DIR) {
 $targetDir = $env:CARGO_TARGET_DIR
 Push-Location "$Root\src-tauri"
 cargo build --release --features custom-protocol
+$cargoExit = $LASTEXITCODE
 Pop-Location
+if ($cargoExit -ne 0) { throw "Rust/Tauri release build failed (exit code $cargoExit)." }
 
 Write-Host "[3/4] Updating portable StreamerKit.exe..." -ForegroundColor Cyan
 Get-Process -Name "StreamerKit","streamer-kit" -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -38,4 +41,5 @@ if (-not $iscc) {
 
 Write-Host "[4/4] Compiling Windows Installer..." -ForegroundColor Cyan
 & $iscc "$PSScriptRoot\StreamerKit.iss"
+if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed (exit code $LASTEXITCODE)." }
 Write-Host "Done! Installer created in $PSScriptRoot\output\" -ForegroundColor Green

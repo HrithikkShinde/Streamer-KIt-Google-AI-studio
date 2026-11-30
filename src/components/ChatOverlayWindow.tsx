@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  isTauriRuntime,
+  isInteractiveRuntime,
   safeInvoke as invoke,
   safeListen as listen,
   startWindowDragging,
@@ -67,7 +67,7 @@ const DEFAULT_CFG: ChatConfig = {
   filter_hide_commands: false,
 };
 
-export default function ChatOverlayWindow() {
+export default function ChatOverlayWindow({ embedded = false }: { embedded?: boolean } = {}) {
   const [messages, setMessages] = useState<TimedChatMessage[]>([]);
   const [config, setConfig] = useState<ChatConfig>(DEFAULT_CFG);
   const [overlayState, setOverlayState] = useState<ChatOverlayState>({
@@ -80,7 +80,7 @@ export default function ChatOverlayWindow() {
   const [nowTick, setNowTick] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const inDesktopRuntime = isTauriRuntime();
+  const inDesktopRuntime = isInteractiveRuntime();
 
   useEffect(() => {
     let cancelled = false;
@@ -174,9 +174,11 @@ export default function ChatOverlayWindow() {
 
   return (
     <div
-      className={`h-screen w-screen flex flex-col bg-transparent select-none overflow-hidden no-scrollbar transition-opacity duration-150 ${
+      className={`${embedded ? "h-full w-full rounded-2xl" : "h-screen w-screen"} flex flex-col bg-transparent select-none overflow-hidden no-scrollbar transition-opacity duration-150 ${
         !locked
-          ? "p-2 border-2 border-dashed border-indigo-400/70 bg-zinc-950/35"
+          ? "p-2 border-2 border-dashed border-indigo-400/70 bg-zinc-950/75"
+          : embedded
+          ? "p-2 border border-white/10 bg-zinc-950/55 backdrop-blur-md"
           : "p-1.5 border-0 shadow-none outline-none"
       }`}
       style={{ opacity: locked ? containerOpacity : 1 }}

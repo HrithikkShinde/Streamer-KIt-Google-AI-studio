@@ -1,32 +1,60 @@
 import React from "react";
 
 const emoteCache = new Map<string, string>();
-let fetchStarted = false;
+let fetchCompleted = false;
+let fetchInFlight: Promise<void> | null = null;
 
-export function preloadGlobalEmotes() {
-  if (fetchStarted || typeof fetch === "undefined") return;
-  fetchStarted = true;
+export function preloadGlobalEmotes(): Promise<void> {
+  if (fetchCompleted || typeof fetch === "undefined") {
+    return Promise.resolve();
+  }
+  if (fetchInFlight) {
+    return fetchInFlight;
+  }
 
-  Promise.allSettled([
+  fetchInFlight = Promise.allSettled([
     fetch("https://7tv.io/v3/emote-sets/global")
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`7TV HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => {
+        let added = 0;
         for (const e of d?.emotes ?? []) {
           if (e?.name && e?.id) {
             emoteCache.set(e.name, `https://cdn.7tv.app/emote/${e.id}/1x.webp`);
+            added++;
           }
         }
+        return added;
       }),
     fetch("https://api.betterttv.net/3/cached/emotes/global")
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`BTTV HTTP ${r.status}`);
+        return r.json();
+      })
       .then((list) => {
+        let added = 0;
         for (const e of list ?? []) {
           if (e?.code && e?.id && !emoteCache.has(e.code)) {
             emoteCache.set(e.code, `https://cdn.betterttv.net/emote/${e.id}/1x`);
+            added++;
           }
         }
+        return added;
       }),
-  ]).catch(() => {});
+  ])
+    .then((results) => {
+      const anySucceeded = results.some((r) => r.status === "fulfilled");
+      if (anySucceeded && emoteCache.size > 0) {
+        fetchCompleted = true;
+      }
+    })
+    .finally(() => {
+      fetchInFlight = null;
+    });
+
+  return fetchInFlight;
 }
 
 export function renderTextWithEmotes(text: string): React.ReactNode {

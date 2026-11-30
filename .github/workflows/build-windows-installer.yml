@@ -57,7 +57,9 @@ jobs:
         run: |
           Push-Location src-tauri
           cargo test --lib
+          $testExit = $LASTEXITCODE
           Pop-Location
+          if ($testExit -ne 0) { exit $testExit }
 
       - name: Ensure Inno Setup 6 is available
         shell: pwsh
@@ -88,3 +90,4 @@ jobs:
           make_latest: true
           files: |
             installer/output/StreamerKit-Setup-*.exe
+            StreamerKit.exe

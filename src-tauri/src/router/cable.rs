@@ -27,6 +27,23 @@ pub fn is_virtual_cable_device_name(name: &str) -> bool {
         || low.contains("virtual")
 }
 
+pub fn sanitize_cable_label(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("Custom cable label must be between 1 and 64 characters.".into());
+    }
+    if !trimmed.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, ' ' | '_' | '-' | '(' | ')' | '.' | '/' | '&' | '+')
+    }) {
+        return Err(
+            "Custom cable label can only contain letters, numbers, spaces, and - _ ( ) . / & +."
+                .into(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
 #[cfg(windows)]
 mod win_policy {
     use core::ffi::c_void;
@@ -38,10 +55,35 @@ mod win_policy {
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED, STGM_READ,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ,
     };
     use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+
+    /// RAII COM guard: calls `CoUninitialize()` on drop ONLY when `CoInitializeEx` returned
+    /// `S_OK` or `S_FALSE` (never on `RPC_E_CHANGED_MODE`). Declare FIRST so COM interfaces drop first.
+    pub struct ComGuard {
+        should_uninit: bool,
+    }
+
+    impl ComGuard {
+        pub unsafe fn init() -> Self {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            Self {
+                should_uninit: hr.is_ok(),
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
 
     // PKEY_Device_DeviceDesc = {a45c254e-df1c-4efd-8020-67d146a850e0}, pid = 2
     pub const PKEY_DEVICE_DESC: PROPERTYKEY = PROPERTYKEY {
@@ -207,8 +249,6 @@ mod win_policy {
     }
 
     pub unsafe fn create_policy_config() -> Result<(IMMDeviceEnumerator, *mut c_void), String> {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| format!("Audio enumerator error: {e}"))?;
@@ -388,6 +428,7 @@ mod win_policy {
         force: bool,
     ) -> Result<(bool, String), String> {
         unsafe {
+            let _com = ComGuard::init();
             let (enumerator, raw_pc) = create_policy_config()?;
             let pc = raw_pc as *mut RawPolicyConfig;
 
@@ -525,12 +566,10 @@ mod win_policy {
         selected_playback_name: &str,
         new_custom_name: &str,
     ) -> Result<String, String> {
-        let clean_label = new_custom_name.trim();
-        if clean_label.is_empty() {
-            return Err("Custom name cannot be empty.".into());
-        }
+        let clean_label = super::sanitize_cable_label(new_custom_name)?;
 
         unsafe {
+            let _com = ComGuard::init();
             let (enumerator, raw_pc) = create_policy_config()?;
             let pc = raw_pc as *mut RawPolicyConfig;
 
@@ -685,6 +724,8 @@ pub fn open_url_in_browser(url: &str) {
 /// and lock the WHQL Stream Audio virtual cable (`Stream Audio (Streamer Kit)`) to 48 kHz stereo
 /// while preserving Default Headphones.
 pub fn run_bundled_driver_provisioner(custom_desc: &str) -> Result<String, String> {
+    let safe_desc = sanitize_cable_label(custom_desc)?;
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -713,7 +754,7 @@ pub fn run_bundled_driver_provisioner(custom_desc: &str) -> Result<String, Strin
                 "-File",
                 &script.to_string_lossy(),
                 "-CustomDesc",
-                custom_desc,
+                &safe_desc,
                 "-CustomAdapter",
                 "Streamer Kit",
             ])
@@ -724,15 +765,15 @@ pub fn run_bundled_driver_provisioner(custom_desc: &str) -> Result<String, Strin
         if status.success() {
             Ok(format!(
                 "Installed, synced to 48 kHz, and named '{} (Streamer Kit)'! Select it under Audio Input Device in Meld Studio.",
-                custom_desc
+                safe_desc
             ))
         } else {
-            Err("Driver installation was cancelled or requires Administrator approval.".into())
+            Err("Driver installation failed, was cancelled, or requires Administrator approval.".into())
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = custom_desc;
+        let _ = safe_desc;
         Err("Only supported on Windows".into())
     }
 }

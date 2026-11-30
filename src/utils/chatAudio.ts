@@ -157,20 +157,21 @@ export function isMessageMentionOrPriority(msg: ChatMessage, streamerName: strin
  * Ensures dark Twitch/Kick user colors (like #000080 or #1a1a1a) stay crisp & readable on dark backgrounds.
  */
 export function ensureReadableAuthorColor(hex?: string): string {
-  if (!hex || !hex.startsWith("#") || (hex.length !== 7 && hex.length !== 4)) {
+  const trimmed = hex?.trim();
+  if (!trimmed || !/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(trimmed)) {
     return "#a5b4fc";
   }
   let r = 255,
     g = 255,
     b = 255;
-  if (hex.length === 7) {
-    r = parseInt(hex.slice(1, 3), 16);
-    g = parseInt(hex.slice(3, 5), 16);
-    b = parseInt(hex.slice(5, 7), 16);
+  if (trimmed.length === 7) {
+    r = parseInt(trimmed.slice(1, 3), 16);
+    g = parseInt(trimmed.slice(3, 5), 16);
+    b = parseInt(trimmed.slice(5, 7), 16);
   } else {
-    r = parseInt(hex[1] + hex[1], 16);
-    g = parseInt(hex[2] + hex[2], 16);
-    b = parseInt(hex[3] + hex[3], 16);
+    r = parseInt(trimmed[1] + trimmed[1], 16);
+    g = parseInt(trimmed[2] + trimmed[2], 16);
+    b = parseInt(trimmed[3] + trimmed[3], 16);
   }
   const lum = 0.299 * r + 0.587 * g + 0.114 * b;
   if (lum < 85) {
@@ -180,7 +181,7 @@ export function ensureReadableAuthorColor(hex?: string): string {
     const nb = Math.min(255, Math.round(b + boost));
     return `rgb(${nr}, ${ng}, ${nb})`;
   }
-  return hex;
+  return trimmed;
 }
 
 function sanitizeTextForTts(raw: string, maxChars: number): string {

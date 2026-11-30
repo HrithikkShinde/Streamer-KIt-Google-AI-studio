@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { isTauriRuntime, safeInvoke as invoke, safeListen as listen } from "../utils/tauriBridge";
-import { Music, Copy, Check, Disc3, EyeOff, Sliders, Sparkles } from "lucide-react";
+import {
+  isInteractiveRuntime,
+  isTauriRuntime,
+  safeInvoke as invoke,
+  safeListen as listen,
+} from "../utils/tauriBridge";
+import { Music, Copy, Check, Disc3, EyeOff, Sliders, Sparkles, Play, Pause, SkipForward } from "lucide-react";
 import type { MediaConfig, NowPlayingInfo } from "../types";
 
 function fmtTime(sec: number) {
@@ -33,12 +38,19 @@ export default function MusicPanel() {
   const [livePos, setLivePos] = useState(0);
   const [obsUrl, setObsUrl] = useState("http://127.0.0.1:17890/overlay/now-playing");
   const [copied, setCopied] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const cfgRef = useRef<MediaConfig>(DEFAULT_MEDIA_CFG);
 
   const inDesktopRuntime = isTauriRuntime();
+  const canRunRuntime = isInteractiveRuntime();
 
   useEffect(() => {
-    if (!inDesktopRuntime) return;
+    cfgRef.current = cfg;
+  }, [cfg]);
+
+  useEffect(() => {
+    if (!canRunRuntime) return;
     let cancelled = false;
     invoke<NowPlayingInfo>("get_now_playing")
       .then((res) => {
@@ -50,7 +62,10 @@ export default function MusicPanel() {
       .catch(() => {});
     invoke<MediaConfig>("get_media_config")
       .then((c) => {
-        if (!cancelled) setCfg(c);
+        if (!cancelled) {
+          cfgRef.current = c;
+          setCfg(c);
+        }
       })
       .catch(() => {});
     invoke<[string, string]>("get_overlay_urls")
@@ -66,7 +81,10 @@ export default function MusicPanel() {
       }
     });
     const unlistenCfg = listen<MediaConfig>("media-config-updated", (ev) => {
-      if (!cancelled) setCfg(ev.payload);
+      if (!cancelled) {
+        cfgRef.current = ev.payload;
+        setCfg(ev.payload);
+      }
     });
 
     return () => {
@@ -75,7 +93,7 @@ export default function MusicPanel() {
       unlistenCfg.then((f) => f()).catch(() => {});
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
     };
-  }, [inDesktopRuntime]);
+  }, [canRunRuntime]);
 
   // Smooth 1s client-side progress tick between GSMTC updates
   useEffect(() => {
@@ -86,12 +104,21 @@ export default function MusicPanel() {
     return () => clearInterval(t);
   }, [info.is_playing, info.duration_secs, info.title]);
 
-  const patchCfg = (partial: Partial<MediaConfig>) => {
-    setCfg((prev) => {
-      const next = { ...prev, ...partial };
-      invoke<MediaConfig>("update_media_config", { config: next }).catch(() => {});
-      return next;
-    });
+  const patchCfg = async (partial: Partial<MediaConfig>) => {
+    const prev = cfgRef.current;
+    const next = { ...prev, ...partial };
+    cfgRef.current = next;
+    setCfg(next);
+    setErrorMsg(null);
+    try {
+      const saved = await invoke<MediaConfig>("update_media_config", { config: next });
+      cfgRef.current = saved;
+      setCfg(saved);
+    } catch (err) {
+      cfgRef.current = prev;
+      setCfg(prev);
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const copyObsUrl = () => {
@@ -135,18 +162,45 @@ export default function MusicPanel() {
           </div>
         </div>
 
-        <select
-          aria-label="Media source filter"
-          value={cfg.filter_mode}
-          onChange={(e) => patchCfg({ filter_mode: e.target.value })}
-          className="bg-surface-900 border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-200"
-        >
-          <option value="all">Source: All Media Players</option>
-          <option value="music_only">Source: Spotify + YouTube Music</option>
-          <option value="spotify">Source: Spotify Only</option>
-          <option value="ytmusic">Source: YouTube Music / Browser Only</option>
-        </select>
+        <div className="flex flex-wrap items-center gap-2">
+          {!inDesktopRuntime && (
+            <>
+              <button
+                type="button"
+                onClick={() => invoke<NowPlayingInfo>("web_toggle_now_playing").catch(() => {})}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-surface-900 hover:bg-surface-700 border border-white/10 text-xs font-semibold text-zinc-200 transition"
+              >
+                {info.is_playing ? <Pause className="w-3.5 h-3.5 text-emerald-400" /> : <Play className="w-3.5 h-3.5 text-emerald-400" />}
+                {info.is_playing ? "Pause Track" : "Play Track"}
+              </button>
+              <button
+                type="button"
+                onClick={() => invoke<NowPlayingInfo>("web_next_demo_track").catch(() => {})}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-surface-900 hover:bg-surface-700 border border-white/10 text-xs font-semibold text-zinc-200 transition"
+              >
+                <SkipForward className="w-3.5 h-3.5 text-indigo-400" /> Next Track
+              </button>
+            </>
+          )}
+          <select
+            aria-label="Media source filter"
+            value={cfg.filter_mode}
+            onChange={(e) => void patchCfg({ filter_mode: e.target.value })}
+            className="bg-surface-900 border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-200"
+          >
+            <option value="all">Source: All Media Players</option>
+            <option value="music_only">Source: Spotify + YouTube Music</option>
+            <option value="spotify">Source: Spotify Only</option>
+            <option value="ytmusic">Source: YouTube Music / Browser Only</option>
+          </select>
+        </div>
       </div>
+
+      {errorMsg && (
+        <div className="px-4 py-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200">
+          Failed to save media widget settings: {errorMsg}
+        </div>
+      )}
 
       {/* Widget Customization Controls */}
       <div className="bg-surface-800 border border-white/10 rounded-2xl p-5 space-y-4">

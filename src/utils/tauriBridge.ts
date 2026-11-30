@@ -5,9 +5,7 @@ import {
   type UnlistenFn,
 } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-
-const DESKTOP_REQUIRED_MSG =
-  "Requires the Streamer Kit Windows desktop runtime (Tauri backend unavailable in browser preview).";
+import { getWebSandboxRuntime } from "./webRuntime";
 
 export function isTauriRuntime(): boolean {
   return (
@@ -17,21 +15,28 @@ export function isTauriRuntime(): boolean {
   );
 }
 
+/**
+ * True in both native Tauri desktop mode and the live Browser Sandbox runtime.
+ */
+export function isInteractiveRuntime(): boolean {
+  return typeof window !== "undefined";
+}
+
 export function safeInvoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
-  if (!isTauriRuntime()) {
-    return Promise.reject(new Error(DESKTOP_REQUIRED_MSG));
+  if (isTauriRuntime()) {
+    return tauriInvoke<T>(cmd, args);
   }
-  return tauriInvoke<T>(cmd, args);
+  return getWebSandboxRuntime().invoke<T>(cmd, args);
 }
 
 export function safeListen<T>(
   event: string,
   handler: EventCallback<T>
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
-    return Promise.resolve(() => {});
+  if (isTauriRuntime()) {
+    return tauriListen<T>(event, handler);
   }
-  return tauriListen<T>(event, handler);
+  return getWebSandboxRuntime().listen<T>(event, handler);
 }
 
 export function startWindowDragging(): Promise<void> {

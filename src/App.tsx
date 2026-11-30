@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { isTauriRuntime, safeInvoke as invoke, safeListen as listen } from "./utils/tauriBridge";
+import {
+  isInteractiveRuntime,
+  isTauriRuntime,
+  safeInvoke as invoke,
+  safeListen as listen,
+} from "./utils/tauriBridge";
 import {
   Mic,
   SlidersHorizontal,
@@ -11,13 +16,15 @@ import {
   MicOff,
   CheckCircle2,
   AlertCircle,
+  Radio,
 } from "lucide-react";
 import MicPanel from "./components/MicPanel";
 import RouterPanel from "./components/RouterPanel";
 import ChatPanel from "./components/ChatPanel";
 import MusicPanel from "./components/MusicPanel";
 import SettingsPanel from "./components/SettingsPanel";
-import type { ChatConfig, ChatMessage, FlightCheckStatus } from "./types";
+import ChatOverlayWindow from "./components/ChatOverlayWindow";
+import type { ChatConfig, ChatMessage, ChatOverlayState, FlightCheckStatus } from "./types";
 import {
   isDirectMentionOrSuperChat,
   playHeadphoneChime,
@@ -38,15 +45,17 @@ const TABS: { id: Tab; label: string; sub: string; icon: typeof Mic }[] = [
 export default function App() {
   const [activeTab, setActiveTab] = useState<Tab>("mic");
   const [flight, setFlight] = useState<FlightCheckStatus | null>(null);
+  const [webOverlay, setWebOverlay] = useState<ChatOverlayState | null>(null);
   const chatCfgRef = useRef<ChatConfig | null>(null);
   const lastChimeRef = useRef<number>(0);
   const lastAnyChatMsgRef = useRef<number>(0);
 
   const inDesktopRuntime = isTauriRuntime();
+  const canRunRuntime = isInteractiveRuntime();
 
   // Pre-Stream Flight Check & Global Alt+M Panic Mute Audio Confirmation
   useEffect(() => {
-    if (!inDesktopRuntime) return;
+    if (!canRunRuntime) return;
     let cancelled = false;
     const refreshFlight = () => {
       invoke<FlightCheckStatus>("get_flight_check")
@@ -56,22 +65,35 @@ export default function App() {
         .catch(() => {});
     };
     refreshFlight();
-    const timer = setInterval(refreshFlight, 2500);
+    const timer = setInterval(refreshFlight, 1500);
     const unlistenMute = listen<boolean>("mic-mute-changed", (ev) => {
       if (cancelled) return;
       playMuteBeep(ev.payload);
       setFlight((prev) => (prev ? { ...prev, mic_muted: ev.payload } : prev));
     });
+    const unlistenOv = !inDesktopRuntime
+      ? listen<ChatOverlayState>("chat-overlay-state", (ev) => {
+          if (!cancelled) setWebOverlay(ev.payload);
+        })
+      : Promise.resolve(() => {});
+    if (!inDesktopRuntime) {
+      invoke<ChatOverlayState>("get_chat_overlay_state")
+        .then((ov) => {
+          if (!cancelled) setWebOverlay(ov);
+        })
+        .catch(() => {});
+    }
     return () => {
       cancelled = true;
       clearInterval(timer);
       unlistenMute.then((f) => f()).catch(() => {});
+      unlistenOv.then((f) => f()).catch(() => {});
     };
-  }, [inDesktopRuntime]);
+  }, [canRunRuntime, inDesktopRuntime]);
 
   // Persistent Private Headphone Audio Cues & Whisper TTS listener (works across all tabs & when minimized to Tray!)
   useEffect(() => {
-    if (!inDesktopRuntime) return;
+    if (!canRunRuntime) return;
     let cancelled = false;
     invoke<ChatConfig>("get_chat_config")
       .then((c) => {
@@ -124,7 +146,7 @@ export default function App() {
       unlistenCfg.then((f) => f()).catch(() => {});
       unlistenMsg.then((f) => f()).catch(() => {});
     };
-  }, [inDesktopRuntime]);
+  }, [canRunRuntime]);
 
   return (
     <div className="h-screen w-screen flex bg-surface-900 text-zinc-100 overflow-hidden">
@@ -183,12 +205,26 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto p-6 space-y-4">
         {!inDesktopRuntime && (
-          <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs">
-            <AlertCircle className="w-4 h-4 flex-shrink-0 text-amber-400" />
-            <span>
-              <strong>Browser Preview Mode:</strong> Native Windows audio DSP, WASAPI routing, and
-              system tray controls run inside the Tauri desktop app (<span className="font-mono">npm run tauri dev</span> or the Windows installer).
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-xs">
+            <div className="flex items-center gap-2">
+              <Radio className="w-4 h-4 flex-shrink-0 text-emerald-400 animate-pulse" />
+              <span>
+                <strong>Live Web Sandbox Active:</strong> Test AI Mic DSP (real browser mic or test signal),
+                Audio Router dual-mix &amp; auto-ducking, live Twitch/Kick chat, Ghost HUD, Now Playing, and{" "}
+                <span className="font-mono">Alt+M</span> mute right here.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                invoke("set_chat_overlay_visible", { visible: !(webOverlay?.visible ?? false) }).catch(
+                  () => {}
+                )
+              }
+              className="px-2.5 py-1 rounded-lg bg-emerald-600/30 hover:bg-emerald-600/45 border border-emerald-400/40 text-[11px] font-bold text-emerald-100 transition"
+            >
+              {webOverlay?.visible ? "Hide Live Ghost HUD" : "Show Live Ghost HUD"}
+            </button>
           </div>
         )}
         {flight && (
@@ -270,6 +306,17 @@ export default function App() {
         {activeTab === "music" && <MusicPanel />}
         {activeTab === "settings" && <SettingsPanel />}
       </main>
+
+      {/* Embedded Live Ghost HUD Preview in Web Sandbox Mode */}
+      {!inDesktopRuntime && webOverlay?.visible && (
+        <div
+          className={`fixed bottom-5 right-5 w-[350px] h-[310px] z-50 rounded-2xl overflow-hidden ${
+            webOverlay.clickthrough ? "pointer-events-none" : "pointer-events-auto shadow-2xl"
+          }`}
+        >
+          <ChatOverlayWindow embedded />
+        </div>
+      )}
     </div>
   );
 }

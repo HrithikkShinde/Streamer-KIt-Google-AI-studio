@@ -6,22 +6,66 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse},
     routing::get,
     Json, Router,
 };
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 #[derive(Clone)]
 pub struct OverlayServerState {
     pub chat: Arc<ChatAggregator>,
     pub media: Arc<MediaMonitor>,
     pub router: Arc<AudioRouter>,
+    pub server_port: u16,
+}
+
+fn is_allowed_origin(origin: &str, port: u16) -> bool {
+    let o = origin.trim();
+    if o.eq_ignore_ascii_case("null") {
+        // OBS CEF / local sandboxed frames may send Origin: null
+        return true;
+    }
+    let allowed = [
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        "http://127.0.0.1:1420".to_string(),
+        "http://localhost:1420".to_string(),
+        "tauri://localhost".to_string(),
+        "http://tauri.localhost".to_string(),
+        "https://tauri.localhost".to_string(),
+    ];
+    allowed.iter().any(|a| a.eq_ignore_ascii_case(o))
+}
+
+fn check_ws_origin(headers: &HeaderMap, port: u16) -> bool {
+    match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(origin) => is_allowed_origin(origin, port),
+    }
 }
 
 pub async fn start_overlay_server(state: OverlayServerState, port: u16) {
+    let allowed_origins: Vec<HeaderValue> = [
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        "http://127.0.0.1:1420".to_string(),
+        "http://localhost:1420".to_string(),
+        "tauri://localhost".to_string(),
+        "http://tauri.localhost".to_string(),
+        "https://tauri.localhost".to_string(),
+    ]
+    .into_iter()
+    .filter_map(|o| HeaderValue::from_str(&o).ok())
+    .collect();
+
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(allowed_origins))
+        .allow_methods([Method::GET]);
+
     let app = Router::new()
         .route("/overlay/chat", get(chat_overlay_html))
         .route("/overlay/now-playing", get(now_playing_overlay_html))
@@ -34,12 +78,21 @@ pub async fn start_overlay_server(state: OverlayServerState, port: u16) {
         .route("/ws/vod-mix", get(ws_vod_mix_handler))
         .route("/ws/music-mix", get(ws_music_mix_handler))
         .route("/api/now-playing", get(api_now_playing))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state);
 
     let addr = format!("127.0.0.1:{port}");
-    if let Ok(listener) = tokio::net::TcpListener::bind(&addr).await {
-        let _ = axum::serve(listener, app).await;
+    match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => {
+            if let Err(e) = axum::serve(listener, app).await {
+                eprintln!("[StreamerKit] Overlay server stopped with error on {addr}: {e}");
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "[StreamerKit] Failed to bind local OBS overlay server on {addr} (port may be in use): {e}"
+            );
+        }
     }
 }
 
@@ -48,24 +101,39 @@ async fn api_now_playing(State(st): State<OverlayServerState>) -> impl IntoRespo
 }
 
 async fn ws_stream_mix_handler(
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
     State(st): State<OverlayServerState>,
 ) -> impl IntoResponse {
+    if !check_ws_origin(&headers, st.server_port) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.on_upgrade(move |socket| handle_pcm_ws(socket, st.router.live_tx.subscribe()))
+        .into_response()
 }
 
 async fn ws_vod_mix_handler(
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
     State(st): State<OverlayServerState>,
 ) -> impl IntoResponse {
+    if !check_ws_origin(&headers, st.server_port) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.on_upgrade(move |socket| handle_pcm_ws(socket, st.router.vod_tx.subscribe()))
+        .into_response()
 }
 
 async fn ws_music_mix_handler(
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
     State(st): State<OverlayServerState>,
 ) -> impl IntoResponse {
+    if !check_ws_origin(&headers, st.server_port) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.on_upgrade(move |socket| handle_pcm_ws(socket, st.router.music_tx.subscribe()))
+        .into_response()
 }
 
 async fn handle_pcm_ws(
@@ -174,26 +242,53 @@ registerProcessor('pcm-ring-processor', PcmRingProcessor);
 
 let ctx = null;
 let node = null;
+let audioInitPromise = null;
 
 async function ensureAudio() {{
-  if (ctx) {{
+  if (ctx && node) {{
     if (ctx.state === 'suspended') await ctx.resume().catch(() => {{}});
     return;
   }}
-  ctx = new AudioContext({{ sampleRate: 48000, latencyHint: 'interactive' }});
-  const blobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], {{ type: 'application/javascript' }}));
-  await ctx.audioWorklet.addModule(blobUrl);
-  node = new AudioWorkletNode(ctx, 'pcm-ring-processor', {{ outputChannelCount: [2] }});
-  node.connect(ctx.destination);
-  if (ctx.state === 'suspended') await ctx.resume().catch(() => {{}});
+  if (audioInitPromise) {{
+    await audioInitPromise;
+    return;
+  }}
+  audioInitPromise = (async () => {{
+    let localCtx = null;
+    let blobUrl = null;
+    try {{
+      localCtx = new AudioContext({{ sampleRate: 48000, latencyHint: 'interactive' }});
+      blobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], {{ type: 'application/javascript' }}));
+      await localCtx.audioWorklet.addModule(blobUrl);
+      const localNode = new AudioWorkletNode(localCtx, 'pcm-ring-processor', {{ outputChannelCount: [2] }});
+      localNode.connect(localCtx.destination);
+      ctx = localCtx;
+      node = localNode;
+      if (ctx.state === 'suspended') await ctx.resume().catch(() => {{}});
+    }} catch (err) {{
+      if (localCtx) {{
+        await localCtx.close().catch(() => {{}});
+      }}
+      ctx = null;
+      node = null;
+      console.error('[StreamerKit] AudioWorklet init failed:', err);
+    }} finally {{
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+      audioInitPromise = null;
+    }}
+  }})();
+  await audioInitPromise;
 }}
 
-function connectWs() {{
-  ensureAudio();
+async function connectWs() {{
+  await ensureAudio();
   const ws = new WebSocket(`ws://${{location.host}}${{WS_PATH}}`);
   ws.binaryType = 'arraybuffer';
   ws.onmessage = (ev) => {{
-    if (!node) return;
+    if (!node) {{
+      ensureAudio();
+      return;
+    }}
     const i16 = new Int16Array(ev.data);
     const frames = i16.length >> 1;
     const fL = new Float32Array(frames);
@@ -217,44 +312,68 @@ connectWs();
 }
 
 async fn ws_chat_handler(
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
     State(st): State<OverlayServerState>,
 ) -> impl IntoResponse {
+    if !check_ws_origin(&headers, st.server_port) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.on_upgrade(move |socket| handle_chat_ws(socket, st))
+        .into_response()
 }
 
 async fn handle_chat_ws(mut socket: WebSocket, st: OverlayServerState) {
     let mut rx = st.chat.tx.subscribe();
-    while let Ok(msg) = rx.recv().await {
-        if st.chat.is_message_blocked(&msg) {
-            continue;
-        }
-        if let Ok(json) = serde_json::to_string(&msg) {
-            if socket.send(Message::Text(json)).await.is_err() {
-                break;
+    loop {
+        match rx.recv().await {
+            Ok(msg) => {
+                if st.chat.is_message_blocked(&msg) {
+                    continue;
+                }
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    if socket.send(Message::Text(json)).await.is_err() {
+                        break;
+                    }
+                }
             }
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => break,
         }
     }
 }
 
 async fn ws_media_handler(
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
     State(st): State<OverlayServerState>,
 ) -> impl IntoResponse {
+    if !check_ws_origin(&headers, st.server_port) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.on_upgrade(move |socket| handle_media_ws(socket, st))
+        .into_response()
 }
 
 async fn handle_media_ws(mut socket: WebSocket, st: OverlayServerState) {
     let init = st.media.get_overlay_payload();
     if let Ok(json) = serde_json::to_string(&init) {
-        let _ = socket.send(Message::Text(json)).await;
+        if socket.send(Message::Text(json)).await.is_err() {
+            return;
+        }
     }
     let mut rx = st.media.overlay_tx.subscribe();
-    while let Ok(payload) = rx.recv().await {
-        if let Ok(json) = serde_json::to_string(&payload) {
-            if socket.send(Message::Text(json)).await.is_err() {
-                break;
+    loop {
+        match rx.recv().await {
+            Ok(payload) => {
+                if let Ok(json) = serde_json::to_string(&payload) {
+                    if socket.send(Message::Text(json)).await.is_err() {
+                        break;
+                    }
+                }
             }
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => break,
         }
     }
 }
@@ -315,19 +434,28 @@ async fn chat_overlay_html() -> Html<&'static str> {
     }
   }
 
+  function safePlatform(raw) {
+    return Object.prototype.hasOwnProperty.call(labels, raw) ? raw : 'other';
+  }
+  function safeHexColor(raw) {
+    return typeof raw === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(raw.trim()) ? raw.trim() : '#ffffff';
+  }
+
   function connect() {
     const ws = new WebSocket(`ws://${location.host}/ws/chat`);
     ws.onmessage = (ev) => {
-      const m = JSON.parse(ev.data);
+      let m;
+      try { m = JSON.parse(ev.data); } catch { return; }
+      const plat = safePlatform(m.platform);
       const el = document.createElement('div');
-      el.className = `msg ${m.platform}`;
+      el.className = `msg ${plat}`;
       const badge = document.createElement('span');
-      badge.className = `badge b-${m.platform}`;
-      badge.textContent = labels[m.platform] || m.platform.toUpperCase();
+      badge.className = `badge b-${plat}`;
+      badge.textContent = labels[plat] || 'CHAT';
       const author = document.createElement('span');
       author.className = 'author';
-      author.style.color = m.color || '#fff';
-      author.textContent = m.author + ':';
+      author.style.color = safeHexColor(m.color);
+      author.textContent = String(m.author || 'Viewer') + ':';
       const text = document.createElement('span');
       appendRichText(text, m.text);
       el.append(badge, author, text);

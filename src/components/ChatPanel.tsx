@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { isTauriRuntime, safeInvoke as invoke, safeListen as listen } from "../utils/tauriBridge";
+import { isInteractiveRuntime, safeInvoke as invoke, safeListen as listen } from "../utils/tauriBridge";
 import {
   Eye,
   EyeOff,
@@ -147,9 +147,10 @@ export default function ChatPanel() {
   const feedContainerRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef<boolean>(true);
   const saveTimerRef = useRef<number | null>(null);
+  const pendingConfigRef = useRef<ChatConfig | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
-  const inDesktopRuntime = isTauriRuntime();
+  const inDesktopRuntime = isInteractiveRuntime();
 
   useEffect(() => {
     let cancelled = false;
@@ -231,7 +232,16 @@ export default function ChatPanel() {
       unlistenOv.then((f) => f()).catch(() => {});
       unlistenCfg.then((f) => f()).catch(() => {});
       clearInterval(timer);
-      if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current);
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        if (pendingConfigRef.current) {
+          invoke<ChatConfig>("update_chat_config", { config: pendingConfigRef.current }).catch(
+            () => {}
+          );
+          pendingConfigRef.current = null;
+        }
+      }
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
     };
   }, [inDesktopRuntime]);
@@ -274,20 +284,28 @@ export default function ChatPanel() {
   const patchConfig = (partial: Partial<ChatConfig>) => {
     setConfig((prev) => {
       const next = { ...prev, ...partial };
+      pendingConfigRef.current = next;
       if (saveTimerRef.current !== null) {
         clearTimeout(saveTimerRef.current);
       }
       saveTimerRef.current = window.setTimeout(() => {
         saveTimerRef.current = null;
+        pendingConfigRef.current = null;
         invoke<ChatConfig>("update_chat_config", { config: next }).catch(() => {});
-      }, 90);
+      }, 250);
       return next;
     });
   };
 
   const handleConnect = async () => {
+    const latest = pendingConfigRef.current ?? config;
+    if (saveTimerRef.current !== null) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      pendingConfigRef.current = null;
+    }
     try {
-      const st = await invoke<ChatStatus>("connect_chats", { config });
+      const st = await invoke<ChatStatus>("connect_chats", { config: latest });
       setStatus(st);
     } catch {
       // Desktop runtime required

@@ -206,7 +206,12 @@ fn save_custom_mic_preset(state: State<'_, AppState>, name: String) -> Vec<Sonar
 
 #[tauri::command]
 fn get_mic_settings(state: State<'_, AppState>) -> MicDspSettings {
-    state.mic.settings.lock().unwrap().clone()
+    state
+        .mic
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 #[tauri::command]
@@ -399,9 +404,18 @@ fn rename_stream_cable_windows(
     new_custom_name: String,
 ) -> Result<String, String> {
     let res = rename_virtual_cable_endpoints(&selected_device_name, &new_custom_name)?;
+    let trimmed_new = new_custom_name.trim().to_string();
+    let low_new = trimmed_new.to_lowercase();
+    let resolved_name = state
+        .router
+        .list_cable_options("")
+        .into_iter()
+        .find(|opt| !opt.is_mic_cable && opt.cpal_name.to_lowercase().contains(&low_new))
+        .map(|opt| opt.cpal_name)
+        .unwrap_or(selected_device_name);
     let _ = state
         .router
-        .set_stream_cable(selected_device_name, Some(new_custom_name));
+        .set_stream_cable(resolved_name, Some(trimmed_new));
     Ok(res)
 }
 
@@ -732,12 +746,22 @@ fn update_chat_config(
 
 #[tauri::command]
 fn get_chat_status(state: State<'_, AppState>) -> ChatStatus {
-    state.chat.status.lock().unwrap().clone()
+    state
+        .chat
+        .status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 #[tauri::command]
 fn get_chat_overlay_state(state: State<'_, AppState>) -> ChatOverlayState {
-    state.chat.overlay_state.lock().unwrap().clone()
+    state
+        .chat
+        .overlay_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 #[tauri::command]
@@ -765,13 +789,25 @@ async fn connect_chats(
 #[tauri::command]
 fn disconnect_chats(state: State<'_, AppState>) -> ChatStatus {
     state.chat.stop_all();
-    state.chat.status.lock().unwrap().clone()
+    state
+        .chat
+        .status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 #[tauri::command]
 fn send_test_chat_messages(state: State<'_, AppState>) {
     let streamer_tag = {
-        let name = state.chat.config.lock().unwrap().streamer_name.trim().to_string();
+        let name = state
+            .chat
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streamer_name
+            .trim()
+            .to_string();
         if name.is_empty() {
             "@streamer".to_string()
         } else {
@@ -864,8 +900,7 @@ pub fn run() {
     let app_settings = Arc::new(AppSettingsManager::new());
     let init_cfg = app_settings.get();
 
-    let mic = Arc::new(MicEngine::new());
-    mic.set_ultra_low_latency(init_cfg.ultra_low_latency);
+    let mic = Arc::new(MicEngine::new_with_latency(init_cfg.ultra_low_latency));
 
     let router = AudioRouter::new(mic.clone());
     let chat = Arc::new(ChatAggregator::new());
@@ -885,6 +920,8 @@ pub fn run() {
 
     let app_settings_win_evt = app_settings.clone();
     let app_settings_setup = app_settings.clone();
+    let mic_win_evt = mic.clone();
+    let chat_win_evt = chat.clone();
     let mic_setup = mic.clone();
     let router_win_evt = router.clone();
     let router_setup = router.clone();
@@ -903,6 +940,8 @@ pub fn run() {
                         let _ = window.set_skip_taskbar(true);
                         let _ = window.hide();
                     } else {
+                        chat_win_evt.stop_all();
+                        mic_win_evt.stop();
                         router_win_evt.restore_all_sessions_on_exit();
                         window.app_handle().exit(0);
                     }
@@ -1028,11 +1067,18 @@ pub fn run() {
                         let _ = app_handle.emit("app-settings-updated", ());
                     }
                     "toggle_bypass" => {
-                        let mut s = mic_for_menu.settings.lock().unwrap().clone();
+                        let mut s = mic_for_menu
+                            .settings
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
                         s.bypass = !s.bypass;
-                        mic_for_menu.update_settings(s);
+                        let updated = mic_for_menu.update_settings(s);
+                        let _ = app_handle.emit("mic-settings-updated", &updated);
                     }
                     "quit" => {
+                        chat_for_menu.stop_all();
+                        mic_for_menu.stop();
                         router_for_menu.restore_all_sessions_on_exit();
                         app_handle.exit(0);
                     }
@@ -1060,6 +1106,7 @@ pub fn run() {
                 chat: chat.clone(),
                 media: media.clone(),
                 router: router_setup.clone(),
+                server_port,
             };
             tauri::async_runtime::spawn(async move {
                 start_overlay_server(server_state, server_port).await;
@@ -1070,13 +1117,23 @@ pub fn run() {
             let handle_chat = handle.clone();
             let chat_recent_ref = chat.clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(msg) = chat_rx.recv().await {
-                    if chat_recent_ref.is_message_blocked(&msg) {
-                        chat_recent_ref.record_blocked();
-                        continue;
+                use tokio::sync::broadcast::error::RecvError;
+                loop {
+                    match chat_rx.recv().await {
+                        Ok(msg) => {
+                            if chat_recent_ref.is_message_blocked(&msg) {
+                                chat_recent_ref.record_blocked();
+                                continue;
+                            }
+                            chat_recent_ref.record_recent(msg.clone());
+                            let _ = handle_chat.emit("chat-message", &msg);
+                        }
+                        Err(RecvError::Lagged(skipped)) => {
+                            eprintln!("[StreamerKit] Chat bridge lagged by {skipped} messages; continuing.");
+                            continue;
+                        }
+                        Err(RecvError::Closed) => break,
                     }
-                    chat_recent_ref.record_recent(msg.clone());
-                    let _ = handle_chat.emit("chat-message", &msg);
                 }
             });
 
@@ -1084,8 +1141,15 @@ pub fn run() {
             let mut media_rx = media.tx.subscribe();
             let handle_media = handle.clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(info) = media_rx.recv().await {
-                    let _ = handle_media.emit("media-update", &info);
+                use tokio::sync::broadcast::error::RecvError;
+                loop {
+                    match media_rx.recv().await {
+                        Ok(info) => {
+                            let _ = handle_media.emit("media-update", &info);
+                        }
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    }
                 }
             });
 
@@ -1192,7 +1256,14 @@ pub fn run() {
                     const HK_SHOW: i32 = 9103; // Alt + G
                     const HK_MUTE: i32 = 9104; // Alt + M
 
-                    let mut registered = false;
+                    let mut registered_ids: Vec<i32> = Vec::new();
+                    let mut was_enabled = false;
+                    let hotkey_defs: [(i32, u32, &str); 4] = [
+                        (HK_PEEK, 0x43, "Alt+C (Peek Chat)"),
+                        (HK_LOCK, 0x4C, "Alt+L (Lock HUD)"),
+                        (HK_SHOW, 0x47, "Alt+G (Toggle HUD)"),
+                        (HK_MUTE, 0x4D, "Alt+M (Mute Mic)"),
+                    ];
                     loop {
                         let want_enabled = chat_hk
                             .config
@@ -1201,19 +1272,23 @@ pub fn run() {
                             .unwrap_or(true);
 
                         unsafe {
-                            if want_enabled && !registered {
+                            if want_enabled && !was_enabled {
                                 let mods = MOD_ALT | MOD_NOREPEAT;
-                                let _ = RegisterHotKey(None, HK_PEEK, mods, 0x43); // 'C'
-                                let _ = RegisterHotKey(None, HK_LOCK, mods, 0x4C); // 'L'
-                                let _ = RegisterHotKey(None, HK_SHOW, mods, 0x47); // 'G'
-                                let _ = RegisterHotKey(None, HK_MUTE, mods, 0x4D); // 'M'
-                                registered = true;
-                            } else if !want_enabled && registered {
-                                let _ = UnregisterHotKey(None, HK_PEEK);
-                                let _ = UnregisterHotKey(None, HK_LOCK);
-                                let _ = UnregisterHotKey(None, HK_SHOW);
-                                let _ = UnregisterHotKey(None, HK_MUTE);
-                                registered = false;
+                                for &(id, vk, label) in &hotkey_defs {
+                                    if RegisterHotKey(None, id, mods, vk).is_ok() {
+                                        registered_ids.push(id);
+                                    } else {
+                                        eprintln!(
+                                            "[StreamerKit] Global hotkey {label} could not be registered (already used by another app)."
+                                        );
+                                    }
+                                }
+                                was_enabled = true;
+                            } else if !want_enabled && was_enabled {
+                                for id in registered_ids.drain(..) {
+                                    let _ = UnregisterHotKey(None, id);
+                                }
+                                was_enabled = false;
                             }
 
                             let mut msg = MSG::default();

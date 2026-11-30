@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { isTauriRuntime, safeInvoke as invoke, safeListen as listen } from "../utils/tauriBridge";
+import { useEffect, useRef, useState } from "react";
+import { isInteractiveRuntime, safeInvoke as invoke, safeListen as listen } from "../utils/tauriBridge";
 import {
   Settings,
   Mic,
@@ -40,6 +40,8 @@ export default function SettingsPanel() {
   const [cfg, setCfg] = useState<AppGlobalSettings | null>(null);
   const [hwMic, setHwMic] = useState<HwMicStatus | null>(null);
   const [savedBanner, setSavedBanner] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const savedTimerRef = useRef<number | null>(null);
 
   const refreshAll = async () => {
     const [s, m] = await Promise.all([
@@ -50,7 +52,7 @@ export default function SettingsPanel() {
     setHwMic(m);
   };
 
-  const inDesktopRuntime = isTauriRuntime();
+  const inDesktopRuntime = isInteractiveRuntime();
 
   useEffect(() => {
     if (!inDesktopRuntime) return;
@@ -63,34 +65,53 @@ export default function SettingsPanel() {
     });
     return () => {
       clearInterval(id);
+      if (savedTimerRef.current !== null) clearTimeout(savedTimerRef.current);
       unlistenPromise.then((fn) => fn()).catch(() => {});
     };
   }, [inDesktopRuntime]);
 
   const pushCfg = async (next: AppGlobalSettings) => {
+    const prev = cfg;
+    setErrorBanner(null);
     setCfg(next);
-    const saved = await invoke<AppGlobalSettings>("update_app_settings", {
-      settings: next,
-    });
-    setCfg(saved);
-    const m = await invoke<HwMicStatus>("get_hw_mic_status");
-    setHwMic(m);
-    setSavedBanner(true);
-    setTimeout(() => setSavedBanner(false), 1400);
+    try {
+      const saved = await invoke<AppGlobalSettings>("update_app_settings", {
+        settings: next,
+      });
+      setCfg(saved);
+      const m = await invoke<HwMicStatus>("get_hw_mic_status");
+      setHwMic(m);
+      setSavedBanner(true);
+      if (savedTimerRef.current !== null) clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = window.setTimeout(() => {
+        savedTimerRef.current = null;
+        setSavedBanner(false);
+      }, 1400);
+    } catch (e) {
+      if (prev) setCfg(prev);
+      setErrorBanner(String(e));
+    }
   };
 
   const applyHwVolume = async (pct: number, lock?: boolean) => {
-    const status = await invoke<HwMicStatus>("set_hw_mic_volume", {
-      volumePct: pct,
-      lockVolume: lock ?? null,
-    });
-    setHwMic(status);
-    if (cfg) {
-      setCfg({
-        ...cfg,
-        hw_mic_target_pct: status.target_pct,
-        lock_hw_mic_volume: status.locked,
+    setErrorBanner(null);
+    try {
+      const status = await invoke<HwMicStatus>("set_hw_mic_volume", {
+        volumePct: pct,
+        lockVolume: lock ?? null,
       });
+      setHwMic(status);
+      setCfg((prev) =>
+        prev
+          ? {
+              ...prev,
+              hw_mic_target_pct: status.target_pct,
+              lock_hw_mic_volume: status.locked,
+            }
+          : prev
+      );
+    } catch (e) {
+      setErrorBanner(String(e));
     }
   };
 
@@ -126,6 +147,11 @@ export default function SettingsPanel() {
         </div>
 
         <div className="flex items-center gap-2.5">
+          {errorBanner && (
+            <span className="text-xs font-semibold text-rose-400 max-w-xs truncate" title={errorBanner}>
+              {errorBanner}
+            </span>
+          )}
           {savedBanner && (
             <span className="flex items-center gap-1 text-xs font-semibold text-emerald-400">
               <CheckCircle2 className="w-3.5 h-3.5" /> Saved

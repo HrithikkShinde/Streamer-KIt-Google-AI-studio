@@ -145,12 +145,99 @@ impl MediaMonitor {
         let config = self.config.clone();
 
         std::thread::spawn(move || {
-            let mut last_key = String::new();
-            let mut cached_thumb: Option<String> = None;
+            run_media_poll_loop(current, tx, overlay_tx, config);
+        });
+    }
+}
 
-            loop {
-                let cfg = config.lock().map(|g| g.clone()).unwrap_or_default();
-                if let Some(mut info) = poll_gsmtc(&cfg.filter_mode, &last_key, &cached_thumb) {
+fn classify_platform(app_id: &str, title: &str, artist: &str, album: &str) -> String {
+    let lower_app = app_id.to_lowercase();
+    if lower_app.contains("spotify") {
+        return "spotify".into();
+    }
+    if lower_app.contains("music.youtube")
+        || lower_app.contains("ytmusic")
+        || lower_app.contains("youtube music")
+        || lower_app.contains("th-ch.youtube-music")
+    {
+        return "ytmusic".into();
+    }
+
+    let is_browser = lower_app.contains("chrome")
+        || lower_app.contains("msedge")
+        || lower_app.contains("brave")
+        || lower_app.contains("firefox")
+        || lower_app.contains("opera")
+        || lower_app.contains("vivaldi");
+
+    if is_browser {
+        let lower_title = title.to_lowercase();
+        let lower_artist = artist.to_lowercase();
+        let lower_album = album.to_lowercase();
+        let non_music_video = lower_artist.contains("twitch")
+            || lower_title.contains("twitch")
+            || lower_artist.contains("netflix")
+            || lower_title.contains("netflix")
+            || lower_artist.contains("kick")
+            || lower_artist.contains("disney+")
+            || lower_artist.contains("prime video")
+            || lower_artist.contains("crunchyroll")
+            || lower_artist.contains("tiktok");
+
+        if !non_music_video
+            && (!lower_album.trim().is_empty()
+                || lower_artist.contains("youtube music")
+                || lower_title.contains("youtube music")
+                || lower_artist.ends_with(" - topic"))
+        {
+            return "ytmusic".into();
+        }
+    }
+
+    "other".into()
+}
+
+#[cfg(windows)]
+fn run_media_poll_loop(
+    current: Arc<Mutex<NowPlayingInfo>>,
+    tx: broadcast::Sender<NowPlayingInfo>,
+    overlay_tx: broadcast::Sender<MediaOverlayPayload>,
+    config: Arc<Mutex<MediaConfig>>,
+) {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    let _com = unsafe { ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()) };
+    let mut cached_manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
+    let mut last_key = String::new();
+    let mut cached_thumb: Option<String> = None;
+
+    loop {
+        let cfg = config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        if cached_manager.is_none() {
+            cached_manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                .ok()
+                .and_then(|op| op.get().ok());
+        }
+
+        if let Some(ref manager) = cached_manager {
+            match poll_gsmtc(manager, &cfg.filter_mode, &last_key, &cached_thumb) {
+                Some(mut info) => {
                     let key = format!("{}|{}|{}", info.source_app, info.title, info.artist);
                     if key != last_key {
                         last_key = key;
@@ -159,12 +246,11 @@ impl MediaMonitor {
                         info.thumbnail_data_url = cached_thumb.clone();
                     }
 
-                    let changed = if let Ok(mut cur) = current.lock() {
+                    let changed = {
+                        let mut cur = current.lock().unwrap_or_else(|e| e.into_inner());
                         let c = *cur != info;
                         *cur = info.clone();
                         c
-                    } else {
-                        false
                     };
                     if changed {
                         let _ = tx.send(info.clone());
@@ -174,47 +260,26 @@ impl MediaMonitor {
                         });
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(800));
+                None => {
+                    // Re-acquire manager on next tick if WinRT session manager became stale
+                    cached_manager = None;
+                }
             }
-        });
-    }
-}
-
-fn classify_platform(app_id: &str) -> String {
-    let lower = app_id.to_lowercase();
-    if lower.contains("spotify") {
-        "spotify".into()
-    } else if lower.contains("music.youtube")
-        || lower.contains("ytmusic")
-        || lower.contains("youtube music")
-        || lower.contains("chrome")
-        || lower.contains("msedge")
-        || lower.contains("brave")
-        || lower.contains("firefox")
-    {
-        "ytmusic".into()
-    } else {
-        "other".into()
+        }
+        std::thread::sleep(std::time::Duration::from_millis(800));
     }
 }
 
 #[cfg(windows)]
 fn poll_gsmtc(
+    manager: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager,
     filter_mode: &str,
     last_key: &str,
     cached_thumb: &Option<String>,
 ) -> Option<NowPlayingInfo> {
     use base64::Engine;
-    use windows::Media::Control::{
-        GlobalSystemMediaTransportControlsSessionManager,
-        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
-    };
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus;
     use windows::Storage::Streams::DataReader;
-
-    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .ok()?
-        .get()
-        .ok()?;
 
     let sessions = manager.GetSessions().ok()?;
     let mut chosen = None;
@@ -225,7 +290,15 @@ fn poll_gsmtc(
             .SourceAppUserModelId()
             .map(|h| h.to_string())
             .unwrap_or_default();
-        let platform = classify_platform(&app_id);
+
+        let Ok(props) = s.TryGetMediaPropertiesAsync().and_then(|op| op.get()) else {
+            continue;
+        };
+        let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
+        let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
+        let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
+
+        let platform = classify_platform(&app_id, &title, &artist, &album);
 
         let matches_filter = match filter_mode {
             "spotify" => platform == "spotify",
@@ -244,23 +317,18 @@ fn poll_gsmtc(
             .unwrap_or(false);
 
         if is_playing {
-            chosen = Some((s, app_id, platform, true));
+            chosen = Some((s, props, app_id, platform, title, artist, album, true));
             break;
         }
         if chosen.is_none() {
-            chosen = Some((s, app_id, platform, false));
+            chosen = Some((s, props, app_id, platform, title, artist, album, false));
         }
     }
 
-    let (session, app_id, platform, is_playing) = match chosen {
+    let (session, props, app_id, platform, title, artist, album, is_playing) = match chosen {
         Some(c) => c,
         None => return Some(NowPlayingInfo::default()),
     };
-
-    let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
-    let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
-    let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
-    let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
 
     let (position_secs, duration_secs) = session
         .GetTimelineProperties()
@@ -286,10 +354,11 @@ fn poll_gsmtc(
             .ok()
             .and_then(|op| op.get().ok())
             .and_then(|stream| {
-                let size = stream.Size().ok()? as u32;
-                if size == 0 || size > 5_000_000 {
+                let size_u64 = stream.Size().ok()?;
+                if size_u64 == 0 || size_u64 > 5_000_000 {
                     return None;
                 }
+                let size = size_u64 as u32;
                 let content_type = stream
                     .ContentType()
                     .map(|h| h.to_string())
@@ -323,10 +392,10 @@ fn poll_gsmtc(
 }
 
 #[cfg(not(windows))]
-fn poll_gsmtc(
-    _filter_mode: &str,
-    _last_key: &str,
-    _cached_thumb: &Option<String>,
-) -> Option<NowPlayingInfo> {
-    Some(NowPlayingInfo::default())
+fn run_media_poll_loop(
+    _current: Arc<Mutex<NowPlayingInfo>>,
+    _tx: broadcast::Sender<NowPlayingInfo>,
+    _overlay_tx: broadcast::Sender<MediaOverlayPayload>,
+    _config: Arc<Mutex<MediaConfig>>,
+) {
 }

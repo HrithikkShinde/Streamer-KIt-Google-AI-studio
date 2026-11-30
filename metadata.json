@@ -1,0 +1,7 @@
+{
+  "name": "Streamer Kit",
+  "description": "All-in-one studio audio DSP, dual-mix audio router, multi-platform Ghost HUD chat, and Now Playing overlay suite.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}

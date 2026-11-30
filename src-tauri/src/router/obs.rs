@@ -123,10 +123,12 @@ pub async fn auto_configure_obs(
             )
         })?;
 
+    const OBS_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
     // 1. Receive Hello (Op 0)
-    let hello_txt = ws
-        .next()
+    let hello_txt = tokio::time::timeout(OBS_IO_TIMEOUT, ws.next())
         .await
+        .map_err(|_| "Timed out waiting for OBS WebSocket Hello handshake.".to_string())?
         .ok_or("OBS closed WebSocket before sending Hello")?
         .map_err(|e| e.to_string())?
         .into_text()
@@ -156,16 +158,20 @@ pub async fn auto_configure_obs(
     if let Some(a) = auth_field {
         identify_d["authentication"] = Value::String(a);
     }
-    ws.send(Message::Text(
-        json!({ "op": 1, "d": identify_d }).to_string(),
-    ))
+    tokio::time::timeout(
+        OBS_IO_TIMEOUT,
+        ws.send(Message::Text(
+            json!({ "op": 1, "d": identify_d }).to_string(),
+        )),
+    )
     .await
+    .map_err(|_| "Timed out sending OBS Identify message.".to_string())?
     .map_err(|e| e.to_string())?;
 
     // 3. Wait for Identified (Op 2)
-    let ident_resp = ws
-        .next()
+    let ident_resp = tokio::time::timeout(OBS_IO_TIMEOUT, ws.next())
         .await
+        .map_err(|_| "Timed out waiting for OBS authentication response.".to_string())?
         .ok_or("OBS closed connection during authentication — check your OBS WebSocket password.")?
         .map_err(|e| e.to_string())?
         .into_text()
@@ -175,7 +181,7 @@ pub async fn auto_configure_obs(
         return Err("OBS WebSocket authentication failed — double-check your password.".into());
     }
 
-    // Helper to send a request (Op 6) and wait for matching response (Op 7)
+    // Helper to send a request (Op 6) and wait for matching response (Op 7) with a strict deadline
     async fn obs_req(
         ws: &mut tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -184,6 +190,7 @@ pub async fn auto_configure_obs(
         req_type: &str,
         req_data: Value,
     ) -> Result<Value, String> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
         let payload = json!({
             "op": 6,
             "d": {
@@ -192,11 +199,18 @@ pub async fn auto_configure_obs(
                 "requestData": req_data
             }
         });
-        ws.send(Message::Text(payload.to_string()))
+        tokio::time::timeout_at(deadline, ws.send(Message::Text(payload.to_string())))
             .await
+            .map_err(|_| format!("Timed out sending OBS request '{req_type}'."))?
             .map_err(|e| e.to_string())?;
 
-        while let Some(Ok(msg)) = ws.next().await {
+        loop {
+            let next_msg = tokio::time::timeout_at(deadline, ws.next())
+                .await
+                .map_err(|_| format!("Timed out waiting for OBS reply to '{req_type}'."))?;
+            let Some(Ok(msg)) = next_msg else {
+                return Err("Lost connection to OBS".into());
+            };
             if let Ok(txt) = msg.into_text() {
                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                     if v.get("op").and_then(|o| o.as_u64()) == Some(7)
@@ -207,7 +221,6 @@ pub async fn auto_configure_obs(
                 }
             }
         }
-        Err("Lost connection to OBS".into())
     }
 
     // 4. Get current active scene

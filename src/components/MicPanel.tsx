@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { isTauriRuntime, safeInvoke as invoke } from "../utils/tauriBridge";
+import { isInteractiveRuntime, safeInvoke as invoke, safeListen as listen } from "../utils/tauriBridge";
 import {
   Play,
   Square,
@@ -323,7 +323,7 @@ export default function MicPanel() {
     }
   };
 
-  const inDesktopRuntime = isTauriRuntime();
+  const inDesktopRuntime = isInteractiveRuntime();
 
   useEffect(() => {
     if (!inDesktopRuntime) return;
@@ -374,10 +374,18 @@ export default function MicPanel() {
 
   useEffect(() => {
     if (!inDesktopRuntime) return;
+    let cancelled = false;
+    const unlistenPromise = listen<MicDspSettings>("mic-settings-updated", (ev) => {
+      if (!cancelled) setSettings(ev.payload);
+    });
     const id = setInterval(() => {
       invoke<MicMeterSnapshot>("get_mic_meters").then(setMeters).catch(() => {});
     }, 65);
-    return () => clearInterval(id);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+      unlistenPromise.then((fn) => fn()).catch(() => {});
+    };
   }, [inDesktopRuntime]);
 
   const persistPrefs = (
@@ -395,29 +403,43 @@ export default function MicPanel() {
   };
 
   const pushSettings = async (next: MicDspSettings) => {
+    const prev = settings;
     setSettings(next);
-    await invoke("update_mic_settings", { settings: next });
+    try {
+      await invoke("update_mic_settings", { settings: next });
+    } catch (e) {
+      if (prev) setSettings(prev);
+      setError(String(e));
+    }
   };
 
   const handleApplyPreset = async (presetId: string) => {
-    const updated = await invoke<MicDspSettings | null>("apply_mic_preset", { presetId });
-    if (updated) {
-      setSettings(updated);
-      setPickerOpen(false);
+    try {
+      const updated = await invoke<MicDspSettings | null>("apply_mic_preset", { presetId });
+      if (updated) {
+        setSettings(updated);
+        setPickerOpen(false);
+      }
+    } catch (e) {
+      setError(String(e));
     }
   };
 
   const handleSaveCustomPreset = async () => {
     const trimmed = newPresetName.trim();
     if (!trimmed) return;
-    const all = await invoke<SonarMicPreset[]>("save_custom_mic_preset", { name: trimmed });
-    setPresets(all);
-    const created = all[all.length - 1];
-    if (created && settings) {
-      setSettings({ ...settings, active_preset_id: created.id });
+    try {
+      const all = await invoke<SonarMicPreset[]>("save_custom_mic_preset", { name: trimmed });
+      setPresets(all);
+      const created = all[all.length - 1];
+      if (created && settings) {
+        setSettings({ ...settings, active_preset_id: created.id });
+      }
+      setNewPresetName("");
+      setSaveModalOpen(false);
+    } catch (e) {
+      setError(String(e));
     }
-    setNewPresetName("");
-    setSaveModalOpen(false);
   };
 
   const isVirtualCableSelected =
@@ -459,7 +481,11 @@ export default function MicPanel() {
   const handleToggleRun = async () => {
     setError(null);
     if (meters.running) {
-      await invoke("stop_mic_engine");
+      try {
+        await invoke("stop_mic_engine");
+      } catch (e) {
+        setError(String(e));
+      }
     } else {
       try {
         persistPrefs(selectedInput, selectedOutput, autoStartMic, favorites);
@@ -467,6 +493,12 @@ export default function MicPanel() {
           inputDevice: selectedInput || null,
           outputDevice: selectedOutput === "None (Metering Only)" ? null : selectedOutput,
         });
+        invoke<[AudioDeviceInfo[], AudioDeviceInfo[]]>("list_audio_devices")
+          .then(([ins, outs]) => {
+            setInputs(ins);
+            setOutputs(outs);
+          })
+          .catch(() => {});
       } catch (e) {
         setError(String(e));
       }

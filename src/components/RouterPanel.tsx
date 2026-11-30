@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { isTauriRuntime, safeInvoke as invoke } from "../utils/tauriBridge";
+import { isInteractiveRuntime, safeInvoke as invoke } from "../utils/tauriBridge";
 import {
   Headphones,
   Radio,
@@ -275,6 +275,7 @@ export default function RouterPanel() {
     null
   );
   const [copied, setCopied] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   const refreshRouter = async () => {
     const st = await invoke<RouterState>("refresh_audio_router");
@@ -285,7 +286,7 @@ export default function RouterPanel() {
     }
   };
 
-  const inDesktopRuntime = isTauriRuntime();
+  const inDesktopRuntime = isInteractiveRuntime();
 
   useEffect(() => {
     if (!inDesktopRuntime) return;
@@ -309,51 +310,72 @@ export default function RouterPanel() {
     return () => {
       clearInterval(meterTimer);
       clearInterval(sessionTimer);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
     };
   }, [inDesktopRuntime]);
 
   const pushStrip = async (nextStrip: StripConfig) => {
     if (!state) return;
+    const prev = state;
     setState({
       ...state,
       strips: state.strips.map((s) => (s.id === nextStrip.id ? nextStrip : s)),
     });
-    const saved = await invoke<RouterState>("update_router_strip", {
-      strip: nextStrip,
-    });
-    setState(saved);
+    try {
+      const saved = await invoke<RouterState>("update_router_strip", {
+        strip: nextStrip,
+      });
+      setState(saved);
+    } catch {
+      setState(prev);
+    }
   };
 
   const assignApp = async (appKey: string, stripId: string | null) => {
-    const saved = await invoke<RouterState>("assign_router_app", {
-      appKey,
-      stripId,
-    });
-    setState(saved);
-    setOpenPickerStrip(null);
+    try {
+      const saved = await invoke<RouterState>("assign_router_app", {
+        appKey,
+        stripId,
+      });
+      setState(saved);
+      setOpenPickerStrip(null);
+    } catch (e) {
+      setRenameFeedback({ ok: false, msg: String(e) });
+    }
   };
 
   const pushMaster = async (patch: Partial<RouterState>) => {
     if (!state) return;
+    const prev = state;
     const merged = { ...state, ...patch };
     setState(merged);
-    const saved = await invoke<RouterState>("update_router_master", {
-      monitorMasterVolume: merged.monitor_master_volume,
-      streamMasterVolume: merged.stream_master_volume,
-      monitorMasterMuted: merged.monitor_master_muted,
-      streamPrivacyShield: merged.stream_privacy_shield,
-      previewStreamInHeadphones: merged.preview_stream_in_headphones,
-      autoDuckEnabled: merged.auto_duck_enabled,
-    });
-    setState(saved);
+    try {
+      const saved = await invoke<RouterState>("update_router_master", {
+        monitorMasterVolume: merged.monitor_master_volume,
+        streamMasterVolume: merged.stream_master_volume,
+        monitorMasterMuted: merged.monitor_master_muted,
+        streamPrivacyShield: merged.stream_privacy_shield,
+        previewStreamInHeadphones: merged.preview_stream_in_headphones,
+        autoDuckEnabled: merged.auto_duck_enabled,
+      });
+      setState(saved);
+    } catch {
+      setState(prev);
+    }
   };
 
   const handleSelectStreamCable = async (devName: string) => {
-    const saved = await invoke<RouterState>("set_router_stream_cable", {
-      deviceName: devName,
-      customLabel: customLabelInput.trim() || "Stream Mix",
-    });
-    setState(saved);
+    try {
+      const saved = await invoke<RouterState>("set_router_stream_cable", {
+        deviceName: devName,
+        customLabel: customLabelInput.trim() || "Stream Mix",
+      });
+      setState(saved);
+    } catch (e) {
+      setRenameFeedback({ ok: false, msg: String(e) });
+    }
   };
 
   const handleInstallBundledDriver = async () => {
@@ -431,9 +453,17 @@ export default function RouterPanel() {
   };
 
   const copyUrl = (key: string, val: string) => {
-    navigator.clipboard.writeText(val);
-    setCopied(key);
-    setTimeout(() => setCopied(null), 1400);
+    navigator.clipboard
+      ?.writeText(val)
+      .then(() => {
+        setCopied(key);
+        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopied(null);
+        }, 1400);
+      })
+      .catch(() => {});
   };
 
   if (!inDesktopRuntime) {

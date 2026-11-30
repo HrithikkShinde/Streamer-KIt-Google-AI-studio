@@ -8,11 +8,31 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Validate label inputs strictly before any elevation or Core Audio property writes
+$CustomDesc = $CustomDesc.Trim()
+$CustomAdapter = $CustomAdapter.Trim()
+if ($CustomDesc -notmatch '^[A-Za-z0-9 _\-\(\)\./&\+]{1,64}$') {
+    Write-Error "Invalid CustomDesc label: use 1-64 standard characters (letters, numbers, spaces, - _ . ( ) / & +)."
+    exit 2
+}
+if ($CustomAdapter -notmatch '^[A-Za-z0-9 _\-\(\)\./&\+]{1,64}$') {
+    Write-Error "Invalid CustomAdapter label."
+    exit 2
+}
+
 # 1. Ensure Administrator privileges (standard Windows driver installation UAC prompt)
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    $argList = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -CustomDesc `"$CustomDesc`" -CustomAdapter `"$CustomAdapter`""
-    $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
+    $safeScript = $PSCommandPath.Replace('"', '')
+    $elevArgs = @(
+        "-NoProfile",
+        "-ExecutionPolicy", "Bypass",
+        "-WindowStyle", "Hidden",
+        "-File", "`"$safeScript`"",
+        "-CustomDesc", "`"$CustomDesc`"",
+        "-CustomAdapter", "`"$CustomAdapter`""
+    )
+    $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $elevArgs -Verb RunAs -Wait -PassThru
     exit $proc.ExitCode
 }
 
@@ -357,8 +377,14 @@ $setupExe = Join-Path $PSScriptRoot "stream-cable\HiFiCableAsioBridgeSetup.exe"
 $existingEndpoints = Find-HiFiCableEndpoints
 $alreadyPresent = ($existingEndpoints.Length -ge 2)
 
-if (-not $alreadyPresent -and (Test-Path $setupExe)) {
-    Start-Process -FilePath $setupExe -ArgumentList "-i -H -n" -WorkingDirectory (Split-Path $setupExe) -WindowStyle Hidden -Wait | Out-Null
+$setupExitCode = 0
+if (-not $alreadyPresent) {
+    if (-not (Test-Path $setupExe)) {
+        Write-Error "Bundled Hi-Fi Cable driver installer not found at $setupExe"
+        exit 3
+    }
+    $setupProc = Start-Process -FilePath $setupExe -ArgumentList "-i -H -n" -WorkingDirectory (Split-Path $setupExe) -WindowStyle Hidden -Wait -PassThru
+    $setupExitCode = $setupProc.ExitCode
     # Wait up to 10 seconds for Windows PnP to enumerate BOTH Render & Capture endpoints
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         Start-Sleep -Milliseconds 500
@@ -373,14 +399,24 @@ if (-not $alreadyPresent -and (Test-Path $setupExe)) {
 
 # 6. Pre-rename AND lock BOTH Render & Capture endpoints to bit-perfect 48,000 Hz 2ch PCM (eliminates Hi-Fi Cable "tap tap tap"!)
 $targetEndpoints = Find-HiFiCableEndpoints
-foreach ($epId in $targetEndpoints) {
-    [StreamerKitAudio.AudioProvisioner]::RenameEndpoint($epId, $CustomDesc, $CustomAdapter) | Out-Null
-}
+$syncOk = $false
 if ($targetEndpoints.Length -gt 0) {
-    [StreamerKitAudio.AudioProvisioner]::ConfigureBitPerfect48k($targetEndpoints) | Out-Null
+    foreach ($epId in $targetEndpoints) {
+        [StreamerKitAudio.AudioProvisioner]::RenameEndpoint($epId, $CustomDesc, $CustomAdapter) | Out-Null
+    }
+    $syncOk = [StreamerKitAudio.AudioProvisioner]::ConfigureBitPerfect48k($targetEndpoints)
 }
 
 # Re-verify defaults one final time
 [StreamerKitAudio.AudioProvisioner]::RestoreDefault($origRenderConsole)
 [StreamerKitAudio.AudioProvisioner]::RestoreDefault($origCaptureConsole)
+
+if ($targetEndpoints.Length -eq 0) {
+    Write-Error "No Stream Audio / Hi-Fi Cable endpoints were detected after installation (setup exit code: $setupExitCode)."
+    exit 4
+}
+if (-not $syncOk) {
+    Write-Error "Virtual cable installed, but 48 kHz bit-perfect format sync failed."
+    exit 5
+}
 exit 0
