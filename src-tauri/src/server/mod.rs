@@ -280,9 +280,20 @@ async function ensureAudio() {{
   await audioInitPromise;
 }}
 
+let activeWs = null;
+let reconnectTimer = null;
+
 async function connectWs() {{
+  if (reconnectTimer !== null) {{
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }}
+  if (activeWs && (activeWs.readyState === WebSocket.OPEN || activeWs.readyState === WebSocket.CONNECTING)) {{
+    return;
+  }}
   await ensureAudio();
   const ws = new WebSocket(`ws://${{location.host}}${{WS_PATH}}`);
+  activeWs = ws;
   ws.binaryType = 'arraybuffer';
   ws.onmessage = (ev) => {{
     if (!node) {{
@@ -299,7 +310,15 @@ async function connectWs() {{
     }}
     node.port.postMessage([fL, fR], [fL.buffer, fR.buffer]);
   }};
-  ws.onclose = () => setTimeout(connectWs, 1200);
+  ws.onerror = () => {{
+    try {{ ws.close(); }} catch (_e) {{}}
+  }};
+  ws.onclose = () => {{
+    if (activeWs === ws) activeWs = null;
+    if (reconnectTimer === null) {{
+      reconnectTimer = setTimeout(connectWs, 1200);
+    }}
+  }};
 }}
 
 window.addEventListener('click', () => ensureAudio());
@@ -409,12 +428,21 @@ async fn chat_overlay_html() -> Html<&'static str> {
   const chat = document.getElementById('chat');
   const labels = { twitch: 'TWITCH', 'yt-h': 'YT HORIZ', 'yt-v': 'YT VERT', kick: 'KICK' };
   const emoteMap = new Map();
+  const safeEmoteId = (id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id);
   Promise.allSettled([
     fetch('https://7tv.io/v3/emote-sets/global').then(r => r.json()).then(d => {
-      for (const e of (d.emotes || [])) emoteMap.set(e.name, `https://cdn.7tv.app/emote/${e.id}/1x.webp`);
+      for (const e of (d.emotes || [])) {
+        if (e && typeof e.name === 'string' && safeEmoteId(e.id)) {
+          emoteMap.set(e.name, `https://cdn.7tv.app/emote/${e.id}/1x.webp`);
+        }
+      }
     }),
     fetch('https://api.betterttv.net/3/cached/emotes/global').then(r => r.json()).then(list => {
-      for (const e of (list || [])) if (!emoteMap.has(e.code)) emoteMap.set(e.code, `https://cdn.betterttv.net/emote/${e.id}/1x`);
+      for (const e of (list || [])) {
+        if (e && typeof e.code === 'string' && safeEmoteId(e.id) && !emoteMap.has(e.code)) {
+          emoteMap.set(e.code, `https://cdn.betterttv.net/emote/${e.id}/1x`);
+        }
+      }
     })
   ]).catch(() => {});
 
@@ -567,25 +595,39 @@ async fn now_playing_overlay_html() -> Html<&'static str> {
   }
   setInterval(renderProgress, 500);
 
+  const ALLOWED_THEMES = { glass: true, pill: true, vinyl: true };
+  const ALLOWED_PLATS = { spotify: true, ytmusic: true, other: true };
+  function safeThumbUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const s = raw.trim();
+    if (/^data:image\/(png|jpeg|jpg|webp|gif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(s)) return s;
+    if (/^https:\/\/[^\s"'<>]+$/i.test(s)) return s;
+    return '';
+  }
+
   function connect() {
     const ws = new WebSocket(`ws://${location.host}/ws/media`);
     ws.onmessage = (ev) => {
-      const data = JSON.parse(ev.data);
+      let data;
+      try { data = JSON.parse(ev.data); } catch { return; }
+      if (!data || typeof data !== 'object') return;
       const m = data.info || data;
       const cfg = data.config || { theme: 'glass', hide_when_paused: false, show_progress: true, show_platform_badge: true };
 
       title.textContent = m.title || 'Nothing Playing';
       artist.textContent = m.artist || m.album || '';
-      const plat = m.platform || 'other';
+      const plat = Object.prototype.hasOwnProperty.call(ALLOWED_PLATS, m.platform) ? m.platform : 'other';
+      const theme = Object.prototype.hasOwnProperty.call(ALLOWED_THEMES, cfg.theme) ? cfg.theme : 'glass';
 
-      card.className = `card theme-${cfg.theme || 'glass'} ${m.is_playing ? 'playing' : 'paused'} ${cfg.hide_when_paused && !m.is_playing ? 'hidden-idle' : ''}`;
+      card.className = `card theme-${theme} ${m.is_playing ? 'playing' : 'paused'} ${cfg.hide_when_paused && !m.is_playing ? 'hidden-idle' : ''}`;
       pill.className = `pill ${plat} ${cfg.show_platform_badge === false ? 'hidden' : ''}`;
       pill.textContent = plat === 'spotify' ? 'SPOTIFY' : plat === 'ytmusic' ? 'YT MUSIC' : 'MEDIA';
       prog.className = `progress-wrap ${cfg.show_progress === false ? 'hidden' : ''}`;
       bar.className = `bar-fill ${plat}`;
 
-      if (m.thumbnail_data_url) {
-        art.src = m.thumbnail_data_url;
+      const thumb = safeThumbUrl(m.thumbnail_data_url);
+      if (thumb) {
+        art.src = thumb;
         art.classList.add('visible');
         disc.style.display = 'none';
       } else {
@@ -593,8 +635,8 @@ async fn now_playing_overlay_html() -> Html<&'static str> {
         disc.style.display = 'block';
       }
 
-      livePos = m.position_secs || 0;
-      liveDur = m.duration_secs || 0;
+      livePos = Number.isFinite(m.position_secs) ? m.position_secs : 0;
+      liveDur = Number.isFinite(m.duration_secs) ? m.duration_secs : 0;
       livePlaying = !!m.is_playing;
       lastTick = Date.now();
       renderProgress();

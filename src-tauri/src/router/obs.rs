@@ -225,11 +225,23 @@ pub async fn auto_configure_obs(
 
     // 4. Get current active scene
     let scene_resp = obs_req(&mut ws, "get-scene", "GetCurrentProgramScene", json!({})).await?;
+    if scene_resp
+        .pointer("/d/requestStatus/result")
+        .and_then(|b| b.as_bool())
+        == Some(false)
+    {
+        let reason = scene_resp
+            .pointer("/d/requestStatus/comment")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown OBS error");
+        return Err(format!("Could not read current OBS scene: {reason}"));
+    }
     let scene_name = scene_resp
         .pointer("/d/responseData/currentProgramSceneName")
         .or_else(|| scene_resp.pointer("/d/responseData/sceneName"))
         .and_then(|v| v.as_str())
-        .unwrap_or("Scene")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OBS did not return an active scene name. Create or select a scene in OBS first.".to_string())?
         .to_string();
 
     let stream_url = format!("http://127.0.0.1:{overlay_port}/overlay/stream-audio");
@@ -262,7 +274,7 @@ pub async fn auto_configure_obs(
         .and_then(|b| b.as_bool())
         == Some(false)
     {
-        let _ = obs_req(
+        let upd_live = obs_req(
             &mut ws,
             "upd-live",
             "SetInputSettings",
@@ -272,7 +284,21 @@ pub async fn auto_configure_obs(
                 "overlay": true
             }),
         )
-        .await;
+        .await?;
+        if upd_live
+            .pointer("/d/requestStatus/result")
+            .and_then(|b| b.as_bool())
+            == Some(false)
+        {
+            let reason = upd_live
+                .pointer("/d/requestStatus/comment")
+                .or_else(|| create_live.pointer("/d/requestStatus/comment"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("OBS rejected the browser audio source");
+            return Err(format!(
+                "Failed to create or update 'StreamerKit — Live Stream Mix': {reason}"
+            ));
+        }
     }
     let _ = obs_req(
         &mut ws,
@@ -319,7 +345,7 @@ pub async fn auto_configure_obs(
         .and_then(|b| b.as_bool())
         == Some(false)
     {
-        let _ = obs_req(
+        let upd_vod = obs_req(
             &mut ws,
             "upd-vod",
             "SetInputSettings",
@@ -329,7 +355,21 @@ pub async fn auto_configure_obs(
                 "overlay": true
             }),
         )
-        .await;
+        .await?;
+        if upd_vod
+            .pointer("/d/requestStatus/result")
+            .and_then(|b| b.as_bool())
+            == Some(false)
+        {
+            let reason = upd_vod
+                .pointer("/d/requestStatus/comment")
+                .or_else(|| create_vod.pointer("/d/requestStatus/comment"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("OBS rejected the VOD audio source");
+            return Err(format!(
+                "Failed to create or update 'StreamerKit — VOD Safe Mix': {reason}"
+            ));
+        }
     }
     let _ = obs_req(
         &mut ws,
@@ -350,10 +390,11 @@ pub async fn auto_configure_obs(
     .await;
 
     // 7. Mute OBS built-in "Desktop Audio" so OBS doesn't double-capture raw system sound!
-    for desk_name in ["Desktop Audio", "Desktop Audio 2"] {
+    for (idx, desk_name) in ["Desktop Audio", "Desktop Audio 2"].iter().enumerate() {
+        let req_id = format!("mute-desk-{idx}");
         let _ = obs_req(
             &mut ws,
-            "mute-desk",
+            &req_id,
             "SetInputMute",
             json!({ "inputName": desk_name, "inputMuted": true }),
         )

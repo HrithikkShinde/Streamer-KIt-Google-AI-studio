@@ -100,6 +100,24 @@ export interface MicMeterSnapshot {
   has_test_clip: boolean;
   test_clip_secs: number;
   route_status: string;
+  latency_total_ms?: number;
+  latency_input_ms?: number;
+  latency_dsp_ms?: number;
+  latency_algo_ms?: number;
+  latency_output_ms?: number;
+  latency_health?: "healthy" | "warn" | "critical" | "recovering" | "stopped" | string;
+  underrun_count?: number;
+  backlog_trim_count?: number;
+  recovering?: boolean;
+  recovery_count?: number;
+  last_recovery_reason?: string;
+}
+
+export interface AudioRecoveryEvent {
+  kind: "recovering" | "recovered" | "failed" | string;
+  message: string;
+  timestamp: string;
+  recovery_count: number;
 }
 
 export interface AudioDeviceInfo {
@@ -238,6 +256,10 @@ export interface FlightCheckStatus {
   stream_cable_active: boolean;
   ghost_hud_capture_hidden: boolean;
   connected_chats: number;
+  latency_total_ms?: number;
+  latency_health?: "healthy" | "warn" | "critical" | "recovering" | "stopped" | string;
+  mic_recovering?: boolean;
+  recovery_count?: number;
 }
 
 export interface NowPlayingInfo {
@@ -269,6 +291,7 @@ export interface AppGlobalSettings {
   lock_hw_mic_volume: boolean;
   hw_mic_target_pct: number;
   ultra_low_latency: boolean;
+  auto_recover_audio: boolean;
 }
 
 export interface HwMicStatus {

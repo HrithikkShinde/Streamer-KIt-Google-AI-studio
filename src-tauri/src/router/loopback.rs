@@ -283,7 +283,7 @@ fn run_process_loopback_thread(
                 }
 
                 let silent = (buf_flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
-                if num_frames > 0 {
+                if num_frames > 0 && num_frames <= 48_000 {
                     if let Ok(mut q) = ring.lock() {
                         if silent || data_ptr.is_null() {
                             for _ in 0..num_frames {

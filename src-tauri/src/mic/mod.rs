@@ -192,6 +192,28 @@ pub struct MicMeterSnapshot {
     pub has_test_clip: bool,
     pub test_clip_secs: f32,
     pub route_status: String,
+    #[serde(default)]
+    pub latency_total_ms: f32,
+    #[serde(default)]
+    pub latency_input_ms: f32,
+    #[serde(default)]
+    pub latency_dsp_ms: f32,
+    #[serde(default)]
+    pub latency_algo_ms: f32,
+    #[serde(default)]
+    pub latency_output_ms: f32,
+    #[serde(default)]
+    pub latency_health: String,
+    #[serde(default)]
+    pub underrun_count: u32,
+    #[serde(default)]
+    pub backlog_trim_count: u32,
+    #[serde(default)]
+    pub recovering: bool,
+    #[serde(default)]
+    pub recovery_count: u32,
+    #[serde(default)]
+    pub last_recovery_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1133,13 +1155,13 @@ impl LinearResampler {
 
 /// Smooth bidirectional clock-drift compensation for the decoupled WASAPI output ring buffer.
 /// Keeps latency tightly bounded (~25ms low-lat / ~40ms safe) and prevents BOTH latency drift
-/// buildup AND periodic rhythmic underrun clicks.
+/// buildup AND periodic rhythmic underrun clicks. Returns `true` if the hard ceiling trimmed excess audio.
 fn push_with_drift_compensation(
     q: &mut VecDeque<f32>,
     out_final: &[f32],
     out_sr: usize,
     low_lat: bool,
-) {
+) -> bool {
     let target_len = if low_lat {
         (out_sr / 40).max(1200) // ~25 ms steady cushion @ 48 kHz
     } else {
@@ -1184,7 +1206,55 @@ fn push_with_drift_compensation(
         for _ in 0..drop_n {
             q.pop_front();
         }
+        return true;
     }
+    false
+}
+
+/// Estimates algorithmic lookahead + STFT framing latency (ms) of the currently active DSP chain.
+pub fn estimate_algo_latency_ms(cfg: &MicDspSettings) -> f32 {
+    if cfg.bypass {
+        return 0.0;
+    }
+    let lookahead_ms = (LOOKAHEAD_SAMPLES + LIMITER_LOOKAHEAD) as f32 / DSP_SAMPLE_RATE * 1000.0;
+    let ai_ms = if cfg.ai_noise_canceling.enabled && cfg.ai_noise_canceling.mix > 0.01 {
+        if cfg.ai_noise_canceling.engine.eq_ignore_ascii_case("rnnoise") {
+            10.0
+        } else {
+            20.0 // DeepFilterNet3 STFT overlap window
+        }
+    } else {
+        0.0
+    };
+    lookahead_ms + ai_ms
+}
+
+/// Classifies real-time mic pipeline health for the Live Latency Monitor.
+pub fn classify_latency_health(
+    running: bool,
+    recovering: bool,
+    total_ms: f32,
+    dsp_frame_ms: f32,
+) -> &'static str {
+    if recovering {
+        return "recovering";
+    }
+    if !running {
+        return "stopped";
+    }
+    if total_ms >= 95.0 || dsp_frame_ms >= 8.5 {
+        "critical"
+    } else if total_ms >= 68.0 || dsp_frame_ms >= 6.0 {
+        "warn"
+    } else {
+        "healthy"
+    }
+}
+
+/// Returns `true` when wall-clock time jumped significantly past a watchdog sleep interval,
+/// indicating Windows resumed from Sleep, Modern Standby, or Hibernation.
+pub fn detect_sleep_wake_jump(wall_elapsed_ms: i64, expected_interval_ms: i64) -> bool {
+    wall_elapsed_ms - expected_interval_ms >= 3500
 }
 
 /// Trims stale excess input samples if a transient OS/game stall backed up the raw queue,
@@ -1229,8 +1299,9 @@ impl OutputUnderrunGuard {
         }
     }
 
+    /// Pulls next sample and returns `(sample, entered_new_underrun)`.
     #[inline]
-    fn next_sample(&mut self, q: &mut VecDeque<f32>) -> f32 {
+    fn next_sample(&mut self, q: &mut VecDeque<f32>) -> (f32, bool) {
         match q.pop_front() {
             Some(v) => {
                 if self.in_underrun {
@@ -1246,12 +1317,13 @@ impl OutputUnderrunGuard {
                     v
                 };
                 self.last_s = out;
-                out
+                (out, false)
             }
             None => {
+                let fresh_underrun = !self.in_underrun;
                 self.in_underrun = true;
                 self.last_s *= 0.965;
-                self.last_s
+                (self.last_s, fresh_underrun)
             }
         }
     }
@@ -1274,6 +1346,24 @@ pub struct MicEngine {
     pub ultra_low_latency: Arc<AtomicBool>,
     pub muted: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    desired_running: Arc<AtomicBool>,
+    recovering: Arc<AtomicBool>,
+    recovery_count: Arc<AtomicU32>,
+    last_recovery_reason: Arc<Mutex<String>>,
+    last_requested_input: Arc<Mutex<Option<String>>>,
+    last_requested_output: Arc<Mutex<Option<String>>>,
+    stream_error_flag: Arc<AtomicBool>,
+    last_stream_error: Arc<Mutex<Option<String>>>,
+    input_callback_ticks: Arc<AtomicU64>,
+    output_callback_ticks: Arc<AtomicU64>,
+    has_output_stream: Arc<AtomicBool>,
+    input_buffer_ms_bits: Arc<AtomicU32>,
+    dsp_frame_ms_bits: Arc<AtomicU32>,
+    algo_latency_ms_bits: Arc<AtomicU32>,
+    output_buffer_ms_bits: Arc<AtomicU32>,
+    total_latency_ms_bits: Arc<AtomicU32>,
+    underrun_count: Arc<AtomicU32>,
+    backlog_trim_count: Arc<AtomicU32>,
     input_db_bits: Arc<AtomicU32>,
     output_db_bits: Arc<AtomicU32>,
     noise_floor_bits: Arc<AtomicU32>,
@@ -1292,6 +1382,7 @@ pub struct MicEngine {
     stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     worker_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     test_play_stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    lifecycle_lock: Mutex<()>,
 }
 
 impl MicEngine {
@@ -1398,6 +1489,24 @@ impl MicEngine {
             ultra_low_latency: Arc::new(AtomicBool::new(ultra_low_latency)),
             muted: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
+            desired_running: Arc::new(AtomicBool::new(false)),
+            recovering: Arc::new(AtomicBool::new(false)),
+            recovery_count: Arc::new(AtomicU32::new(0)),
+            last_recovery_reason: Arc::new(Mutex::new(String::new())),
+            last_requested_input: Arc::new(Mutex::new(None)),
+            last_requested_output: Arc::new(Mutex::new(None)),
+            stream_error_flag: Arc::new(AtomicBool::new(false)),
+            last_stream_error: Arc::new(Mutex::new(None)),
+            input_callback_ticks: Arc::new(AtomicU64::new(0)),
+            output_callback_ticks: Arc::new(AtomicU64::new(0)),
+            has_output_stream: Arc::new(AtomicBool::new(false)),
+            input_buffer_ms_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            dsp_frame_ms_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            algo_latency_ms_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            output_buffer_ms_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            total_latency_ms_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            underrun_count: Arc::new(AtomicU32::new(0)),
+            backlog_trim_count: Arc::new(AtomicU32::new(0)),
             input_db_bits: Arc::new(AtomicU32::new((-90.0_f32).to_bits())),
             output_db_bits: Arc::new(AtomicU32::new((-90.0_f32).to_bits())),
             noise_floor_bits: Arc::new(AtomicU32::new((-70.0_f32).to_bits())),
@@ -1416,6 +1525,7 @@ impl MicEngine {
             stop_tx: Mutex::new(None),
             worker_join: Mutex::new(None),
             test_play_stop_tx: Mutex::new(None),
+            lifecycle_lock: Mutex::new(()),
         };
 
         let auto_cfg = engine.profile.lock().ok().map(|p| {
@@ -1596,8 +1706,37 @@ impl MicEngine {
 
     pub fn get_meters(&self) -> MicMeterSnapshot {
         let clip_len = self.test_clip_48k.lock().map(|v| v.len()).unwrap_or(0);
+        let is_running = self.running.load(Ordering::Relaxed);
+        let is_recovering = self.recovering.load(Ordering::Relaxed);
+        let lat_in = if is_running {
+            f32::from_bits(self.input_buffer_ms_bits.load(Ordering::Relaxed))
+        } else {
+            0.0
+        };
+        let lat_dsp = if is_running {
+            f32::from_bits(self.dsp_frame_ms_bits.load(Ordering::Relaxed))
+        } else {
+            0.0
+        };
+        let lat_algo = if is_running {
+            f32::from_bits(self.algo_latency_ms_bits.load(Ordering::Relaxed))
+        } else {
+            0.0
+        };
+        let lat_out = if is_running {
+            f32::from_bits(self.output_buffer_ms_bits.load(Ordering::Relaxed))
+        } else {
+            0.0
+        };
+        let lat_total = if is_running {
+            f32::from_bits(self.total_latency_ms_bits.load(Ordering::Relaxed))
+        } else {
+            0.0
+        };
+        let health = classify_latency_health(is_running, is_recovering, lat_total, lat_dsp);
+
         MicMeterSnapshot {
-            running: self.running.load(Ordering::Relaxed),
+            running: is_running,
             muted: self.muted.load(Ordering::Relaxed),
             input_db: f32::from_bits(self.input_db_bits.load(Ordering::Relaxed)),
             output_db: f32::from_bits(self.output_db_bits.load(Ordering::Relaxed)),
@@ -1615,6 +1754,21 @@ impl MicEngine {
             has_test_clip: clip_len > 4800,
             test_clip_secs: clip_len as f32 / DSP_SAMPLE_RATE,
             route_status: self.route_status.lock().map(|g| g.clone()).unwrap_or_default(),
+            latency_total_ms: lat_total,
+            latency_input_ms: lat_in,
+            latency_dsp_ms: lat_dsp,
+            latency_algo_ms: lat_algo,
+            latency_output_ms: lat_out,
+            latency_health: health.to_string(),
+            underrun_count: self.underrun_count.load(Ordering::Relaxed),
+            backlog_trim_count: self.backlog_trim_count.load(Ordering::Relaxed),
+            recovering: is_recovering,
+            recovery_count: self.recovery_count.load(Ordering::Relaxed),
+            last_recovery_reason: self
+                .last_recovery_reason
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -1822,7 +1976,7 @@ impl MicEngine {
         }
     }
 
-    pub fn stop(&self) {
+    fn stop_unlocked(&self) {
         self.stop_test_record();
         self.stop_test_playback();
         if let Ok(mut tx) = self.stop_tx.lock() {
@@ -1836,8 +1990,156 @@ impl MicEngine {
             }
         }
         self.running.store(false, Ordering::Relaxed);
+        self.has_output_stream.store(false, Ordering::Relaxed);
+        self.input_buffer_ms_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.dsp_frame_ms_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.algo_latency_ms_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.output_buffer_ms_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.total_latency_ms_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
         if let Ok(mut st) = self.route_status.lock() {
             *st = "Stopped".into();
+        }
+    }
+
+    pub fn stop(&self) {
+        let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_unlocked();
+    }
+
+    /// Explicit user-requested stop: disables auto-recovery until the user starts the mic again.
+    pub fn set_user_stopped(&self) {
+        let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.desired_running.store(false, Ordering::SeqCst);
+        self.recovering.store(false, Ordering::SeqCst);
+        self.stream_error_flag.store(false, Ordering::SeqCst);
+        self.stop_unlocked();
+    }
+
+    /// Tears down a dead/stalled stream while keeping `desired_running = true` so the watchdog recovers it.
+    pub fn stop_for_recovery(&self, reason: &str) {
+        let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.recovering.store(true, Ordering::SeqCst);
+        self.stop_unlocked();
+        if let Ok(mut st) = self.route_status.lock() {
+            *st = format!("Auto-recovering: {reason}");
+        }
+    }
+
+    pub fn wants_running(&self) -> bool {
+        self.desired_running.load(Ordering::Relaxed)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn is_recovering(&self) -> bool {
+        self.recovering.load(Ordering::Relaxed)
+    }
+
+    pub fn mark_recovering(&self, active: bool, status_msg: Option<&str>) {
+        self.recovering.store(active, Ordering::SeqCst);
+        if let Some(msg) = status_msg {
+            if let Ok(mut st) = self.route_status.lock() {
+                *st = msg.to_string();
+            }
+        }
+    }
+
+    pub fn take_stream_fault(&self) -> Option<String> {
+        if self.stream_error_flag.swap(false, Ordering::SeqCst) {
+            let msg = self
+                .last_stream_error
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .unwrap_or_else(|| "Audio stream interrupted".into());
+            Some(msg)
+        } else {
+            None
+        }
+    }
+
+    pub fn audio_heartbeat_ticks(&self) -> (u64, u64, bool) {
+        (
+            self.input_callback_ticks.load(Ordering::Relaxed),
+            self.output_callback_ticks.load(Ordering::Relaxed),
+            self.has_output_stream.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn requested_devices(&self) -> (Option<String>, Option<String>) {
+        let inp = self
+            .last_requested_input
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let outp = self
+            .last_requested_output
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        (inp, outp)
+    }
+
+    pub fn reset_health_counters(&self) {
+        self.underrun_count.store(0, Ordering::Relaxed);
+        self.backlog_trim_count.store(0, Ordering::Relaxed);
+    }
+
+    pub fn recovery_count(&self) -> u32 {
+        self.recovery_count.load(Ordering::Relaxed)
+    }
+
+    /// Attempts to reconnect the user's exact requested mic & output cable after sleep/wake or USB hot-plug.
+    /// If the user's pinned USB mic is still unplugged, returns `Err` without falling back to a wrong mic.
+    pub fn attempt_auto_recovery(&self, reason: &str) -> Result<String, String> {
+        if !self.wants_running() {
+            self.recovering.store(false, Ordering::SeqCst);
+            return Err("Mic engine is stopped by user".into());
+        }
+
+        let (req_in, req_out) = self.requested_devices();
+
+        if let Some(ref pinned_in) = req_in {
+            let available_ins = Self::list_input_devices();
+            if !available_ins.iter().any(|d| d.name == *pinned_in) {
+                let wait_msg = format!("Waiting for '{pinned_in}' to reconnect...");
+                self.mark_recovering(true, Some(&wait_msg));
+                return Err(wait_msg);
+            }
+        } else if Self::list_input_devices().is_empty() {
+            let wait_msg = "Waiting for an audio input device...".to_string();
+            self.mark_recovering(true, Some(&wait_msg));
+            return Err(wait_msg);
+        }
+
+        if let Some(ref pinned_out) = req_out {
+            if pinned_out != "None (Metering Only)" {
+                let available_outs = Self::list_output_devices();
+                if !available_outs.iter().any(|d| d.name == *pinned_out) {
+                    let wait_msg = format!("Waiting for output '{pinned_out}' to reconnect...");
+                    self.mark_recovering(true, Some(&wait_msg));
+                    return Err(wait_msg);
+                }
+            }
+        }
+
+        self.mark_recovering(true, Some(&format!("Reconnecting mic ({reason})...")));
+        match self.start(req_in, req_out) {
+            Ok(()) => {
+                self.recovering.store(false, Ordering::SeqCst);
+                self.recovery_count.fetch_add(1, Ordering::Relaxed);
+                let msg = format!("Recovered mic automatically ({reason})");
+                if let Ok(mut r) = self.last_recovery_reason.lock() {
+                    *r = msg.clone();
+                }
+                Ok(msg)
+            }
+            Err(e) => {
+                self.mark_recovering(true, Some(&format!("Retrying mic recovery: {e}")));
+                Err(e)
+            }
         }
     }
 
@@ -1846,7 +2148,21 @@ impl MicEngine {
     }
 
     pub fn start(&self, input_name: Option<String>, output_name: Option<String>) -> Result<(), String> {
-        self.stop();
+        let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_unlocked();
+        self.desired_running.store(true, Ordering::SeqCst);
+        self.stream_error_flag.store(false, Ordering::SeqCst);
+        if let Ok(mut e) = self.last_stream_error.lock() {
+            *e = None;
+        }
+        if let Ok(mut ri) = self.last_requested_input.lock() {
+            *ri = input_name.clone();
+        }
+        if let Ok(mut ro) = self.last_requested_output.lock() {
+            *ro = output_name.clone();
+        }
+        self.input_callback_ticks.store(0, Ordering::Relaxed);
+        self.output_callback_ticks.store(0, Ordering::Relaxed);
 
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -1856,6 +2172,18 @@ impl MicEngine {
         let low_lat_flag = self.ultra_low_latency.clone();
         let muted_flag = self.muted.clone();
         let running = self.running.clone();
+        let has_out_stream_flag = self.has_output_stream.clone();
+        let stream_err_flag = self.stream_error_flag.clone();
+        let last_stream_err = self.last_stream_error.clone();
+        let in_ticks_arc = self.input_callback_ticks.clone();
+        let out_ticks_arc = self.output_callback_ticks.clone();
+        let in_buf_ms_bits = self.input_buffer_ms_bits.clone();
+        let dsp_ms_bits = self.dsp_frame_ms_bits.clone();
+        let algo_ms_bits = self.algo_latency_ms_bits.clone();
+        let out_buf_ms_bits = self.output_buffer_ms_bits.clone();
+        let total_lat_ms_bits = self.total_latency_ms_bits.clone();
+        let underrun_cnt_arc = self.underrun_count.clone();
+        let backlog_trim_arc = self.backlog_trim_count.clone();
         let in_bits = self.input_db_bits.clone();
         let out_bits = self.output_db_bits.clone();
         let floor_bits = self.noise_floor_bits.clone();
@@ -1937,6 +2265,7 @@ impl MicEngine {
                 .as_ref()
                 .map(|(_, c, _)| c.sample_rate().0)
                 .unwrap_or(48000);
+            let out_setup_exists = out_setup.is_some();
 
             // DECOUPLED REAL-TIME ARCHITECTURE:
             // WASAPI Input Callback -> raw_in_queue -> Dedicated DSP Thread -> out_ring -> WASAPI Output Callback!
@@ -1980,10 +2309,13 @@ impl MicEngine {
                 let mut buf_48k: Vec<f32> = Vec::with_capacity(1152);
                 let mut out_48k_all: Vec<f32> = Vec::with_capacity(2048);
                 let mut out_final: Vec<f32> = Vec::with_capacity(2176);
+                let mut dsp_ms_ema: f32 = 1.0;
+                let has_out_device = out_setup_exists;
 
                 while !stop_worker_dsp.load(Ordering::Relaxed) {
                     chunk_tmp.clear();
                     let low_lat = low_lat_dsp.load(Ordering::Relaxed);
+                    let raw_in_depth_samples: usize;
                     {
                         let (lock, cvar) = &*raw_pair_dsp;
                         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1994,7 +2326,10 @@ impl MicEngine {
                             q = guard;
                         }
                         // Snap back to live audio if an OS/game stall ever backed up raw input!
-                        let _ = trim_stale_input_backlog(&mut q, in_sr as usize, low_lat);
+                        if trim_stale_input_backlog(&mut q, in_sr as usize, low_lat) > 0 {
+                            backlog_trim_arc.fetch_add(1, Ordering::Relaxed);
+                        }
+                        raw_in_depth_samples = q.len();
                         while let Some(s) = q.pop_front() {
                             chunk_tmp.push(s);
                             if chunk_tmp.len() >= 960 {
@@ -2034,6 +2369,7 @@ impl MicEngine {
                         for _ in 0..drop_n {
                             accum_48k.pop_front();
                         }
+                        backlog_trim_arc.fetch_add(1, Ordering::Relaxed);
                     }
 
                     let ver = settings_version.load(Ordering::Relaxed);
@@ -2055,7 +2391,10 @@ impl MicEngine {
                             *s = accum_48k.pop_front().unwrap_or(0.0);
                         }
                         let mut frame_out = [0.0_f32; FRAME_SIZE];
+                        let t0 = std::time::Instant::now();
                         dsp.process_frame(&frame_in, &mut frame_out, &cfg_snapshot, ver);
+                        let frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        dsp_ms_ema = dsp_ms_ema * 0.80 + frame_ms * 0.20;
                         if is_muted {
                             frame_out.fill(0.0);
                         }
@@ -2084,9 +2423,33 @@ impl MicEngine {
                         out_final.clear();
                         out_resampler.process(&out_48k_all, &mut out_final);
 
+                        let mut out_ring_ms = 0.0_f32;
                         if let Ok(mut q) = out_ring_dsp.lock() {
-                            push_with_drift_compensation(&mut q, &out_final, out_sr as usize, low_lat);
+                            if push_with_drift_compensation(
+                                &mut q,
+                                &out_final,
+                                out_sr as usize,
+                                low_lat,
+                            ) {
+                                backlog_trim_arc.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if has_out_device {
+                                out_ring_ms =
+                                    (q.len() as f32 / (out_sr.max(8000) as f32)) * 1000.0;
+                            }
                         }
+
+                        let in_buf_ms = (raw_in_depth_samples as f32 / (in_sr.max(8000) as f32))
+                            * 1000.0
+                            + (accum_48k.len() as f32 / DSP_SAMPLE_RATE) * 1000.0;
+                        let algo_ms = estimate_algo_latency_ms(&cfg_snapshot);
+                        let total_ms = in_buf_ms + dsp_ms_ema + algo_ms + out_ring_ms;
+
+                        in_buf_ms_bits.store(in_buf_ms.to_bits(), Ordering::Relaxed);
+                        dsp_ms_bits.store(dsp_ms_ema.to_bits(), Ordering::Relaxed);
+                        algo_ms_bits.store(algo_ms.to_bits(), Ordering::Relaxed);
+                        out_buf_ms_bits.store(out_ring_ms.to_bits(), Ordering::Relaxed);
+                        total_lat_ms_bits.store(total_ms.to_bits(), Ordering::Relaxed);
                     }
                 }
             });
@@ -2121,12 +2484,17 @@ impl MicEngine {
                 ((in_sr as usize) * 95 / 1000).max(4560)
             };
 
+            let in_err_flag = stream_err_flag.clone();
+            let in_err_msg = last_stream_err.clone();
+            let in_ticks_cb = in_ticks_arc.clone();
+
             let in_stream = match in_fmt {
                 SampleFormat::F32 => {
                     let pair = raw_pair_in.clone();
                     in_dev.build_input_stream(
                         &make_stream_cfg(&in_cfg, want_low_lat),
                         move |data: &[f32], _| {
+                            in_ticks_cb.fetch_add(1, Ordering::Relaxed);
                             let (lock, cvar) = &*pair;
                             if let Ok(mut q) = lock.lock() {
                                 for frame in data.chunks(in_ch.max(1)) {
@@ -2138,7 +2506,13 @@ impl MicEngine {
                                 cvar.notify_one();
                             }
                         },
-                        |err| eprintln!("Mic input error: {err}"),
+                        move |err| {
+                            eprintln!("Mic input error: {err}");
+                            if let Ok(mut m) = in_err_msg.lock() {
+                                *m = Some(format!("Mic input lost: {err}"));
+                            }
+                            in_err_flag.store(true, Ordering::SeqCst);
+                        },
                         None,
                     )
                 }
@@ -2147,6 +2521,7 @@ impl MicEngine {
                     in_dev.build_input_stream(
                         &make_stream_cfg(&in_cfg, want_low_lat),
                         move |data: &[i16], _| {
+                            in_ticks_cb.fetch_add(1, Ordering::Relaxed);
                             let (lock, cvar) = &*pair;
                             if let Ok(mut q) = lock.lock() {
                                 for frame in data.chunks(in_ch.max(1)) {
@@ -2158,7 +2533,13 @@ impl MicEngine {
                                 cvar.notify_one();
                             }
                         },
-                        |err| eprintln!("Mic input error: {err}"),
+                        move |err| {
+                            eprintln!("Mic input error: {err}");
+                            if let Ok(mut m) = in_err_msg.lock() {
+                                *m = Some(format!("Mic input lost: {err}"));
+                            }
+                            in_err_flag.store(true, Ordering::SeqCst);
+                        },
                         None,
                     )
                 }
@@ -2167,6 +2548,7 @@ impl MicEngine {
                     in_dev.build_input_stream(
                         &make_stream_cfg(&in_cfg, want_low_lat),
                         move |data: &[i32], _| {
+                            in_ticks_cb.fetch_add(1, Ordering::Relaxed);
                             let (lock, cvar) = &*pair;
                             if let Ok(mut q) = lock.lock() {
                                 for frame in data.chunks(in_ch.max(1)) {
@@ -2178,7 +2560,13 @@ impl MicEngine {
                                 cvar.notify_one();
                             }
                         },
-                        |err| eprintln!("Mic input error: {err}"),
+                        move |err| {
+                            eprintln!("Mic input error: {err}");
+                            if let Ok(mut m) = in_err_msg.lock() {
+                                *m = Some(format!("Mic input lost: {err}"));
+                            }
+                            in_err_flag.store(true, Ordering::SeqCst);
+                        },
                         None,
                     )
                 }
@@ -2187,6 +2575,7 @@ impl MicEngine {
                     in_dev.build_input_stream(
                         &make_stream_cfg(&in_cfg, want_low_lat),
                         move |data: &[u16], _| {
+                            in_ticks_cb.fetch_add(1, Ordering::Relaxed);
                             let (lock, cvar) = &*pair;
                             if let Ok(mut q) = lock.lock() {
                                 for frame in data.chunks(in_ch.max(1)) {
@@ -2198,7 +2587,13 @@ impl MicEngine {
                                 cvar.notify_one();
                             }
                         },
-                        |err| eprintln!("Mic input error: {err}"),
+                        move |err| {
+                            eprintln!("Mic input error: {err}");
+                            if let Ok(mut m) = in_err_msg.lock() {
+                                *m = Some(format!("Mic input lost: {err}"));
+                            }
+                            in_err_flag.store(true, Ordering::SeqCst);
+                        },
                         None,
                     )
                 }
@@ -2229,17 +2624,29 @@ impl MicEngine {
                 let out_fmt = out_cfg.sample_format();
                 out_label = format!("{out_name} ({out_sr} Hz {out_fmt:?})");
                 let ring_out = out_ring.clone();
+                let out_err_flag = stream_err_flag.clone();
+                let out_err_msg = last_stream_err.clone();
+                let out_ticks_cb = out_ticks_arc.clone();
+                let underrun_cb = underrun_cnt_arc.clone();
 
                 let built = match out_fmt {
                     SampleFormat::F32 => {
                         let r1 = ring_out.clone();
+                        let t1 = out_ticks_cb.clone();
+                        let u1 = underrun_cb.clone();
+                        let ef1 = out_err_flag.clone();
+                        let em1 = out_err_msg.clone();
                         let mut guard1 = OutputUnderrunGuard::new();
                         let primary = out_dev.build_output_stream(
                             &make_stream_cfg(&out_cfg, want_low_lat),
                             move |data: &mut [f32], _| {
+                                t1.fetch_add(1, Ordering::Relaxed);
                                 if let Ok(mut q) = r1.lock() {
                                     for frame in data.chunks_mut(out_ch.max(1)) {
-                                        let s = guard1.next_sample(&mut q);
+                                        let (s, ur) = guard1.next_sample(&mut q);
+                                        if ur {
+                                            u1.fetch_add(1, Ordering::Relaxed);
+                                        }
                                         for ch in frame.iter_mut() {
                                             *ch = s;
                                         }
@@ -2248,7 +2655,13 @@ impl MicEngine {
                                     data.fill(0.0);
                                 }
                             },
-                            |err| eprintln!("Mic output error: {err}"),
+                            move |err| {
+                                eprintln!("Mic output error: {err}");
+                                if let Ok(mut m) = em1.lock() {
+                                    *m = Some(format!("Mic output lost: {err}"));
+                                }
+                                ef1.store(true, Ordering::SeqCst);
+                            },
                             None,
                         );
                         primary.or_else(|_| {
@@ -2257,9 +2670,13 @@ impl MicEngine {
                             out_dev.build_output_stream(
                                 &make_stream_cfg(&out_cfg, false),
                                 move |data: &mut [f32], _| {
+                                    out_ticks_cb.fetch_add(1, Ordering::Relaxed);
                                     if let Ok(mut q) = r2.lock() {
                                         for frame in data.chunks_mut(out_ch.max(1)) {
-                                            let s = guard2.next_sample(&mut q);
+                                            let (s, ur) = guard2.next_sample(&mut q);
+                                            if ur {
+                                                underrun_cb.fetch_add(1, Ordering::Relaxed);
+                                            }
                                             for ch in frame.iter_mut() {
                                                 *ch = s;
                                             }
@@ -2268,20 +2685,34 @@ impl MicEngine {
                                         data.fill(0.0);
                                     }
                                 },
-                                |err| eprintln!("Mic output error: {err}"),
+                                move |err| {
+                                    eprintln!("Mic output error: {err}");
+                                    if let Ok(mut m) = out_err_msg.lock() {
+                                        *m = Some(format!("Mic output lost: {err}"));
+                                    }
+                                    out_err_flag.store(true, Ordering::SeqCst);
+                                },
                                 None,
                             )
                         })
                     }
                     SampleFormat::I16 => {
                         let r1 = ring_out.clone();
+                        let t1 = out_ticks_cb.clone();
+                        let u1 = underrun_cb.clone();
+                        let ef1 = out_err_flag.clone();
+                        let em1 = out_err_msg.clone();
                         let mut guard1 = OutputUnderrunGuard::new();
                         let primary = out_dev.build_output_stream(
                             &make_stream_cfg(&out_cfg, want_low_lat),
                             move |data: &mut [i16], _| {
+                                t1.fetch_add(1, Ordering::Relaxed);
                                 if let Ok(mut q) = r1.lock() {
                                     for frame in data.chunks_mut(out_ch.max(1)) {
-                                        let fv = guard1.next_sample(&mut q);
+                                        let (fv, ur) = guard1.next_sample(&mut q);
+                                        if ur {
+                                            u1.fetch_add(1, Ordering::Relaxed);
+                                        }
                                         let s = (fv * 32767.0).clamp(-32768.0, 32767.0) as i16;
                                         for ch in frame.iter_mut() {
                                             *ch = s;
@@ -2291,7 +2722,13 @@ impl MicEngine {
                                     data.fill(0);
                                 }
                             },
-                            |err| eprintln!("Mic output error: {err}"),
+                            move |err| {
+                                eprintln!("Mic output error: {err}");
+                                if let Ok(mut m) = em1.lock() {
+                                    *m = Some(format!("Mic output lost: {err}"));
+                                }
+                                ef1.store(true, Ordering::SeqCst);
+                            },
                             None,
                         );
                         primary.or_else(|_| {
@@ -2300,9 +2737,13 @@ impl MicEngine {
                             out_dev.build_output_stream(
                                 &make_stream_cfg(&out_cfg, false),
                                 move |data: &mut [i16], _| {
+                                    out_ticks_cb.fetch_add(1, Ordering::Relaxed);
                                     if let Ok(mut q) = r2.lock() {
                                         for frame in data.chunks_mut(out_ch.max(1)) {
-                                            let fv = guard2.next_sample(&mut q);
+                                            let (fv, ur) = guard2.next_sample(&mut q);
+                                            if ur {
+                                                underrun_cb.fetch_add(1, Ordering::Relaxed);
+                                            }
                                             let s = (fv * 32767.0).clamp(-32768.0, 32767.0) as i16;
                                             for ch in frame.iter_mut() {
                                                 *ch = s;
@@ -2312,7 +2753,13 @@ impl MicEngine {
                                         data.fill(0);
                                     }
                                 },
-                                |err| eprintln!("Mic output error: {err}"),
+                                move |err| {
+                                    eprintln!("Mic output error: {err}");
+                                    if let Ok(mut m) = out_err_msg.lock() {
+                                        *m = Some(format!("Mic output lost: {err}"));
+                                    }
+                                    out_err_flag.store(true, Ordering::SeqCst);
+                                },
                                 None,
                             )
                         })
@@ -2323,9 +2770,13 @@ impl MicEngine {
                         out_dev.build_output_stream(
                             &make_stream_cfg(&out_cfg, want_low_lat),
                             move |data: &mut [i32], _| {
+                                out_ticks_cb.fetch_add(1, Ordering::Relaxed);
                                 if let Ok(mut q) = r1.lock() {
                                     for frame in data.chunks_mut(out_ch.max(1)) {
-                                        let fv = guard1.next_sample(&mut q);
+                                        let (fv, ur) = guard1.next_sample(&mut q);
+                                        if ur {
+                                            underrun_cb.fetch_add(1, Ordering::Relaxed);
+                                        }
                                         let s = (fv as f64 * 2_147_483_647.0)
                                             .clamp(-2_147_483_648.0, 2_147_483_647.0)
                                             as i32;
@@ -2337,7 +2788,13 @@ impl MicEngine {
                                     data.fill(0);
                                 }
                             },
-                            |err| eprintln!("Mic output error: {err}"),
+                            move |err| {
+                                eprintln!("Mic output error: {err}");
+                                if let Ok(mut m) = out_err_msg.lock() {
+                                    *m = Some(format!("Mic output lost: {err}"));
+                                }
+                                out_err_flag.store(true, Ordering::SeqCst);
+                            },
                             None,
                         )
                     }
@@ -2347,9 +2804,13 @@ impl MicEngine {
                         out_dev.build_output_stream(
                             &make_stream_cfg(&out_cfg, want_low_lat),
                             move |data: &mut [u16], _| {
+                                out_ticks_cb.fetch_add(1, Ordering::Relaxed);
                                 if let Ok(mut q) = r1.lock() {
                                     for frame in data.chunks_mut(out_ch.max(1)) {
-                                        let fv = guard1.next_sample(&mut q);
+                                        let (fv, ur) = guard1.next_sample(&mut q);
+                                        if ur {
+                                            underrun_cb.fetch_add(1, Ordering::Relaxed);
+                                        }
                                         let s = ((fv * 32767.0) + 32768.0)
                                             .clamp(0.0, 65535.0)
                                             as u16;
@@ -2361,7 +2822,13 @@ impl MicEngine {
                                     data.fill(32768);
                                 }
                             },
-                            |err| eprintln!("Mic output error: {err}"),
+                            move |err| {
+                                eprintln!("Mic output error: {err}");
+                                if let Ok(mut m) = out_err_msg.lock() {
+                                    *m = Some(format!("Mic output lost: {err}"));
+                                }
+                                out_err_flag.store(true, Ordering::SeqCst);
+                            },
                             None,
                         )
                     }
@@ -2422,6 +2889,7 @@ impl MicEngine {
                     "{in_dev_name} ({in_sr} Hz) → Dedicated Thread [DeepFilterNet3+RNNoise+{hush_tag}] → {out_label}"
                 );
             }
+            has_out_stream_flag.store(out_stream.is_some(), Ordering::SeqCst);
             running.store(true, Ordering::Relaxed);
             let _ = ready_tx.send(Ok(()));
 
@@ -2431,6 +2899,7 @@ impl MicEngine {
             drop(in_stream);
             drop(out_stream);
             let _ = dsp_worker.join();
+            has_out_stream_flag.store(false, Ordering::SeqCst);
             running.store(false, Ordering::Relaxed);
         });
 
@@ -2438,6 +2907,7 @@ impl MicEngine {
             .recv()
             .unwrap_or_else(|_| Err("Audio thread exited unexpectedly".into()));
         if res.is_ok() {
+            self.recovering.store(false, Ordering::SeqCst);
             if let Ok(mut guard) = self.stop_tx.lock() {
                 *guard = Some(tx);
             }
@@ -2445,6 +2915,9 @@ impl MicEngine {
                 *jg = Some(join_handle);
             }
         } else {
+            if !self.recovering.load(Ordering::Relaxed) {
+                self.desired_running.store(false, Ordering::SeqCst);
+            }
             let _ = join_handle.join();
         }
         res
@@ -2617,9 +3090,13 @@ mod dsp_probe {
         // Simulate an emergency stall underrun and verify smooth 32-sample crossfade (no step click)
         let mut guard = OutputUnderrunGuard::new();
         let mut empty = VecDeque::new();
-        let _ = guard.next_sample(&mut empty);
+        let (_, entered_first) = guard.next_sample(&mut empty);
+        let (_, entered_second) = guard.next_sample(&mut empty);
+        assert!(entered_first, "First empty pull must count as fresh underrun event");
+        assert!(!entered_second, "Consecutive empty pulls in same stall must not double-count");
         let mut resumed = VecDeque::from(vec![0.8_f32; 64]);
-        let first_resumed = guard.next_sample(&mut resumed);
+        let (first_resumed, ur_resumed) = guard.next_sample(&mut resumed);
+        assert!(!ur_resumed);
         assert!(
             first_resumed.abs() < 0.05,
             "Underrun exit must ramp smoothly instead of jumping to 0.8 (got {first_resumed})"
@@ -2634,5 +3111,34 @@ mod dsp_probe {
             "Fresh input tail must snap back to <=20ms, got {}",
             stale_in.len()
         );
+    }
+
+    #[test]
+    fn latency_health_and_sleep_wake_helpers_work() {
+        let engine = MicEngine::new();
+        let mut cfg = engine.settings.lock().unwrap().clone();
+        cfg.bypass = false;
+        cfg.ai_noise_canceling.enabled = true;
+        cfg.ai_noise_canceling.mix = 1.0;
+        cfg.ai_noise_canceling.engine = "deepfilter".into();
+        assert!((estimate_algo_latency_ms(&cfg) - 23.0).abs() < 0.2);
+
+        cfg.ai_noise_canceling.engine = "rnnoise".into();
+        assert!((estimate_algo_latency_ms(&cfg) - 13.0).abs() < 0.2);
+
+        cfg.bypass = true;
+        assert_eq!(estimate_algo_latency_ms(&cfg), 0.0);
+
+        assert_eq!(classify_latency_health(false, false, 0.0, 0.0), "stopped");
+        assert_eq!(classify_latency_health(false, true, 0.0, 0.0), "recovering");
+        assert_eq!(classify_latency_health(true, false, 48.0, 2.2), "healthy");
+        assert_eq!(classify_latency_health(true, false, 72.0, 2.2), "warn");
+        assert_eq!(classify_latency_health(true, false, 45.0, 6.5), "warn");
+        assert_eq!(classify_latency_health(true, false, 102.0, 2.5), "critical");
+        assert_eq!(classify_latency_health(true, false, 45.0, 9.0), "critical");
+
+        assert!(!detect_sleep_wake_jump(520, 500));
+        assert!(!detect_sleep_wake_jump(2500, 500));
+        assert!(detect_sleep_wake_jump(5200, 500));
     }
 }

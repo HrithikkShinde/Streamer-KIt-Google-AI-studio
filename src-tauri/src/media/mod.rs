@@ -359,13 +359,29 @@ fn poll_gsmtc(
                     return None;
                 }
                 let size = size_u64 as u32;
-                let content_type = stream
+                let raw_ct = stream
                     .ContentType()
                     .map(|h| h.to_string())
-                    .unwrap_or_else(|_| "image/png".into());
+                    .unwrap_or_default();
+                let base_ct = raw_ct
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let content_type = match base_ct.as_str() {
+                    "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp" => {
+                        base_ct.as_str()
+                    }
+                    "image/jpg" => "image/jpeg",
+                    _ => "image/png",
+                };
                 let reader = DataReader::CreateDataReader(&stream).ok()?;
-                reader.LoadAsync(size).ok()?.get().ok()?;
-                let mut bytes = vec![0u8; size as usize];
+                let loaded = reader.LoadAsync(size).ok()?.get().ok()?;
+                if loaded == 0 || loaded > size {
+                    return None;
+                }
+                let mut bytes = vec![0u8; loaded as usize];
                 reader.ReadBytes(&mut bytes).ok()?;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 Some(format!("data:{content_type};base64,{b64}"))

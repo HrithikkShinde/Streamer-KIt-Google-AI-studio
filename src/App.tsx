@@ -17,6 +17,8 @@ import {
   CheckCircle2,
   AlertCircle,
   Radio,
+  Activity,
+  X,
 } from "lucide-react";
 import MicPanel from "./components/MicPanel";
 import RouterPanel from "./components/RouterPanel";
@@ -24,7 +26,14 @@ import ChatPanel from "./components/ChatPanel";
 import MusicPanel from "./components/MusicPanel";
 import SettingsPanel from "./components/SettingsPanel";
 import ChatOverlayWindow from "./components/ChatOverlayWindow";
-import type { ChatConfig, ChatMessage, ChatOverlayState, FlightCheckStatus, UpdateCheckResult } from "./types";
+import type {
+  AudioRecoveryEvent,
+  ChatConfig,
+  ChatMessage,
+  ChatOverlayState,
+  FlightCheckStatus,
+  UpdateCheckResult,
+} from "./types";
 import {
   isDirectMentionOrSuperChat,
   playHeadphoneChime,
@@ -47,6 +56,8 @@ export default function App() {
   const [flight, setFlight] = useState<FlightCheckStatus | null>(null);
   const [webOverlay, setWebOverlay] = useState<ChatOverlayState | null>(null);
   const [updateAvailableTag, setUpdateAvailableTag] = useState<string | null>(null);
+  const [recoveryToast, setRecoveryToast] = useState<AudioRecoveryEvent | null>(null);
+  const recoveryTimerRef = useRef<number | null>(null);
   const chatCfgRef = useRef<ChatConfig | null>(null);
   const lastChimeRef = useRef<number>(0);
   const lastAnyChatMsgRef = useRef<number>(0);
@@ -58,12 +69,18 @@ export default function App() {
   useEffect(() => {
     if (!canRunRuntime) return;
     let cancelled = false;
+    let flightInFlight = false;
     const refreshFlight = () => {
+      if (cancelled || flightInFlight) return;
+      flightInFlight = true;
       invoke<FlightCheckStatus>("get_flight_check")
         .then((f) => {
           if (!cancelled) setFlight(f);
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          flightInFlight = false;
+        });
     };
     refreshFlight();
     const timer = setInterval(refreshFlight, 1500);
@@ -84,6 +101,20 @@ export default function App() {
         })
         .catch(() => {});
     }
+    const unlistenRec = listen<AudioRecoveryEvent>("audio-recovery-event", (ev) => {
+      if (cancelled) return;
+      setRecoveryToast(ev.payload);
+      if (recoveryTimerRef.current !== null) {
+        clearTimeout(recoveryTimerRef.current);
+        recoveryTimerRef.current = null;
+      }
+      if (ev.payload.kind === "recovered") {
+        recoveryTimerRef.current = window.setTimeout(() => {
+          recoveryTimerRef.current = null;
+          setRecoveryToast(null);
+        }, 7000);
+      }
+    });
     invoke<UpdateCheckResult>("check_for_updates")
       .then((res) => {
         if (!cancelled && res.update_available && res.latest) {
@@ -94,8 +125,13 @@ export default function App() {
     return () => {
       cancelled = true;
       clearInterval(timer);
+      if (recoveryTimerRef.current !== null) {
+        clearTimeout(recoveryTimerRef.current);
+        recoveryTimerRef.current = null;
+      }
       unlistenMute.then((f) => f()).catch(() => {});
       unlistenOv.then((f) => f()).catch(() => {});
+      unlistenRec.then((f) => f()).catch(() => {});
     };
   }, [canRunRuntime, inDesktopRuntime]);
 
@@ -253,7 +289,11 @@ export default function App() {
               </span>
               <span
                 className={`inline-flex items-center gap-1 font-semibold ${
-                  flight.mic_running ? "text-emerald-300" : "text-amber-300"
+                  flight.mic_recovering
+                    ? "text-cyan-300 animate-pulse"
+                    : flight.mic_running
+                    ? "text-emerald-300"
+                    : "text-amber-300"
                 }`}
               >
                 {flight.mic_running ? (
@@ -261,8 +301,28 @@ export default function App() {
                 ) : (
                   <AlertCircle className="w-3.5 h-3.5" />
                 )}
-                AI Mic {flight.mic_running ? "Active" : "Stopped"}
+                AI Mic{" "}
+                {flight.mic_recovering
+                  ? "Recovering..."
+                  : flight.mic_running
+                  ? "Active"
+                  : "Stopped"}
               </span>
+              {flight.mic_running && !flight.mic_recovering && (
+                <span
+                  className={`inline-flex items-center gap-1 font-mono font-bold ${
+                    flight.latency_health === "critical"
+                      ? "text-rose-300"
+                      : flight.latency_health === "warn"
+                      ? "text-amber-300"
+                      : "text-emerald-300"
+                  }`}
+                  title="Live end-to-end AI Mic DSP pipeline latency"
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  {Math.round(flight.latency_total_ms ?? 0)} ms
+                </span>
+              )}
               <span
                 className={`inline-flex items-center gap-1 font-semibold ${
                   flight.hw_mic_locked ? "text-emerald-300" : "text-zinc-400"
@@ -315,6 +375,27 @@ export default function App() {
                   <Mic className="w-3.5 h-3.5 text-emerald-400" /> Mic Live (Alt+M)
                 </>
               )}
+            </button>
+          </div>
+        )}
+        {recoveryToast && activeTab !== "mic" && (
+          <div
+            className={`flex items-center justify-between gap-2 px-4 py-2 rounded-xl border text-xs ${
+              recoveryToast.kind === "recovered"
+                ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-200"
+                : recoveryToast.kind === "recovering"
+                ? "bg-cyan-500/10 border-cyan-400/35 text-cyan-200"
+                : "bg-rose-500/15 border-rose-500/30 text-rose-200"
+            }`}
+          >
+            <span>{recoveryToast.message}</span>
+            <button
+              type="button"
+              onClick={() => setRecoveryToast(null)}
+              className="opacity-70 hover:opacity-100"
+              aria-label="Dismiss recovery toast"
+            >
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )}

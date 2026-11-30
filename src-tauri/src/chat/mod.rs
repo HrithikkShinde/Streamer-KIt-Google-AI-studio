@@ -44,13 +44,13 @@ fn default_opacity() -> f32 {
     0.85
 }
 fn default_font_size() -> u32 {
-    14
+    13
 }
 fn default_auto_fade_secs() -> u32 {
-    12
+    10
 }
 fn default_max_messages() -> u32 {
-    8
+    6
 }
 fn default_hud_theme() -> String {
     "minimal".into()
@@ -521,7 +521,7 @@ async fn run_twitch_irc(
                     }
 
                     let mut awaiting_pong = false;
-                    loop {
+                    'ws: loop {
                         let wait_secs = if awaiting_pong {
                             PONG_TIMEOUT_SECS
                         } else {
@@ -535,7 +535,7 @@ async fn run_twitch_irc(
                         {
                             Err(_) => {
                                 if awaiting_pong {
-                                    break;
+                                    break 'ws;
                                 }
                                 awaiting_pong = true;
                                 if ws
@@ -543,10 +543,10 @@ async fn run_twitch_irc(
                                     .await
                                     .is_err()
                                 {
-                                    break;
+                                    break 'ws;
                                 }
                             }
-                            Ok(None) => break,
+                            Ok(None) => break 'ws,
                             Ok(Some(item)) => {
                                 awaiting_pong = false;
                                 match item {
@@ -558,7 +558,7 @@ async fn run_twitch_irc(
                                                     .await
                                                     .is_err()
                                                 {
-                                                    break;
+                                                    break 'ws;
                                                 }
                                                 continue;
                                             }
@@ -569,10 +569,10 @@ async fn run_twitch_irc(
                                     }
                                     Ok(Message::Ping(p)) => {
                                         if ws.send(Message::Pong(p)).await.is_err() {
-                                            break;
+                                            break 'ws;
                                         }
                                     }
-                                    Ok(Message::Close(_)) | Err(_) => break,
+                                    Ok(Message::Close(_)) | Err(_) => break 'ws,
                                     _ => {}
                                 }
                             }
@@ -694,12 +694,17 @@ fn build_youtube_target_url(input: &str) -> String {
             return String::new();
         }
         let normalized = format!("https://{host}{path_and_query}");
+        let path_only = path_and_query
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
         if host != "youtu.be"
-            && path_and_query.starts_with("/@")
-            && !path_and_query.ends_with("/live")
-            && !path_and_query.contains("/watch")
+            && path_only.starts_with("/@")
+            && !path_only.ends_with("/live")
+            && !path_only.contains("/watch")
         {
-            return format!("{}/live", normalized.trim_end_matches('/'));
+            return format!("https://{host}{path_only}/live");
         }
         return normalized;
     }
@@ -786,7 +791,14 @@ async fn run_youtube_chat(
             }
         };
 
-        let api_key = extract_between(&html, "\"INNERTUBE_API_KEY\":\"", "\"").unwrap_or_default();
+        let api_key = extract_between(&html, "\"INNERTUBE_API_KEY\":\"", "\"")
+            .filter(|k| {
+                !k.is_empty()
+                    && k.len() <= 128
+                    && k.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+            .unwrap_or_default();
         // Anchor continuation lookup inside `liveChatRenderer` so we never grab comment/recommendation tokens
         let mut continuation = html
             .find("\"liveChatRenderer\"")
@@ -992,6 +1004,15 @@ async fn run_kick_chat(
 
     loop {
         if resolved_chatroom_id.is_empty() {
+            if channel.is_empty() {
+                if let Ok(mut st) = status.lock() {
+                    st.kick_connected = false;
+                    st.last_error = Some(
+                        "Kick: enter a valid Kick channel name or numeric Chatroom ID.".into(),
+                    );
+                }
+                return;
+            }
             let url = format!("https://kick.com/api/v2/channels/{channel}");
             match client.get(&url).send().await {
                 Ok(resp) => {
@@ -1174,6 +1195,10 @@ mod tests {
         );
         assert_eq!(
             build_youtube_target_url("https://www.youtube.com/@MyChannel"),
+            "https://www.youtube.com/@MyChannel/live"
+        );
+        assert_eq!(
+            build_youtube_target_url("https://www.youtube.com/@MyChannel?si=share123"),
             "https://www.youtube.com/@MyChannel/live"
         );
         assert_eq!(

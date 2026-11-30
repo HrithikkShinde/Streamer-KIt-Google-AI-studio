@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use tokio::sync::broadcast;
@@ -168,9 +168,13 @@ pub struct AudioRouter {
     pub vod_tx: broadcast::Sender<Arc<Vec<u8>>>,
     pub music_tx: broadcast::Sender<Arc<Vec<u8>>>,
     preview_ring: Arc<Mutex<VecDeque<(f32, f32)>>>,
+    preview_version: Arc<AtomicU32>,
+    preview_error_flag: Arc<AtomicBool>,
     cable_ring: Arc<Mutex<VecDeque<(f32, f32)>>>,
     cable_active: Arc<AtomicBool>,
     cable_version: Arc<AtomicU32>,
+    cable_error_flag: Arc<AtomicBool>,
+    cable_callback_ticks: Arc<AtomicU64>,
     mic_ref: Arc<MicEngine>,
     strip_db_bits: [AtomicU32; 4],
     stream_db_bits: AtomicU32,
@@ -217,9 +221,13 @@ impl AudioRouter {
             vod_tx,
             music_tx,
             preview_ring: Arc::new(Mutex::new(VecDeque::with_capacity(9600))),
+            preview_version: Arc::new(AtomicU32::new(1)),
+            preview_error_flag: Arc::new(AtomicBool::new(false)),
             cable_ring: Arc::new(Mutex::new(VecDeque::with_capacity(9600))),
             cable_active: Arc::new(AtomicBool::new(false)),
             cable_version: Arc::new(AtomicU32::new(1)),
+            cable_error_flag: Arc::new(AtomicBool::new(false)),
+            cable_callback_ticks: Arc::new(AtomicU64::new(0)),
             mic_ref: Arc::clone(&mic),
             strip_db_bits: [
                 AtomicU32::new(neg90),
@@ -494,6 +502,24 @@ impl AudioRouter {
         }
     }
 
+    /// Forces both the Stream Audio virtual cable and Headphone Preview WASAPI streams
+    /// to drop and reopen cleanly (used after Windows sleep/wake, device changes, or manual resync).
+    pub fn force_reconnect_outputs(&self) {
+        self.cable_error_flag.store(false, Ordering::SeqCst);
+        self.preview_error_flag.store(false, Ordering::SeqCst);
+        self.cable_callback_ticks.store(0, Ordering::Relaxed);
+        self.cable_version.fetch_add(1, Ordering::SeqCst);
+        self.preview_version.fetch_add(1, Ordering::SeqCst);
+        self.sync_windows_sessions_now();
+    }
+
+    pub fn cable_heartbeat_ticks(&self) -> (u64, bool) {
+        (
+            self.cable_callback_ticks.load(Ordering::Relaxed),
+            self.cable_active.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn restore_all_sessions_on_exit(&self) {
         self.preview_mode.store(false, Ordering::SeqCst);
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -582,99 +608,123 @@ impl AudioRouter {
 
     fn spawn_preview_player(router: Arc<Self>) {
         std::thread::spawn(move || {
-            let host = cpal::default_host();
-            let Some(out_dev) = host.default_output_device() else {
-                return;
-            };
-            let Ok(sup_cfg) = out_dev.default_output_config() else {
-                return;
-            };
-            let out_sr = sup_cfg.sample_rate().0;
-            let out_ch = sup_cfg.channels() as usize;
-            let out_fmt = sup_cfg.sample_format();
+            let mut last_ver = u32::MAX;
+            let mut active_stream: Option<cpal::Stream> = None;
 
-            let prev_q = router.preview_ring.clone();
-            let prev_mode = router.preview_mode.clone();
-
-            let ratio = 48000.0_f64 / (out_sr.max(8000) as f64);
-            let mut frac_pos = 0.0_f64;
-            let mut cur_frame = (0.0_f32, 0.0_f32);
-            let mut next_frame = (0.0_f32, 0.0_f32);
-
-            let pull_48k = move || -> (f32, f32) {
-                if prev_mode.load(Ordering::Relaxed) {
-                    if let Ok(mut pq) = prev_q.lock() {
-                        return pq.pop_front().unwrap_or((0.0, 0.0));
-                    }
-                } else if let Ok(mut pq) = prev_q.lock() {
-                    if !pq.is_empty() {
-                        pq.clear();
-                    }
+            loop {
+                if router.preview_error_flag.swap(false, Ordering::SeqCst) {
+                    drop(active_stream.take());
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    router.preview_version.fetch_add(1, Ordering::SeqCst);
                 }
-                (0.0, 0.0)
-            };
 
-            let mut next_out_pair = move || -> (f32, f32) {
-                if (ratio - 1.0).abs() < 1e-6 {
-                    return pull_48k();
-                }
-                while frac_pos >= 1.0 {
-                    cur_frame = next_frame;
-                    next_frame = pull_48k();
-                    frac_pos -= 1.0;
-                }
-                let f = frac_pos as f32;
-                let l = cur_frame.0 + (next_frame.0 - cur_frame.0) * f;
-                let r = cur_frame.1 + (next_frame.1 - cur_frame.1) * f;
-                frac_pos += ratio;
-                (l, r)
-            };
+                let cur_ver = router.preview_version.load(Ordering::Relaxed);
+                if cur_ver != last_ver {
+                    last_ver = cur_ver;
+                    drop(active_stream.take());
 
-            let sc: cpal::StreamConfig = sup_cfg.clone().into();
+                    let host = cpal::default_host();
+                    if let Some(out_dev) = host.default_output_device() {
+                        if let Ok(sup_cfg) = out_dev.default_output_config() {
+                            let out_sr = sup_cfg.sample_rate().0;
+                            let out_ch = sup_cfg.channels() as usize;
+                            let out_fmt = sup_cfg.sample_format();
 
-            let stream_res = match out_fmt {
-                SampleFormat::F32 => out_dev.build_output_stream(
-                    &sc,
-                    move |data: &mut [f32], _| {
-                        for frame in data.chunks_mut(out_ch.max(1)) {
-                            let (l, r) = next_out_pair();
-                            frame[0] = l;
-                            if frame.len() >= 2 {
-                                frame[1] = r;
-                            }
-                            for extra in frame.iter_mut().skip(2) {
-                                *extra = 0.0;
+                            let prev_q = router.preview_ring.clone();
+                            let prev_mode = router.preview_mode.clone();
+                            let err_flag = router.preview_error_flag.clone();
+
+                            let ratio = 48000.0_f64 / (out_sr.max(8000) as f64);
+                            let mut frac_pos = 0.0_f64;
+                            let mut cur_frame = (0.0_f32, 0.0_f32);
+                            let mut next_frame = (0.0_f32, 0.0_f32);
+
+                            let pull_48k = move || -> (f32, f32) {
+                                if prev_mode.load(Ordering::Relaxed) {
+                                    if let Ok(mut pq) = prev_q.lock() {
+                                        return pq.pop_front().unwrap_or((0.0, 0.0));
+                                    }
+                                } else if let Ok(mut pq) = prev_q.lock() {
+                                    if !pq.is_empty() {
+                                        pq.clear();
+                                    }
+                                }
+                                (0.0, 0.0)
+                            };
+
+                            let mut next_out_pair = move || -> (f32, f32) {
+                                if (ratio - 1.0).abs() < 1e-6 {
+                                    return pull_48k();
+                                }
+                                while frac_pos >= 1.0 {
+                                    cur_frame = next_frame;
+                                    next_frame = pull_48k();
+                                    frac_pos -= 1.0;
+                                }
+                                let f = frac_pos as f32;
+                                let l = cur_frame.0 + (next_frame.0 - cur_frame.0) * f;
+                                let r = cur_frame.1 + (next_frame.1 - cur_frame.1) * f;
+                                frac_pos += ratio;
+                                (l, r)
+                            };
+
+                            let sc: cpal::StreamConfig = sup_cfg.clone().into();
+
+                            let stream_res = match out_fmt {
+                                SampleFormat::F32 => out_dev.build_output_stream(
+                                    &sc,
+                                    move |data: &mut [f32], _| {
+                                        for frame in data.chunks_mut(out_ch.max(1)) {
+                                            let (l, r) = next_out_pair();
+                                            frame[0] = l;
+                                            if frame.len() >= 2 {
+                                                frame[1] = r;
+                                            }
+                                            for extra in frame.iter_mut().skip(2) {
+                                                *extra = 0.0;
+                                            }
+                                        }
+                                    },
+                                    move |e| {
+                                        eprintln!("Preview output error: {e}");
+                                        err_flag.store(true, Ordering::SeqCst);
+                                    },
+                                    None,
+                                ),
+                                SampleFormat::I16 => out_dev.build_output_stream(
+                                    &sc,
+                                    move |data: &mut [i16], _| {
+                                        for frame in data.chunks_mut(out_ch.max(1)) {
+                                            let (l, r) = next_out_pair();
+                                            frame[0] =
+                                                (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                                            if frame.len() >= 2 {
+                                                frame[1] =
+                                                    (r * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                                            }
+                                            for extra in frame.iter_mut().skip(2) {
+                                                *extra = 0;
+                                            }
+                                        }
+                                    },
+                                    move |e| {
+                                        eprintln!("Preview output error: {e}");
+                                        err_flag.store(true, Ordering::SeqCst);
+                                    },
+                                    None,
+                                ),
+                                _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+                            };
+
+                            if let Ok(stream) = stream_res {
+                                if stream.play().is_ok() {
+                                    active_stream = Some(stream);
+                                }
                             }
                         }
-                    },
-                    |_| {},
-                    None,
-                ),
-                SampleFormat::I16 => out_dev.build_output_stream(
-                    &sc,
-                    move |data: &mut [i16], _| {
-                        for frame in data.chunks_mut(out_ch.max(1)) {
-                            let (l, r) = next_out_pair();
-                            frame[0] = (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                            if frame.len() >= 2 {
-                                frame[1] = (r * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                            }
-                            for extra in frame.iter_mut().skip(2) {
-                                *extra = 0;
-                            }
-                        }
-                    },
-                    |_| {},
-                    None,
-                ),
-                _ => return,
-            };
-
-            if let Ok(stream) = stream_res {
-                let _ = stream.play();
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                    }
                 }
+                std::thread::sleep(std::time::Duration::from_millis(80));
             }
         });
     }
@@ -685,11 +735,19 @@ impl AudioRouter {
             let mut active_stream: Option<cpal::Stream> = None;
 
             loop {
+                if router.cable_error_flag.swap(false, Ordering::SeqCst) {
+                    drop(active_stream.take());
+                    router.cable_active.store(false, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(750));
+                    router.cable_version.fetch_add(1, Ordering::SeqCst);
+                }
+
                 let cur_ver = router.cable_version.load(Ordering::Relaxed);
                 if cur_ver != last_ver {
                     last_ver = cur_ver;
                     drop(active_stream.take());
                     router.cable_active.store(false, Ordering::Relaxed);
+                    router.cable_callback_ticks.store(0, Ordering::Relaxed);
 
                     let target_name = router
                         .config
@@ -721,6 +779,8 @@ impl AudioRouter {
                                 let out_ch = sup_cfg.channels() as usize;
                                 let out_fmt = sup_cfg.sample_format();
                                 let ring_q = router.cable_ring.clone();
+                                let err_flag = router.cable_error_flag.clone();
+                                let ticks_cb = router.cable_callback_ticks.clone();
 
                                 let ratio = 48000.0_f64 / (out_sr.max(8000) as f64);
                                 let mut frac_pos = 0.0_f64;
@@ -768,6 +828,7 @@ impl AudioRouter {
                                     SampleFormat::F32 => out_dev.build_output_stream(
                                         &sc_default,
                                         move |data: &mut [f32], _| {
+                                            ticks_cb.fetch_add(1, Ordering::Relaxed);
                                             for frame in data.chunks_mut(out_ch.max(1)) {
                                                 let (l, r) = next_out_pair();
                                                 frame[0] = l;
@@ -779,12 +840,16 @@ impl AudioRouter {
                                                 }
                                             }
                                         },
-                                        |_| {},
+                                        move |e| {
+                                            eprintln!("Stream cable output error: {e}");
+                                            err_flag.store(true, Ordering::SeqCst);
+                                        },
                                         None,
                                     ),
                                     SampleFormat::I16 => out_dev.build_output_stream(
                                         &sc_default,
                                         move |data: &mut [i16], _| {
+                                            ticks_cb.fetch_add(1, Ordering::Relaxed);
                                             for frame in data.chunks_mut(out_ch.max(1)) {
                                                 let (l, r) = next_out_pair();
                                                 frame[0] =
@@ -799,12 +864,16 @@ impl AudioRouter {
                                                 }
                                             }
                                         },
-                                        |_| {},
+                                        move |e| {
+                                            eprintln!("Stream cable output error: {e}");
+                                            err_flag.store(true, Ordering::SeqCst);
+                                        },
                                         None,
                                     ),
                                     SampleFormat::I32 => out_dev.build_output_stream(
                                         &sc_default,
                                         move |data: &mut [i32], _| {
+                                            ticks_cb.fetch_add(1, Ordering::Relaxed);
                                             for frame in data.chunks_mut(out_ch.max(1)) {
                                                 let (l, r) = next_out_pair();
                                                 frame[0] = (l as f64 * 2_147_483_647.0)
@@ -820,7 +889,10 @@ impl AudioRouter {
                                                 }
                                             }
                                         },
-                                        |_| {},
+                                        move |e| {
+                                            eprintln!("Stream cable output error: {e}");
+                                            err_flag.store(true, Ordering::SeqCst);
+                                        },
                                         None,
                                     ),
                                     _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),

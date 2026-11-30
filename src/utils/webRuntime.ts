@@ -4,6 +4,7 @@ import type {
   AppGlobalSettings,
   AppVersionInfo,
   AudioDeviceInfo,
+  AudioRecoveryEvent,
   AvailableAppInfo,
   ChatConfig,
   ChatMessage,
@@ -245,6 +246,7 @@ function defaultAppSettings(): AppGlobalSettings {
     lock_hw_mic_volume: true,
     hw_mic_target_pct: 80,
     ultra_low_latency: true,
+    auto_recover_audio: true,
   };
 }
 
@@ -702,6 +704,10 @@ class WebSandboxRuntime {
   private micRecordStartedAt = 0;
   private micSynthPhase = 0;
   private micLastVoiceActive = false;
+  private micUnderrunCount = 0;
+  private micBacklogTrimCount = 0;
+  private micRecoveryCount = 0;
+  private micLastRecoveryReason = "";
 
   private previewStreamInHeadphones = false;
   private streamCableActive = true;
@@ -781,7 +787,7 @@ class WebSandboxRuntime {
       if (key === "m") {
         e.preventDefault();
         void this.invoke("toggle_mic_mute");
-      } else if (this.chatConfig.hotkeys_enabled && key === "h") {
+      } else if (this.chatConfig.hotkeys_enabled && key === "g") {
         e.preventDefault();
         void this.invoke("set_chat_overlay_visible", { visible: !this.chatOverlay.visible });
       } else if (this.chatConfig.hotkeys_enabled && key === "l") {
@@ -1282,6 +1288,8 @@ class WebSandboxRuntime {
       this.stopTestRecordInternal();
     }
 
+    const lat = this.computeMicLatency();
+
     return {
       running: this.micRunning,
       muted: this.micMuted,
@@ -1301,7 +1309,53 @@ class WebSandboxRuntime {
       has_test_clip: this.micHasTestClip,
       test_clip_secs: Number(this.micTestClipSecs.toFixed(1)),
       route_status: this.micRouteStatus,
+      latency_total_ms: lat.total,
+      latency_input_ms: lat.input,
+      latency_dsp_ms: lat.dsp,
+      latency_algo_ms: lat.algo,
+      latency_output_ms: lat.output,
+      latency_health: lat.health,
+      underrun_count: this.micUnderrunCount,
+      backlog_trim_count: this.micBacklogTrimCount,
+      recovering: false,
+      recovery_count: this.micRecoveryCount,
+      last_recovery_reason: this.micLastRecoveryReason,
     };
+  }
+
+  private computeMicLatency(): {
+    input: number;
+    dsp: number;
+    algo: number;
+    output: number;
+    total: number;
+    health: "healthy" | "warn" | "critical" | "recovering" | "stopped";
+  } {
+    if (!this.micRunning) {
+      return { input: 0, dsp: 0, algo: 0, output: 0, total: 0, health: "stopped" };
+    }
+    const s = this.micProfile.settings;
+    const lowLat = this.appSettings.ultra_low_latency;
+    const baseCtxMs = this.micContext?.baseLatency ? this.micContext.baseLatency * 1000 : 0;
+    const outCtxMs =
+      this.micContext && "outputLatency" in this.micContext && typeof this.micContext.outputLatency === "number"
+        ? this.micContext.outputLatency * 1000
+        : 0;
+    const jitter = Math.sin(this.micSynthPhase * 0.7) * 0.6;
+    const input = Number((baseCtxMs > 0 ? Math.max(4, baseCtxMs) : (lowLat ? 10.2 : 16.5) + jitter * 0.4).toFixed(1));
+    const dsp = Number((s.bypass ? 0.3 : 1.7 + Math.abs(jitter) * 0.35).toFixed(2));
+    const algo = s.bypass
+      ? 0
+      : 3.0 + (s.ai_noise_canceling.enabled && s.ai_noise_canceling.mix > 0.01 ? (s.ai_noise_canceling.engine === "rnnoise" ? 10 : 20) : 0);
+    const hasOut =
+      Boolean(this.micProfile.selected_output) && this.micProfile.selected_output !== "None (Metering Only)";
+    const output = hasOut
+      ? Number((outCtxMs > 0 ? Math.max(8, outCtxMs) : (lowLat ? 24.5 : 38.0) + jitter * 0.5).toFixed(1))
+      : 0;
+    const total = Number((input + dsp + algo + output).toFixed(1));
+    const health: "healthy" | "warn" | "critical" =
+      total >= 95 || dsp >= 8.5 ? "critical" : total >= 68 || dsp >= 6 ? "warn" : "healthy";
+    return { input, dsp, algo, output, total, health };
   }
 
   private buildCableOptions(): OutputCableOption[] {
@@ -1564,6 +1618,7 @@ class WebSandboxRuntime {
           Number(this.chatStatus.yt_h_connected) +
           Number(this.chatStatus.yt_v_connected) +
           Number(this.chatStatus.kick_connected);
+        const lat = this.computeMicLatency();
         const res: FlightCheckStatus = {
           mic_running: this.micRunning,
           mic_muted: this.micMuted,
@@ -1572,6 +1627,10 @@ class WebSandboxRuntime {
           stream_cable_active: this.streamCableActive && Boolean(this.routerConfig.stream_output_device),
           ghost_hud_capture_hidden: this.chatConfig.hide_from_capture,
           connected_chats: connectedChats,
+          latency_total_ms: lat.total,
+          latency_health: lat.health,
+          mic_recovering: false,
+          recovery_count: this.micRecoveryCount,
         };
         return res as T;
       }
@@ -1606,7 +1665,7 @@ class WebSandboxRuntime {
           current_version: "0.1.0",
           current_build_tag: "v0.1.0-web-preview",
           current_build_number: null,
-          repo_slug: "HrithikkShinde/Streamer-KIt-Google-AI-studio",
+          repo_slug: "HrithikkShinde/streamer-kit-plus",
         };
         return info as T;
       }
@@ -1616,10 +1675,10 @@ class WebSandboxRuntime {
           current_version: "0.1.0",
           current_build_tag: "v0.1.0-web-preview",
           current_build_number: null,
-          repo_slug: "HrithikkShinde/Streamer-KIt-Google-AI-studio",
+          repo_slug: "HrithikkShinde/streamer-kit-plus",
         };
         const resp = await fetch(
-          "https://api.github.com/repos/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases?per_page=15",
+          "https://api.github.com/repos/HrithikkShinde/streamer-kit-plus/releases?per_page=15",
           { headers: { Accept: "application/vnd.github+json" } }
         );
         if (!resp.ok) {
@@ -1637,7 +1696,11 @@ class WebSandboxRuntime {
         for (const r of raw) {
           if (r.draft) continue;
           const asset = (r.assets ?? []).find(
-            (as) => /^streamerkit-setup-.*\.exe$/i.test(as.name) && as.browser_download_url.startsWith("https://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/")
+            (as) =>
+              /^streamerkit-setup-.*\.exe$/i.test(as.name) &&
+              as.browser_download_url
+                .toLowerCase()
+                .startsWith("https://github.com/hrithikkshinde/streamer-kit-plus/releases/download/")
           );
           if (!asset) continue;
           const m = r.tag_name.match(/build[.-](\d+)/i);
@@ -1823,6 +1886,32 @@ class WebSandboxRuntime {
       case "stop_mic_engine":
         await this.stopWebMic();
         return undefined as T;
+
+      case "reset_mic_latency_stats":
+        this.micUnderrunCount = 0;
+        this.micBacklogTrimCount = 0;
+        return undefined as T;
+
+      case "resync_audio_engines": {
+        this.micUnderrunCount = 0;
+        this.micBacklogTrimCount = 0;
+        if (this.micRunning) {
+          this.micRecoveryCount += 1;
+          this.micLastRecoveryReason = "Recovered mic automatically (manual resync)";
+        }
+        const msg = this.micRunning
+          ? "Recovered mic automatically (manual resync)"
+          : "Audio Router outputs resynced cleanly.";
+        const ev: AudioRecoveryEvent = {
+          kind: "recovered",
+          message: msg,
+          timestamp: new Date().toISOString(),
+          recovery_count: this.micRecoveryCount,
+        };
+        this.emit("audio-recovery-event", ev);
+        this.emit("audio-devices-changed", undefined);
+        return msg as T;
+      }
 
       case "start_mic_test_record":
         this.startTestRecordInternal();

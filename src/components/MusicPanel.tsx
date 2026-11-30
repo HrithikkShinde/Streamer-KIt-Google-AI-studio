@@ -8,7 +8,10 @@ import {
 import { Music, Copy, Check, Disc3, EyeOff, Sliders, Sparkles, Play, Pause, SkipForward } from "lucide-react";
 import type { MediaConfig, NowPlayingInfo } from "../types";
 
+const SAFE_THUMBNAIL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp);base64,[A-Za-z0-9+/=]+$/i;
+
 function fmtTime(sec: number) {
+  if (!Number.isFinite(sec)) return "0:00";
   const s = Math.max(0, Math.floor(sec));
   const m = Math.floor(s / 60);
   const r = s % 60;
@@ -91,15 +94,21 @@ export default function MusicPanel() {
       cancelled = true;
       unlistenMedia.then((f) => f()).catch(() => {});
       unlistenCfg.then((f) => f()).catch(() => {});
-      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, [canRunRuntime]);
 
   // Smooth 1s client-side progress tick between GSMTC updates
   useEffect(() => {
-    if (!info.is_playing || info.duration_secs <= 0) return;
+    if (!info.is_playing || !Number.isFinite(info.duration_secs) || info.duration_secs <= 0) return;
     const t = setInterval(() => {
-      setLivePos((p) => Math.min(info.duration_secs, p + 1));
+      setLivePos((p) => {
+        const safeP = Number.isFinite(p) ? p : 0;
+        return Math.min(info.duration_secs, safeP + 1);
+      });
     }, 1000);
     return () => clearInterval(t);
   }, [info.is_playing, info.duration_secs, info.title]);
@@ -127,13 +136,21 @@ export default function MusicPanel() {
       .then(() => {
         setCopied(true);
         if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopied(false);
+        }, 1500);
       })
       .catch(() => {});
   };
 
-  const pct =
-    info.duration_secs > 0 ? Math.min(100, (livePos / info.duration_secs) * 100) : 0;
+  const safeDuration = Number.isFinite(info.duration_secs) && info.duration_secs > 0 ? info.duration_secs : 0;
+  const safeLivePos = Number.isFinite(livePos) && livePos > 0 ? livePos : 0;
+  const pct = safeDuration > 0 ? Math.min(100, (safeLivePos / safeDuration) * 100) : 0;
+  const safeThumbnailUrl =
+    info.thumbnail_data_url && SAFE_THUMBNAIL_RE.test(info.thumbnail_data_url)
+      ? info.thumbnail_data_url
+      : null;
 
   const isPill = cfg.theme === "pill";
   const isVinyl = cfg.theme === "vinyl";
@@ -283,9 +300,9 @@ export default function MusicPanel() {
             isPill ? "max-w-sm rounded-full py-2.5 pl-2.5 pr-5" : "max-w-md p-4 rounded-2xl"
           } ${isHiddenIdle ? "opacity-25 scale-95" : info.is_playing ? "opacity-100" : "opacity-55"}`}
         >
-          {info.thumbnail_data_url ? (
+          {safeThumbnailUrl ? (
             <img
-              src={info.thumbnail_data_url}
+              src={safeThumbnailUrl}
               alt="Album Art"
               className={`object-cover flex-shrink-0 border border-white/15 ${
                 isPill

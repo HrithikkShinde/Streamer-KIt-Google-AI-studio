@@ -3,12 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const REPO_SLUG: &str = "HrithikkShinde/Streamer-KIt-Google-AI-studio";
+pub const REPO_SLUG: &str = "HrithikkShinde/streamer-kit-plus";
 const RELEASES_API_URL: &str =
-    "https://api.github.com/repos/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases?per_page=15";
+    "https://api.github.com/repos/HrithikkShinde/streamer-kit-plus/releases?per_page=15";
 const ALLOWED_DOWNLOAD_PREFIX: &str =
-    "https://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/";
+    "https://github.com/HrithikkShinde/streamer-kit-plus/releases/download/";
 const MIN_INSTALLER_BYTES: u64 = 1_000_000;
+const MAX_INSTALLER_BYTES: u64 = 250 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppVersionInfo {
@@ -153,7 +154,9 @@ pub fn is_valid_installer_filename(name: &str) -> bool {
 
 pub fn is_trusted_release_download_url(url: &str) -> bool {
     let u = url.trim();
-    if !u.starts_with(ALLOWED_DOWNLOAD_PREFIX) {
+    if u.len() <= ALLOWED_DOWNLOAD_PREFIX.len()
+        || !u[..ALLOWED_DOWNLOAD_PREFIX.len()].eq_ignore_ascii_case(ALLOWED_DOWNLOAD_PREFIX)
+    {
         return false;
     }
     if u.contains('@') || u.contains("..") || u.contains('?') || u.contains('#') {
@@ -242,10 +245,11 @@ pub async fn check_github_releases() -> Result<UpdateCheckResult, String> {
         });
     }
 
-    // Sort newest build first (highest build number or newest publish date)
+    // Sort newest release first (highest semver, then build number, then publish date)
     releases.sort_by(|a, b| {
-        b.build_number
-            .cmp(&a.build_number)
+        parse_semver_tuple(&b.tag_name)
+            .cmp(&parse_semver_tuple(&a.tag_name))
+            .then_with(|| b.build_number.cmp(&a.build_number))
             .then_with(|| b.published_at.cmp(&a.published_at))
     });
 
@@ -277,8 +281,9 @@ pub async fn download_and_launch_installer(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .take(40)
-        .collect();
-    let unique_name = if safe_tag.is_empty() {
+        .collect::<String>()
+        .replace("..", "");
+    let unique_name = if safe_tag.is_empty() || !is_valid_installer_filename(&format!("StreamerKit-Setup-{safe_tag}.exe")) {
         asset_name.to_string()
     } else {
         format!("StreamerKit-Setup-{safe_tag}.exe")
@@ -321,11 +326,22 @@ pub async fn download_and_launch_installer(
         ));
     }
 
+    if let Some(len) = resp.content_length() {
+        if len > MAX_INSTALLER_BYTES {
+            return Err(format!(
+                "Refused update: installer size ({len} bytes) exceeds 250 MB safety limit."
+            ));
+        }
+    }
+
     let bytes = resp
         .bytes()
         .await
         .map_err(|e| format!("Interrupted while reading installer bytes: {e}"))?;
 
+    if (bytes.len() as u64) > MAX_INSTALLER_BYTES {
+        return Err("Refused update: downloaded installer exceeds 250 MB safety limit.".into());
+    }
     if (bytes.len() as u64) < MIN_INSTALLER_BYTES {
         return Err(format!(
             "Downloaded installer looks incomplete ({} bytes).",
@@ -348,22 +364,44 @@ pub async fn download_and_launch_installer(
     if final_path.exists() {
         let _ = std::fs::remove_file(&final_path);
     }
-    std::fs::rename(&part_path, &final_path)
-        .map_err(|e| format!("Could not finalize downloaded installer: {e}"))?;
+    if let Err(e) = std::fs::rename(&part_path, &final_path) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("Could not finalize downloaded installer: {e}"));
+    }
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         use std::process::Command;
-        Command::new(&final_path)
-            .args([
-                "/SP-",
-                "/SILENT",
-                "/CLOSEAPPLICATIONS",
-                "/RESTARTAPPLICATIONS",
-                "/MERGETASKS=!installstreamcable",
-            ])
-            .spawn()
-            .map_err(|e| format!("Failed to launch installer: {e}"))?;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        // Inno Setup uses PrivilegesRequired=admin, so direct CreateProcessW fails with ERROR_ELEVATION_REQUIRED (740)
+        // when Streamer Kit runs normally. Launch via ShellExecute (Start-Process -Verb RunAs) with path passed in env var.
+        let installer_path = final_path.clone();
+        let launch_res = tokio::task::spawn_blocking(move || {
+            Command::new("powershell.exe")
+                .env("STREAMER_KIT_INSTALLER_PATH", &installer_path)
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    "$ErrorActionPreference='Stop'; Start-Process -FilePath $env:STREAMER_KIT_INSTALLER_PATH -ArgumentList @('/SP-','/SILENT','/CLOSEAPPLICATIONS','/MERGETASKS=!installstreamcable') -Verb RunAs",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+        })
+        .await
+        .map_err(|e| format!("Failed to join installer launcher task: {e}"))?
+        .map_err(|e| format!("Failed to launch installer: {e}"))?;
+
+        if !launch_res.success() {
+            return Err(
+                "Update cancelled or Administrator permission was declined in the Windows UAC prompt."
+                    .into(),
+            );
+        }
+
         Ok(format!(
             "Installer for {tag_name} launched — Streamer Kit will update and relaunch automatically."
         ))
@@ -385,19 +423,19 @@ mod tests {
     #[test]
     fn validates_trusted_urls_and_rejects_spoofing() {
         assert!(is_trusted_release_download_url(
-            "https://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/v0.1.0-build.7/StreamerKit-Setup-0.1.0.exe"
+            "https://github.com/HrithikkShinde/streamer-kit-plus/releases/download/v0.1.0-build.7/StreamerKit-Setup-0.1.0.exe"
         ));
         assert!(!is_trusted_release_download_url(
-            "http://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/v0.1.0-build.7/StreamerKit-Setup-0.1.0.exe"
+            "http://github.com/HrithikkShinde/streamer-kit-plus/releases/download/v0.1.0-build.7/StreamerKit-Setup-0.1.0.exe"
         ));
         assert!(!is_trusted_release_download_url(
-            "https://evil.example/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/v1/StreamerKit-Setup-0.1.0.exe"
+            "https://evil.example/HrithikkShinde/streamer-kit-plus/releases/download/v1/StreamerKit-Setup-0.1.0.exe"
         ));
         assert!(!is_trusted_release_download_url(
-            "https://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/v1/../../evil.exe"
+            "https://github.com/HrithikkShinde/streamer-kit-plus/releases/download/v1/../../evil.exe"
         ));
         assert!(!is_trusted_release_download_url(
-            "https://github.com/HrithikkShinde/Streamer-KIt-Google-AI-studio/releases/download/v1/not-streamer-kit.exe"
+            "https://github.com/HrithikkShinde/streamer-kit-plus/releases/download/v1/not-streamer-kit.exe"
         ));
     }
 
@@ -433,5 +471,10 @@ mod tests {
             compare_release_to_current("v0.1.0-build.4", Some(4), &cur),
             std::cmp::Ordering::Less
         );
+        assert_eq!(
+            compare_release_to_current("v0.2.0", None, &cur),
+            std::cmp::Ordering::Greater
+        );
+        assert!(parse_semver_tuple("v0.2.0") > parse_semver_tuple("v0.1.0-build.99"));
     }
 }

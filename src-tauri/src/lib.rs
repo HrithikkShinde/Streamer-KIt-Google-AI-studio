@@ -110,7 +110,7 @@ async fn install_release_version(
 ) -> Result<String, String> {
     let msg = download_and_launch_installer(&asset_url, &asset_name, &tag_name).await?;
     // Cleanly release mic streams & exit so Inno Setup replaces StreamerKit.exe immediately
-    state.mic.stop();
+    state.mic.set_user_stopped();
     let app_handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(650));
@@ -300,7 +300,70 @@ fn start_mic_engine(
 
 #[tauri::command]
 fn stop_mic_engine(state: State<'_, AppState>) {
-    state.mic.stop();
+    state.mic.set_user_stopped();
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AudioRecoveryEvent {
+    pub kind: String, // "recovering" | "recovered" | "failed"
+    pub message: String,
+    pub timestamp: String,
+    pub recovery_count: u32,
+}
+
+#[tauri::command]
+fn reset_mic_latency_stats(state: State<'_, AppState>) {
+    state.mic.reset_health_counters();
+}
+
+#[tauri::command]
+async fn resync_audio_engines(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let mic = state.mic.clone();
+    let router = state.router.clone();
+    let app_settings = state.app_settings.clone();
+
+    let result_msg = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        mic.reset_health_counters();
+        router.force_reconnect_outputs();
+
+        let cfg = app_settings.get();
+        if cfg.lock_hw_mic_volume {
+            let sel_in = mic.get_profile().selected_input;
+            let pref = if sel_in.is_empty() {
+                None
+            } else {
+                Some(sel_in.as_str())
+            };
+            let _ = get_or_set_physical_mic_volume(pref, Some(cfg.hw_mic_target_pct));
+        }
+
+        if mic.wants_running() || mic.is_running() {
+            let (_, req_out) = mic.requested_devices();
+            if let Some(ref out_dev) = req_out {
+                router.release_if_conflicting_with_mic(out_dev);
+            }
+            mic.attempt_auto_recovery("manual resync")
+        } else {
+            Ok("Audio Router outputs resynced cleanly.".into())
+        }
+    })
+    .await
+    .map_err(|e| format!("Resync task failed: {e}"))??;
+
+    let _ = app.emit(
+        "audio-recovery-event",
+        AudioRecoveryEvent {
+            kind: "recovered".into(),
+            message: result_msg.clone(),
+            timestamp: Utc::now().to_rfc3339(),
+            recovery_count: state.mic.recovery_count(),
+        },
+    );
+    let _ = app.emit("audio-devices-changed", ());
+    Ok(result_msg)
 }
 
 #[derive(serde::Serialize)]
@@ -312,6 +375,10 @@ pub struct FlightCheckStatus {
     pub stream_cable_active: bool,
     pub ghost_hud_capture_hidden: bool,
     pub connected_chats: u32,
+    pub latency_total_ms: f32,
+    pub latency_health: String,
+    pub mic_recovering: bool,
+    pub recovery_count: u32,
 }
 
 #[tauri::command]
@@ -349,6 +416,10 @@ fn get_flight_check(state: State<'_, AppState>) -> FlightCheckStatus {
         stream_cable_active: router_m.stream_cable_active,
         ghost_hud_capture_hidden: chat_cfg.hide_from_capture,
         connected_chats,
+        latency_total_ms: mic_m.latency_total_ms,
+        latency_health: mic_m.latency_health,
+        mic_recovering: mic_m.recovering,
+        recovery_count: mic_m.recovery_count,
     }
 }
 
@@ -432,12 +503,18 @@ fn set_router_stream_cable(
 }
 
 #[tauri::command]
-fn rename_stream_cable_windows(
+async fn rename_stream_cable_windows(
     state: State<'_, AppState>,
     selected_device_name: String,
     new_custom_name: String,
 ) -> Result<String, String> {
-    let res = rename_virtual_cable_endpoints(&selected_device_name, &new_custom_name)?;
+    let sel_for_task = selected_device_name.clone();
+    let new_for_task = new_custom_name.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        rename_virtual_cable_endpoints(&sel_for_task, &new_for_task)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let trimmed_new = new_custom_name.trim().to_string();
     let low_new = trimmed_new.to_lowercase();
     let resolved_name = state
@@ -975,7 +1052,7 @@ pub fn run() {
                         let _ = window.hide();
                     } else {
                         chat_win_evt.stop_all();
-                        mic_win_evt.stop();
+                        mic_win_evt.set_user_stopped();
                         router_win_evt.restore_all_sessions_on_exit();
                         window.app_handle().exit(0);
                     }
@@ -1112,7 +1189,7 @@ pub fn run() {
                     }
                     "quit" => {
                         chat_for_menu.stop_all();
-                        mic_for_menu.stop();
+                        mic_for_menu.set_user_stopped();
                         router_for_menu.restore_all_sessions_on_exit();
                         app_handle.exit(0);
                     }
@@ -1381,6 +1458,345 @@ pub fn run() {
                 });
             }
 
+            // 7. Sleep/Wake, USB Hot-Plug & Stalled-WASAPI Auto-Recovery Watchdog
+            {
+                let handle_rec = handle.clone();
+                let mic_rec = mic_setup.clone();
+                let router_rec = router_setup.clone();
+                let cfg_rec = app_settings_setup.clone();
+
+                tauri::async_runtime::spawn(async move {
+                    const POLL_MS: i64 = 500;
+                    let mut prev_wall_ms = Utc::now().timestamp_millis();
+                    let mut prev_in_ticks: u64 = 0;
+                    let mut prev_out_ticks: u64 = 0;
+                    let mut mic_stall_ticks: u32 = 0;
+                    let mut prev_cable_ticks: u64 = 0;
+                    let mut cable_stall_ticks: u32 = 0;
+                    let mut tick_counter: u64 = 0;
+                    let mut pending_recovery = false;
+                    let mut pending_reason = String::new();
+                    let mut last_emitted_wait = String::new();
+                    let mut last_device_fingerprint: Option<Vec<String>> = None;
+
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(POLL_MS as u64)).await;
+                        tick_counter = tick_counter.wrapping_add(1);
+
+                        let now_wall_ms = Utc::now().timestamp_millis();
+                        let wall_delta = now_wall_ms - prev_wall_ms;
+                        prev_wall_ms = now_wall_ms;
+
+                        let auto_recover = cfg_rec.get().auto_recover_audio;
+
+                        // A. Detect Windows Sleep / Modern Standby / Hibernation wake via wall-clock jump
+                        if auto_recover && mic::detect_sleep_wake_jump(wall_delta, POLL_MS) {
+                            let _ = handle_rec.emit(
+                                "audio-recovery-event",
+                                AudioRecoveryEvent {
+                                    kind: "recovering".into(),
+                                    message: "Windows wake detected — reconnecting audio streams..."
+                                        .into(),
+                                    timestamp: Utc::now().to_rfc3339(),
+                                    recovery_count: mic_rec.recovery_count(),
+                                },
+                            );
+
+                            // Wait for Windows USB audio hub & virtual cable drivers to finish resuming
+                            tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+                            prev_wall_ms = Utc::now().timestamp_millis();
+
+                            let m_wake = mic_rec.clone();
+                            let r_wake = router_rec.clone();
+                            let c_wake = cfg_rec.clone();
+                            let wake_res = tokio::task::spawn_blocking(move || {
+                                r_wake.force_reconnect_outputs();
+                                let app_c = c_wake.get();
+                                if app_c.lock_hw_mic_volume {
+                                    let sel_in = m_wake.get_profile().selected_input;
+                                    let pref = if sel_in.is_empty() {
+                                        None
+                                    } else {
+                                        Some(sel_in.as_str())
+                                    };
+                                    let _ = get_or_set_physical_mic_volume(
+                                        pref,
+                                        Some(app_c.hw_mic_target_pct),
+                                    );
+                                }
+                                if m_wake.wants_running() {
+                                    let (_, req_out) = m_wake.requested_devices();
+                                    if let Some(ref out_dev) = req_out {
+                                        r_wake.release_if_conflicting_with_mic(out_dev);
+                                    }
+                                    Some(m_wake.attempt_auto_recovery("Windows wake"))
+                                } else {
+                                    None
+                                }
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+
+                            prev_in_ticks = 0;
+                            prev_out_ticks = 0;
+                            prev_cable_ticks = 0;
+                            mic_stall_ticks = 0;
+                            cable_stall_ticks = 0;
+                            let _ = handle_rec.emit("audio-devices-changed", ());
+
+                            match wake_res {
+                                Some(Ok(msg)) => {
+                                    pending_recovery = false;
+                                    last_emitted_wait.clear();
+                                    let _ = handle_rec.emit(
+                                        "audio-recovery-event",
+                                        AudioRecoveryEvent {
+                                            kind: "recovered".into(),
+                                            message: msg,
+                                            timestamp: Utc::now().to_rfc3339(),
+                                            recovery_count: mic_rec.recovery_count(),
+                                        },
+                                    );
+                                }
+                                Some(Err(wait_msg)) => {
+                                    pending_recovery = true;
+                                    pending_reason = "Windows wake".into();
+                                    last_emitted_wait = wait_msg.clone();
+                                    let _ = handle_rec.emit(
+                                        "audio-recovery-event",
+                                        AudioRecoveryEvent {
+                                            kind: "recovering".into(),
+                                            message: wait_msg,
+                                            timestamp: Utc::now().to_rfc3339(),
+                                            recovery_count: mic_rec.recovery_count(),
+                                        },
+                                    );
+                                }
+                                None => {
+                                    let _ = handle_rec.emit(
+                                        "audio-recovery-event",
+                                        AudioRecoveryEvent {
+                                            kind: "recovered".into(),
+                                            message: "Audio Router resynced after Windows wake"
+                                                .into(),
+                                            timestamp: Utc::now().to_rfc3339(),
+                                            recovery_count: mic_rec.recovery_count(),
+                                        },
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+
+                        // B. Immediate CPAL stream error (USB mic unplugged, driver reset, exclusive hijack)
+                        if let Some(fault) = mic_rec.take_stream_fault() {
+                            if auto_recover && mic_rec.wants_running() {
+                                let m_stop = mic_rec.clone();
+                                let f_clone = fault.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    m_stop.stop_for_recovery(&f_clone);
+                                })
+                                .await;
+                                pending_recovery = true;
+                                pending_reason = fault.clone();
+                                last_emitted_wait.clear();
+                                let _ = handle_rec.emit(
+                                    "audio-recovery-event",
+                                    AudioRecoveryEvent {
+                                        kind: "recovering".into(),
+                                        message: format!("{fault} — auto-recovering..."),
+                                        timestamp: Utc::now().to_rfc3339(),
+                                        recovery_count: mic_rec.recovery_count(),
+                                    },
+                                );
+                            }
+                        }
+
+                        // C. Stalled WASAPI callback heartbeat check (catches silent zombie streams)
+                        if mic_rec.is_running() && !mic_rec.is_recovering() {
+                            let (in_t, out_t, has_out) = mic_rec.audio_heartbeat_ticks();
+                            let in_stalled = in_t == prev_in_ticks;
+                            let out_stalled = has_out && out_t == prev_out_ticks;
+                            let waiting_first_callbacks = in_t == 0 || (has_out && out_t == 0);
+                            prev_in_ticks = in_t;
+                            prev_out_ticks = out_t;
+
+                            if in_stalled || out_stalled {
+                                mic_stall_ticks = mic_stall_ticks.saturating_add(1);
+                                // 5 ticks (2.5s) once active, or 8 ticks (4.0s) if still waiting on first USB callbacks
+                                let stall_limit = if waiting_first_callbacks { 8 } else { 5 };
+                                if auto_recover
+                                    && mic_stall_ticks >= stall_limit
+                                    && mic_rec.wants_running()
+                                {
+                                    mic_stall_ticks = 0;
+                                    let reason = if in_stalled {
+                                        "stalled mic input stream"
+                                    } else {
+                                        "stalled virtual cable output"
+                                    };
+                                    let m_stop = mic_rec.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        m_stop.stop_for_recovery(reason);
+                                    })
+                                    .await;
+                                    pending_recovery = true;
+                                    pending_reason = reason.into();
+                                    last_emitted_wait.clear();
+                                    let _ = handle_rec.emit(
+                                        "audio-recovery-event",
+                                        AudioRecoveryEvent {
+                                            kind: "recovering".into(),
+                                            message: format!(
+                                                "Detected {reason} — reconnecting automatically..."
+                                            ),
+                                            timestamp: Utc::now().to_rfc3339(),
+                                            recovery_count: mic_rec.recovery_count(),
+                                        },
+                                    );
+                                }
+                            } else {
+                                mic_stall_ticks = 0;
+                            }
+                        } else {
+                            mic_stall_ticks = 0;
+                        }
+
+                        // Audio Router stream cable heartbeat check
+                        let (cable_t, cable_active) = router_rec.cable_heartbeat_ticks();
+                        if cable_active {
+                            if cable_t == prev_cable_ticks {
+                                cable_stall_ticks = cable_stall_ticks.saturating_add(1);
+                                if auto_recover && cable_stall_ticks >= 6 {
+                                    cable_stall_ticks = 0;
+                                    let r_fix = router_rec.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        r_fix.force_reconnect_outputs();
+                                    })
+                                    .await;
+                                }
+                            } else {
+                                prev_cable_ticks = cable_t;
+                                cable_stall_ticks = 0;
+                            }
+                        } else {
+                            cable_stall_ticks = 0;
+                        }
+
+                        // D. Retry loop while waiting for USB mic / output cable to come back (every 1.5s)
+                        if !auto_recover {
+                            pending_recovery = false;
+                            pending_reason.clear();
+                            last_emitted_wait.clear();
+                            mic_stall_ticks = 0;
+                            cable_stall_ticks = 0;
+                            if mic_rec.is_recovering() {
+                                mic_rec.mark_recovering(false, Some("Stopped"));
+                            }
+                        } else if tick_counter % 3 == 0
+                            && (pending_recovery
+                                || (mic_rec.wants_running() && !mic_rec.is_running()))
+                        {
+                            if pending_reason.is_empty() {
+                                pending_reason = "USB device reconnect".into();
+                            }
+                            let m_try = mic_rec.clone();
+                            let r_try = router_rec.clone();
+                            let c_try = cfg_rec.clone();
+                            let reason_try = pending_reason.clone();
+                            let try_res = tokio::task::spawn_blocking(move || {
+                                let (_, req_out) = m_try.requested_devices();
+                                if let Some(ref out_dev) = req_out {
+                                    r_try.release_if_conflicting_with_mic(out_dev);
+                                }
+                                let res = m_try.attempt_auto_recovery(&reason_try);
+                                if res.is_ok() {
+                                    let app_c = c_try.get();
+                                    if app_c.lock_hw_mic_volume {
+                                        let sel_in = m_try.get_profile().selected_input;
+                                        let pref = if sel_in.is_empty() {
+                                            None
+                                        } else {
+                                            Some(sel_in.as_str())
+                                        };
+                                        let _ = get_or_set_physical_mic_volume(
+                                            pref,
+                                            Some(app_c.hw_mic_target_pct),
+                                        );
+                                    }
+                                }
+                                res
+                            })
+                            .await;
+
+                            if let Ok(Ok(msg)) = try_res {
+                                pending_recovery = false;
+                                pending_reason.clear();
+                                last_emitted_wait.clear();
+                                prev_in_ticks = 0;
+                                prev_out_ticks = 0;
+                                mic_stall_ticks = 0;
+                                let _ = handle_rec.emit("audio-devices-changed", ());
+                                let _ = handle_rec.emit(
+                                    "audio-recovery-event",
+                                    AudioRecoveryEvent {
+                                        kind: "recovered".into(),
+                                        message: msg,
+                                        timestamp: Utc::now().to_rfc3339(),
+                                        recovery_count: mic_rec.recovery_count(),
+                                    },
+                                );
+                            } else if let Ok(Err(wait_msg)) = try_res {
+                                if wait_msg != last_emitted_wait && mic_rec.wants_running() {
+                                    last_emitted_wait = wait_msg.clone();
+                                    let _ = handle_rec.emit(
+                                        "audio-recovery-event",
+                                        AudioRecoveryEvent {
+                                            kind: "recovering".into(),
+                                            message: wait_msg,
+                                            timestamp: Utc::now().to_rfc3339(),
+                                            recovery_count: mic_rec.recovery_count(),
+                                        },
+                                    );
+                                }
+                            }
+                        } else if !mic_rec.wants_running() {
+                            pending_recovery = false;
+                            pending_reason.clear();
+                            last_emitted_wait.clear();
+                        }
+
+                        // E. Periodic USB device topology refresh (every 3s) so UI dropdowns update automatically
+                        if tick_counter % 6 == 0 {
+                            let fp_res = tokio::task::spawn_blocking(|| {
+                                let mut names: Vec<String> = MicEngine::list_input_devices()
+                                    .into_iter()
+                                    .map(|d| format!("in:{}", d.name))
+                                    .chain(
+                                        MicEngine::list_output_devices()
+                                            .into_iter()
+                                            .map(|d| format!("out:{}", d.name)),
+                                    )
+                                    .collect();
+                                names.sort();
+                                names
+                            })
+                            .await;
+
+                            if let Ok(fp) = fp_res {
+                                if let Some(ref prev_fp) = last_device_fingerprint {
+                                    if *prev_fp != fp {
+                                        let _ = handle_rec.emit("audio-devices-changed", ());
+                                    }
+                                }
+                                last_device_fingerprint = Some(fp);
+                            }
+                        }
+                    }
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1405,6 +1821,8 @@ pub fn run() {
             list_audio_devices,
             start_mic_engine,
             stop_mic_engine,
+            reset_mic_latency_stats,
+            resync_audio_engines,
             get_mic_meters,
             toggle_mic_mute,
             set_mic_muted,

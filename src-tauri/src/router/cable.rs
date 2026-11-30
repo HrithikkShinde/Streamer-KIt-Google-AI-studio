@@ -248,7 +248,29 @@ mod win_policy {
             .unwrap_or_else(|| name.to_lowercase())
     }
 
-    pub unsafe fn create_policy_config() -> Result<(IMMDeviceEnumerator, *mut c_void), String> {
+    pub struct PolicyConfigHandle {
+        pub raw: *mut c_void,
+    }
+
+    impl PolicyConfigHandle {
+        pub fn as_pc(&self) -> *mut RawPolicyConfig {
+            self.raw as *mut RawPolicyConfig
+        }
+    }
+
+    impl Drop for PolicyConfigHandle {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe {
+                    let pc = self.raw as *mut RawPolicyConfig;
+                    ((*(*pc).vtbl).base.Release)(self.raw);
+                }
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub unsafe fn create_policy_config() -> Result<(IMMDeviceEnumerator, PolicyConfigHandle), String> {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| format!("Audio enumerator error: {e}"))?;
@@ -269,7 +291,7 @@ mod win_policy {
             );
         }
 
-        Ok((enumerator, raw_pc))
+        Ok((enumerator, PolicyConfigHandle { raw: raw_pc }))
     }
 
     pub unsafe fn collect_matching_endpoints(
@@ -429,12 +451,12 @@ mod win_policy {
     ) -> Result<(bool, String), String> {
         unsafe {
             let _com = ComGuard::init();
-            let (enumerator, raw_pc) = create_policy_config()?;
-            let pc = raw_pc as *mut RawPolicyConfig;
+            let (enumerator, pc_handle) = create_policy_config()?;
+            let raw_pc = pc_handle.raw;
+            let pc = pc_handle.as_pc();
 
             let endpoints = collect_matching_endpoints(&enumerator, selected_name);
             if endpoints.is_empty() {
-                ((*(*pc).vtbl).base.Release)(raw_pc);
                 return Err(format!(
                     "No active virtual cable endpoints found matching '{selected_name}'."
                 ));
@@ -456,7 +478,6 @@ mod win_policy {
                 for (dev, wide_id, _) in &endpoints {
                     disable_sysfx_and_exclusive(pc, raw_pc, dev, wide_id);
                 }
-                ((*(*pc).vtbl).base.Release)(raw_pc);
                 return Ok((
                     false,
                     format!(
@@ -542,8 +563,6 @@ mod win_policy {
                 disable_sysfx_and_exclusive(pc, raw_pc, dev, wide_id);
             }
 
-            ((*(*pc).vtbl).base.Release)(raw_pc);
-
             if let Some(fmt_lbl) = applied_label {
                 Ok((
                     true,
@@ -570,8 +589,9 @@ mod win_policy {
 
         unsafe {
             let _com = ComGuard::init();
-            let (enumerator, raw_pc) = create_policy_config()?;
-            let pc = raw_pc as *mut RawPolicyConfig;
+            let (enumerator, pc_handle) = create_policy_config()?;
+            let raw_pc = pc_handle.raw;
+            let pc = pc_handle.as_pc();
 
             let endpoints = collect_matching_endpoints(&enumerator, selected_playback_name);
             let mut renamed_count = 0usize;
@@ -623,7 +643,9 @@ mod win_policy {
                 }
             }
 
-            ((*(*pc).vtbl).base.Release)(raw_pc);
+            drop(pc_handle);
+            drop(endpoints);
+            drop(enumerator);
 
             if renamed_count > 0 {
                 // Also ensure both renamed endpoints are locked to matched 48 kHz bit-perfect PCM
@@ -706,7 +728,12 @@ pub fn open_windows_sound_panel() {}
 
 pub fn open_url_in_browser(url: &str) {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+    if trimmed.len() > 2048
+        || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+    {
         return;
     }
     #[cfg(windows)]

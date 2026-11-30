@@ -15,9 +15,12 @@ import {
   Lock,
   Info,
   Wrench,
+  Activity,
+  RefreshCw,
 } from "lucide-react";
 import type {
   AudioDeviceInfo,
+  AudioRecoveryEvent,
   EqFilterBand,
   HwMicStatus,
   MicDspSettings,
@@ -305,11 +308,25 @@ export default function MicPanel() {
     has_test_clip: false,
     test_clip_secs: 0,
     route_status: "Stopped",
+    latency_total_ms: 0,
+    latency_input_ms: 0,
+    latency_dsp_ms: 0,
+    latency_algo_ms: 0,
+    latency_output_ms: 0,
+    latency_health: "stopped",
+    underrun_count: 0,
+    backlog_trim_count: 0,
+    recovering: false,
+    recovery_count: 0,
+    last_recovery_reason: "",
   });
   const [error, setError] = useState<string | null>(null);
   const [hwMic, setHwMic] = useState<HwMicStatus | null>(null);
   const [repairingCable, setRepairingCable] = useState(false);
   const [cableRepairNote, setCableRepairNote] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [resyncingAudio, setResyncingAudio] = useState(false);
+  const [recoveryNotice, setRecoveryNotice] = useState<AudioRecoveryEvent | null>(null);
+  const recoveryNoticeTimerRef = useRef<number | null>(null);
 
   const handleSetHwMicVol = async (pct: number, lock?: boolean) => {
     try {
@@ -365,28 +382,101 @@ export default function MicPanel() {
 
   useEffect(() => {
     if (!inDesktopRuntime) return;
-    invoke<HwMicStatus>("get_hw_mic_status").then(setHwMic).catch(() => {});
-    const hwId = setInterval(() => {
-      invoke<HwMicStatus>("get_hw_mic_status").then(setHwMic).catch(() => {});
-    }, 2000);
-    return () => clearInterval(hwId);
+    let cancelled = false;
+    let hwInFlight = false;
+    const pollHw = () => {
+      if (hwInFlight || cancelled) return;
+      hwInFlight = true;
+      invoke<HwMicStatus>("get_hw_mic_status")
+        .then((st) => {
+          if (!cancelled) setHwMic(st);
+        })
+        .catch(() => {})
+        .finally(() => {
+          hwInFlight = false;
+        });
+    };
+    pollHw();
+    const hwId = setInterval(pollHw, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(hwId);
+    };
   }, [inDesktopRuntime]);
 
   useEffect(() => {
     if (!inDesktopRuntime) return;
     let cancelled = false;
+    let metersInFlight = false;
     const unlistenPromise = listen<MicDspSettings>("mic-settings-updated", (ev) => {
       if (!cancelled) setSettings(ev.payload);
     });
+    const unlistenDevsPromise = listen("audio-devices-changed", () => {
+      if (cancelled) return;
+      invoke<[AudioDeviceInfo[], AudioDeviceInfo[]]>("list_audio_devices")
+        .then(([ins, outs]) => {
+          if (!cancelled) {
+            setInputs(ins);
+            setOutputs(outs);
+          }
+        })
+        .catch(() => {});
+    });
+    const unlistenRecPromise = listen<AudioRecoveryEvent>("audio-recovery-event", (ev) => {
+      if (cancelled) return;
+      setRecoveryNotice(ev.payload);
+      if (recoveryNoticeTimerRef.current !== null) {
+        clearTimeout(recoveryNoticeTimerRef.current);
+        recoveryNoticeTimerRef.current = null;
+      }
+      if (ev.payload.kind === "recovered") {
+        recoveryNoticeTimerRef.current = window.setTimeout(() => {
+          recoveryNoticeTimerRef.current = null;
+          setRecoveryNotice(null);
+        }, 7000);
+      }
+    });
     const id = setInterval(() => {
-      invoke<MicMeterSnapshot>("get_mic_meters").then(setMeters).catch(() => {});
+      if (metersInFlight || cancelled) return;
+      metersInFlight = true;
+      invoke<MicMeterSnapshot>("get_mic_meters")
+        .then((snap) => {
+          if (!cancelled) setMeters(snap);
+        })
+        .catch(() => {})
+        .finally(() => {
+          metersInFlight = false;
+        });
     }, 65);
     return () => {
       cancelled = true;
       clearInterval(id);
+      if (recoveryNoticeTimerRef.current !== null) {
+        clearTimeout(recoveryNoticeTimerRef.current);
+        recoveryNoticeTimerRef.current = null;
+      }
       unlistenPromise.then((fn) => fn()).catch(() => {});
+      unlistenDevsPromise.then((fn) => fn()).catch(() => {});
+      unlistenRecPromise.then((fn) => fn()).catch(() => {});
     };
   }, [inDesktopRuntime]);
+
+  const handleResyncAudio = async () => {
+    if (resyncingAudio) return;
+    setResyncingAudio(true);
+    setError(null);
+    try {
+      await invoke<string>("resync_audio_engines");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setResyncingAudio(false);
+    }
+  };
+
+  const handleResetLatencyStats = () => {
+    invoke("reset_mic_latency_stats").catch(() => {});
+  };
 
   const persistPrefs = (
     nextIn: string,
@@ -800,7 +890,183 @@ export default function MicPanel() {
         </div>
       </div>
 
-      {meters.running && (
+      {/* LIVE LATENCY & AUTO-RECOVERY MONITOR */}
+      {(() => {
+        const health = meters.recovering
+          ? "recovering"
+          : meters.latency_health ?? (meters.running ? "healthy" : "stopped");
+        const totalMs = meters.latency_total_ms ?? 0;
+        const inMs = meters.latency_input_ms ?? 0;
+        const dspMs = meters.latency_dsp_ms ?? 0;
+        const algoMs = meters.latency_algo_ms ?? 0;
+        const outMs = meters.latency_output_ms ?? 0;
+        const underruns = meters.underrun_count ?? 0;
+        const trims = meters.backlog_trim_count ?? 0;
+        const recoveries = meters.recovery_count ?? 0;
+        const dspPct = Math.min(100, Math.max(0, (dspMs / 10) * 100));
+
+        const badgeClass =
+          health === "recovering"
+            ? "bg-cyan-500/15 border-cyan-400/40 text-cyan-200 animate-pulse"
+            : health === "critical"
+            ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
+            : health === "warn"
+            ? "bg-amber-500/15 border-amber-500/40 text-amber-200"
+            : health === "healthy"
+            ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+            : "bg-zinc-800 border-white/10 text-zinc-400";
+
+        const healthLabel =
+          health === "recovering"
+            ? "Auto-Recovering"
+            : health === "critical"
+            ? "High Drift"
+            : health === "warn"
+            ? "Elevated"
+            : health === "healthy"
+            ? "Healthy"
+            : "Idle";
+
+        const dspColor =
+          dspMs >= 8.5
+            ? "text-rose-300"
+            : dspMs >= 6.0
+            ? "text-amber-300"
+            : "text-emerald-300";
+
+        const dspBarColor =
+          dspMs >= 8.5 ? "bg-rose-500" : dspMs >= 6.0 ? "bg-amber-400" : "bg-emerald-400";
+
+        return (
+          <div className="bg-[#181c24] border border-white/10 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5 text-cyan-400" />
+                <span className="text-[11px] font-bold tracking-wider uppercase text-zinc-300">
+                  Live Latency
+                </span>
+                <span className={`px-2 py-0.5 rounded border text-[10px] font-bold ${badgeClass}`}>
+                  {healthLabel}
+                </span>
+              </div>
+
+              <div className="flex items-baseline gap-1 font-mono">
+                <span
+                  className={`text-sm font-extrabold ${
+                    !meters.running
+                      ? "text-zinc-500"
+                      : health === "critical"
+                      ? "text-rose-300"
+                      : health === "warn"
+                      ? "text-amber-300"
+                      : "text-emerald-300"
+                  }`}
+                >
+                  {meters.running ? `${totalMs.toFixed(0)} ms` : "-- ms"}
+                </span>
+                <span className="text-[10px] text-zinc-500">pipeline</span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-zinc-400">
+                <span className="px-1.5 py-0.5 rounded bg-black/25 border border-white/5">
+                  In {inMs.toFixed(1)}ms
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-black/25 border border-white/5 inline-flex items-center gap-1.5">
+                  <span className={meters.running ? dspColor : "text-zinc-400"}>
+                    DSP {dspMs.toFixed(1)}/10ms
+                  </span>
+                  <span className="w-10 h-1.5 rounded-full bg-zinc-800 overflow-hidden inline-block">
+                    <span
+                      className={`block h-full transition-all ${dspBarColor}`}
+                      style={{ width: `${meters.running ? dspPct : 0}%` }}
+                    />
+                  </span>
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-black/25 border border-white/5">
+                  Algo {algoMs.toFixed(0)}ms
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-black/25 border border-white/5">
+                  Out {outMs.toFixed(1)}ms
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-[10.5px]">
+              <span
+                className={`font-mono px-1.5 py-0.5 rounded border ${
+                  underruns > 0
+                    ? "bg-amber-500/10 border-amber-500/30 text-amber-200"
+                    : "bg-black/20 border-white/5 text-zinc-400"
+                }`}
+                title="WASAPI output buffer underruns (smoothed click-free)"
+              >
+                Underruns: {underruns}
+              </span>
+              <span
+                className={`font-mono px-1.5 py-0.5 rounded border ${
+                  trims > 0
+                    ? "bg-cyan-500/10 border-cyan-500/30 text-cyan-200"
+                    : "bg-black/20 border-white/5 text-zinc-400"
+                }`}
+                title="Automatic stale-buffer trims that prevented voice lag buildup"
+              >
+                Drift Trims: {trims}
+              </span>
+              {recoveries > 0 && (
+                <span
+                  className="font-mono px-1.5 py-0.5 rounded border bg-emerald-500/10 border-emerald-500/30 text-emerald-200"
+                  title={meters.last_recovery_reason || "Automatic sleep/wake & USB recoveries"}
+                >
+                  Recovered: {recoveries}x
+                </span>
+              )}
+              {(underruns > 0 || trims > 0) && (
+                <button
+                  type="button"
+                  onClick={handleResetLatencyStats}
+                  className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 font-semibold"
+                >
+                  Reset
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={resyncingAudio}
+                onClick={handleResyncAudio}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/35 text-[11px] font-semibold text-indigo-200 transition disabled:opacity-50"
+                title="Instantly reconnect Mic & Audio Router streams and clear latency drift"
+              >
+                <RefreshCw className={`w-3 h-3 ${resyncingAudio ? "animate-spin" : ""}`} />
+                {resyncingAudio ? "Resyncing..." : "Resync"}
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {recoveryNotice && (
+        <div
+          className={`flex items-center justify-between gap-2 text-xs px-4 py-2 rounded-lg border ${
+            recoveryNotice.kind === "recovered"
+              ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-200"
+              : recoveryNotice.kind === "recovering"
+              ? "bg-cyan-500/10 border-cyan-400/35 text-cyan-200"
+              : "bg-rose-500/15 border-rose-500/30 text-rose-200"
+          }`}
+        >
+          <span>{recoveryNotice.message}</span>
+          <button
+            type="button"
+            onClick={() => setRecoveryNotice(null)}
+            className="text-current opacity-70 hover:opacity-100"
+            aria-label="Dismiss audio recovery notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {(meters.running || meters.recovering) && (
         <div className="text-[11px] font-mono text-zinc-400 px-1 truncate">
           Chain: <span className="text-zinc-300">{meters.route_status}</span>
         </div>

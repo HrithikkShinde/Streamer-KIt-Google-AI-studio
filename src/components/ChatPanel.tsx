@@ -139,6 +139,7 @@ export default function ChatPanel() {
     cursor_hovering: false,
     peeking: false,
   });
+  const [actionError, setActionError] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [pausedByScroll, setPausedByScroll] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -215,14 +216,18 @@ export default function ChatPanel() {
       }
     });
 
+    let statusInFlight = false;
     const timer = setInterval(() => {
-      if (!cancelled) {
-        invoke<ChatStatus>("get_chat_status")
-          .then((s) => {
-            if (!cancelled) setStatus(s);
-          })
-          .catch(() => {});
-      }
+      if (cancelled || statusInFlight) return;
+      statusInFlight = true;
+      invoke<ChatStatus>("get_chat_status")
+        .then((s) => {
+          if (!cancelled) setStatus(s);
+        })
+        .catch(() => {})
+        .finally(() => {
+          statusInFlight = false;
+        });
     }, 2000);
 
     return () => {
@@ -242,7 +247,10 @@ export default function ChatPanel() {
           pendingConfigRef.current = null;
         }
       }
-      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, [inDesktopRuntime]);
 
@@ -304,51 +312,56 @@ export default function ChatPanel() {
       saveTimerRef.current = null;
       pendingConfigRef.current = null;
     }
+    setActionError(null);
     try {
       const st = await invoke<ChatStatus>("connect_chats", { config: latest });
       setStatus(st);
-    } catch {
-      // Desktop runtime required
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleDisconnect = async () => {
+    setActionError(null);
     try {
       const st = await invoke<ChatStatus>("disconnect_chats");
       setStatus(st);
-    } catch {
-      // Desktop runtime required
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const toggleOverlay = async () => {
+    setActionError(null);
     try {
       const next = !overlayState.visible;
       const st = await invoke<ChatOverlayState>("set_chat_overlay_visible", { visible: next });
       setOverlayState(st);
-    } catch {
-      // Desktop runtime required
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const toggleClickThrough = async () => {
+    setActionError(null);
     try {
       const next = !overlayState.clickthrough;
       const st = await invoke<ChatOverlayState>("set_chat_overlay_clickthrough", {
         clickthrough: next,
       });
       setOverlayState(st);
-    } catch {
-      // Desktop runtime required
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const triggerPeek = async () => {
+    setActionError(null);
     try {
       const st = await invoke<ChatOverlayState>("trigger_chat_peek");
       setOverlayState(st);
-    } catch {
-      // Desktop runtime required
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -358,7 +371,10 @@ export default function ChatPanel() {
       .then(() => {
         setCopied(true);
         if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopied(false);
+        }, 1500);
       })
       .catch(() => {});
   };
@@ -451,13 +467,31 @@ export default function ChatPanel() {
 
           <button
             type="button"
-            onClick={() => invoke("send_test_chat_messages").catch(() => {})}
+            onClick={() => {
+              setActionError(null);
+              invoke("send_test_chat_messages").catch((err) => {
+                setActionError(err instanceof Error ? err.message : String(err));
+              });
+            }}
             className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600/85 hover:bg-indigo-500 text-white transition"
           >
             <Send className="w-3 h-3" /> Test
           </button>
         </div>
       </div>
+
+      {actionError && (
+        <div className="px-4 py-2 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex items-center justify-between gap-2 shrink-0">
+          <span className="truncate">{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-red-300 hover:text-white font-semibold shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Clean 2-Column Split: Compact Tabbed Controls (Left) + Full-Height Chat Feed (Right) */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3.5">

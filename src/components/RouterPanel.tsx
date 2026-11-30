@@ -114,6 +114,27 @@ function StudioPrecisionFader({
 }) {
   const railRef = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
+  const valueRef = useRef(value);
+  const onChangeRef = useRef(onChange);
+
+  useEffect(() => {
+    valueRef.current = value;
+    onChangeRef.current = onChange;
+  }, [value, onChange]);
+
+  useEffect(() => {
+    const el = railRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const step = e.deltaY < 0 ? 0.02 : -0.02;
+      onChangeRef.current(Math.max(0, Math.min(1, valueRef.current + step)));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, []);
 
   const updateFromClientY = (clientY: number) => {
     const el = railRef.current;
@@ -123,12 +144,6 @@ function StudioPrecisionFader({
     const usable = Math.max(1, rect.height - pad * 2);
     const ratio = 1 - (clientY - (rect.top + pad)) / usable;
     onChange(Math.max(0, Math.min(1, ratio)));
-  };
-
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    const step = e.deltaY < 0 ? 0.02 : -0.02;
-    onChange(Math.max(0, Math.min(1, value + step)));
   };
 
   const pct = muted ? 0 : Math.round(value * 100);
@@ -151,7 +166,6 @@ function StudioPrecisionFader({
 
       <div
         ref={railRef}
-        onWheel={handleWheel}
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
           setDragging(true);
@@ -259,6 +273,7 @@ export default function RouterPanel() {
   const [customLabelInput, setCustomLabelInput] = useState("Stream Audio");
   const [provisioningDriver, setProvisioningDriver] = useState(false);
   const [syncingCable, setSyncingCable] = useState(false);
+  const [renamingCable, setRenamingCable] = useState(false);
   const [renameFeedback, setRenameFeedback] = useState<{
     ok: boolean;
     msg: string;
@@ -276,6 +291,9 @@ export default function RouterPanel() {
   );
   const [copied, setCopied] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const activeMutationsRef = useRef(0);
+  const mutationSeqRef = useRef(0);
+  const lastLocalEditMsRef = useRef(0);
 
   const refreshRouter = async () => {
     const st = await invoke<RouterState>("refresh_audio_router");
@@ -290,67 +308,133 @@ export default function RouterPanel() {
 
   useEffect(() => {
     if (!inDesktopRuntime) return;
-    refreshRouter().catch(() => {});
+    let cancelled = false;
+    let meterInFlight = false;
+    let sessionInFlight = false;
+
+    invoke<RouterState>("refresh_audio_router")
+      .then((st) => {
+        if (cancelled) return;
+        setState(st);
+        setObsPort(st.obs_ws_port || 4455);
+        if (st.custom_cable_label) {
+          setCustomLabelInput(st.custom_cable_label);
+        }
+      })
+      .catch(() => {});
+
     invoke<[string, string, string]>("get_router_audio_urls")
-      .then(setAudioUrls)
+      .then((urls) => {
+        if (!cancelled) setAudioUrls(urls);
+      })
       .catch(() => {});
 
     const meterTimer = setInterval(() => {
+      if (cancelled || meterInFlight) return;
+      meterInFlight = true;
       invoke<RouterMeterSnapshot>("get_router_meters")
-        .then(setMeters)
-        .catch(() => {});
+        .then((snap) => {
+          if (!cancelled) setMeters(snap);
+        })
+        .catch(() => {})
+        .finally(() => {
+          meterInFlight = false;
+        });
     }, 65);
 
     const sessionTimer = setInterval(() => {
+      if (
+        cancelled ||
+        sessionInFlight ||
+        activeMutationsRef.current > 0 ||
+        Date.now() - lastLocalEditMsRef.current < 800
+      ) {
+        return;
+      }
+      sessionInFlight = true;
+      const seqBefore = mutationSeqRef.current;
       invoke<RouterState>("refresh_audio_router")
-        .then(setState)
-        .catch(() => {});
+        .then((st) => {
+          if (
+            !cancelled &&
+            activeMutationsRef.current === 0 &&
+            mutationSeqRef.current === seqBefore
+          ) {
+            setState(st);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          sessionInFlight = false;
+        });
     }, 2500);
 
     return () => {
+      cancelled = true;
       clearInterval(meterTimer);
       clearInterval(sessionTimer);
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
       }
     };
   }, [inDesktopRuntime]);
 
   const pushStrip = async (nextStrip: StripConfig) => {
     if (!state) return;
-    const prev = state;
-    setState({
-      ...state,
-      strips: state.strips.map((s) => (s.id === nextStrip.id ? nextStrip : s)),
-    });
+    const seq = ++mutationSeqRef.current;
+    activeMutationsRef.current += 1;
+    lastLocalEditMsRef.current = Date.now();
+    setState((curr) =>
+      curr
+        ? {
+            ...curr,
+            strips: curr.strips.map((s) => (s.id === nextStrip.id ? nextStrip : s)),
+          }
+        : curr
+    );
     try {
       const saved = await invoke<RouterState>("update_router_strip", {
         strip: nextStrip,
       });
-      setState(saved);
-    } catch {
-      setState(prev);
+      if (mutationSeqRef.current === seq) {
+        setState(saved);
+      }
+    } catch (e) {
+      setRenameFeedback({ ok: false, msg: `Mixer update failed: ${String(e)}` });
+      refreshRouter().catch(() => {});
+    } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
     }
   };
 
   const assignApp = async (appKey: string, stripId: string | null) => {
+    const seq = ++mutationSeqRef.current;
+    activeMutationsRef.current += 1;
+    lastLocalEditMsRef.current = Date.now();
     try {
       const saved = await invoke<RouterState>("assign_router_app", {
         appKey,
         stripId,
       });
-      setState(saved);
+      if (mutationSeqRef.current === seq) {
+        setState(saved);
+      }
       setOpenPickerStrip(null);
     } catch (e) {
       setRenameFeedback({ ok: false, msg: String(e) });
+    } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
     }
   };
 
   const pushMaster = async (patch: Partial<RouterState>) => {
     if (!state) return;
-    const prev = state;
+    const seq = ++mutationSeqRef.current;
+    activeMutationsRef.current += 1;
+    lastLocalEditMsRef.current = Date.now();
     const merged = { ...state, ...patch };
-    setState(merged);
+    setState((curr) => (curr ? { ...curr, ...patch } : curr));
     try {
       const saved = await invoke<RouterState>("update_router_master", {
         monitorMasterVolume: merged.monitor_master_volume,
@@ -360,9 +444,14 @@ export default function RouterPanel() {
         previewStreamInHeadphones: merged.preview_stream_in_headphones,
         autoDuckEnabled: merged.auto_duck_enabled,
       });
-      setState(saved);
-    } catch {
-      setState(prev);
+      if (mutationSeqRef.current === seq) {
+        setState(saved);
+      }
+    } catch (e) {
+      setRenameFeedback({ ok: false, msg: `Master update failed: ${String(e)}` });
+      refreshRouter().catch(() => {});
+    } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
     }
   };
 
@@ -379,6 +468,7 @@ export default function RouterPanel() {
   };
 
   const handleInstallBundledDriver = async () => {
+    if (provisioningDriver) return;
     setProvisioningDriver(true);
     setRenameFeedback(null);
     try {
@@ -398,6 +488,7 @@ export default function RouterPanel() {
   };
 
   const handleRepairCableSync = async () => {
+    if (syncingCable) return;
     setSyncingCable(true);
     setRenameFeedback(null);
     try {
@@ -414,7 +505,7 @@ export default function RouterPanel() {
   };
 
   const handleRenameCableInWindows = async () => {
-    if (!state) return;
+    if (!state || renamingCable) return;
     setRenameFeedback(null);
     const targetDev = state.stream_output_device;
     if (!targetDev) {
@@ -424,6 +515,7 @@ export default function RouterPanel() {
       });
       return;
     }
+    setRenamingCable(true);
     try {
       const msg = await invoke<string>("rename_stream_cable_windows", {
         selectedDeviceName: targetDev,
@@ -433,10 +525,13 @@ export default function RouterPanel() {
       await refreshRouter();
     } catch (e) {
       setRenameFeedback({ ok: false, msg: String(e) });
+    } finally {
+      setRenamingCable(false);
     }
   };
 
   const handleAutoSetupObs = async () => {
+    if (obsBusy) return;
     setObsBusy(true);
     setObsBanner(null);
     try {
@@ -771,10 +866,11 @@ export default function RouterPanel() {
                   />
                   <button
                     type="button"
+                    disabled={renamingCable}
                     onClick={handleRenameCableInWindows}
-                    className="px-3 py-1.5 rounded-lg bg-[#5b6ef5] hover:bg-[#4b5ee6] font-bold text-white whitespace-nowrap"
+                    className="px-3 py-1.5 rounded-lg bg-[#5b6ef5] hover:bg-[#4b5ee6] font-bold text-white whitespace-nowrap disabled:opacity-50"
                   >
-                    Rename Cable
+                    {renamingCable ? "Renaming..." : "Rename Cable"}
                   </button>
                   <button
                     type="button"

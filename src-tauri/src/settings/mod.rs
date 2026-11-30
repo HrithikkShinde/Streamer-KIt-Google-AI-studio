@@ -30,6 +30,8 @@ pub struct AppGlobalSettings {
     pub hw_mic_target_pct: u32,
     #[serde(default = "default_true")]
     pub ultra_low_latency: bool,
+    #[serde(default = "default_true")]
+    pub auto_recover_audio: bool,
 }
 
 impl Default for AppGlobalSettings {
@@ -43,6 +45,7 @@ impl Default for AppGlobalSettings {
             lock_hw_mic_volume: true,
             hw_mic_target_pct: 80,
             ultra_low_latency: true,
+            auto_recover_audio: true,
         }
     }
 }
