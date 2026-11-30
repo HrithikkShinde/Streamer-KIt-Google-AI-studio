@@ -6,7 +6,14 @@ Write-Host "[1/4] Building Frontend (Vite + TypeScript)..." -ForegroundColor Cya
 npm.cmd run build
 
 Write-Host "[2/4] Building Release Binary (Rust + Tauri)..." -ForegroundColor Cyan
-$env:CARGO_TARGET_DIR = "D:\streamer-kit-target"
+if (-not $env:CARGO_TARGET_DIR) {
+    if (Test-Path "D:\") {
+        $env:CARGO_TARGET_DIR = "D:\streamer-kit-target"
+    } else {
+        $env:CARGO_TARGET_DIR = "$Root\src-tauri\target"
+    }
+}
+$targetDir = $env:CARGO_TARGET_DIR
 Push-Location "$Root\src-tauri"
 cargo build --release --features custom-protocol
 Pop-Location
@@ -14,7 +21,7 @@ Pop-Location
 Write-Host "[3/4] Updating portable StreamerKit.exe..." -ForegroundColor Cyan
 Get-Process -Name "StreamerKit","streamer-kit" -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 500
-Copy-Item "D:\streamer-kit-target\release\streamer-kit.exe" "$Root\StreamerKit.exe" -Force
+Copy-Item "$targetDir\release\streamer-kit.exe" "$Root\StreamerKit.exe" -Force
 
 $iscc = Get-Command iscc -ErrorAction SilentlyContinue
 if (-not $iscc) {

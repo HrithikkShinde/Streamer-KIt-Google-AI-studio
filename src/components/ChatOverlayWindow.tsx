@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  isTauriRuntime,
+  safeInvoke as invoke,
+  safeListen as listen,
+  startWindowDragging,
+} from "../utils/tauriBridge";
 import { Eye, Lock, ShieldCheck, Move } from "lucide-react";
 import type { ChatConfig, ChatMessage, ChatOverlayState } from "../types";
 import { ensureReadableAuthorColor, isDirectMentionOrSuperChat } from "../utils/chatAudio";
@@ -77,9 +80,12 @@ export default function ChatOverlayWindow() {
   const [nowTick, setNowTick] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
 
+  const inDesktopRuntime = isTauriRuntime();
+
   useEffect(() => {
     let cancelled = false;
     preloadGlobalEmotes();
+    if (!inDesktopRuntime) return;
     invoke<ChatConfig>("get_chat_config")
       .then((c) => {
         if (!cancelled) setConfig(c);
@@ -136,7 +142,7 @@ export default function ChatOverlayWindow() {
       unlistenLegacyLock.then((f) => f()).catch(() => {});
       clearInterval(fadeTimer);
     };
-  }, []);
+  }, [inDesktopRuntime]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -180,7 +186,7 @@ export default function ChatOverlayWindow() {
         <div
           onMouseDown={(e) => {
             if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
-            getCurrentWindow().startDragging().catch(() => {});
+            startWindowDragging().catch(() => {});
           }}
           className="mb-2 flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-zinc-950/95 border border-indigo-500/45 cursor-move text-xs text-zinc-200"
         >

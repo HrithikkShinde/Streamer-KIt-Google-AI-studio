@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { isTauriRuntime, safeInvoke as invoke, safeListen as listen } from "../utils/tauriBridge";
 import { Music, Copy, Check, Disc3, EyeOff, Sliders, Sparkles } from "lucide-react";
 import type { MediaConfig, NowPlayingInfo } from "../types";
 
@@ -36,7 +35,10 @@ export default function MusicPanel() {
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
+  const inDesktopRuntime = isTauriRuntime();
+
   useEffect(() => {
+    if (!inDesktopRuntime) return;
     let cancelled = false;
     invoke<NowPlayingInfo>("get_now_playing")
       .then((res) => {
@@ -73,7 +75,7 @@ export default function MusicPanel() {
       unlistenCfg.then((f) => f()).catch(() => {});
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
     };
-  }, []);
+  }, [inDesktopRuntime]);
 
   // Smooth 1s client-side progress tick between GSMTC updates
   useEffect(() => {

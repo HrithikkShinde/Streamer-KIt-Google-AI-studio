@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { isTauriRuntime, safeInvoke as invoke, safeListen as listen } from "../utils/tauriBridge";
 import {
   Eye,
   EyeOff,
@@ -150,9 +149,12 @@ export default function ChatPanel() {
   const saveTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
+  const inDesktopRuntime = isTauriRuntime();
+
   useEffect(() => {
     let cancelled = false;
     preloadGlobalEmotes();
+    if (!inDesktopRuntime) return;
     invoke<ChatConfig>("get_chat_config")
       .then((c) => {
         if (!cancelled) setConfig(c);
@@ -232,7 +234,7 @@ export default function ChatPanel() {
       if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current);
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
     };
-  }, []);
+  }, [inDesktopRuntime]);
 
   useEffect(() => {
     if (atBottomRef.current && feedContainerRef.current) {
@@ -284,32 +286,52 @@ export default function ChatPanel() {
   };
 
   const handleConnect = async () => {
-    const st = await invoke<ChatStatus>("connect_chats", { config });
-    setStatus(st);
+    try {
+      const st = await invoke<ChatStatus>("connect_chats", { config });
+      setStatus(st);
+    } catch {
+      // Desktop runtime required
+    }
   };
 
   const handleDisconnect = async () => {
-    const st = await invoke<ChatStatus>("disconnect_chats");
-    setStatus(st);
+    try {
+      const st = await invoke<ChatStatus>("disconnect_chats");
+      setStatus(st);
+    } catch {
+      // Desktop runtime required
+    }
   };
 
   const toggleOverlay = async () => {
-    const next = !overlayState.visible;
-    const st = await invoke<ChatOverlayState>("set_chat_overlay_visible", { visible: next });
-    setOverlayState(st);
+    try {
+      const next = !overlayState.visible;
+      const st = await invoke<ChatOverlayState>("set_chat_overlay_visible", { visible: next });
+      setOverlayState(st);
+    } catch {
+      // Desktop runtime required
+    }
   };
 
   const toggleClickThrough = async () => {
-    const next = !overlayState.clickthrough;
-    const st = await invoke<ChatOverlayState>("set_chat_overlay_clickthrough", {
-      clickthrough: next,
-    });
-    setOverlayState(st);
+    try {
+      const next = !overlayState.clickthrough;
+      const st = await invoke<ChatOverlayState>("set_chat_overlay_clickthrough", {
+        clickthrough: next,
+      });
+      setOverlayState(st);
+    } catch {
+      // Desktop runtime required
+    }
   };
 
   const triggerPeek = async () => {
-    const st = await invoke<ChatOverlayState>("trigger_chat_peek");
-    setOverlayState(st);
+    try {
+      const st = await invoke<ChatOverlayState>("trigger_chat_peek");
+      setOverlayState(st);
+    } catch {
+      // Desktop runtime required
+    }
   };
 
   const copyObsUrl = () => {
@@ -411,7 +433,7 @@ export default function ChatPanel() {
 
           <button
             type="button"
-            onClick={() => invoke("send_test_chat_messages")}
+            onClick={() => invoke("send_test_chat_messages").catch(() => {})}
             className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600/85 hover:bg-indigo-500 text-white transition"
           >
             <Send className="w-3 h-3" /> Test
@@ -1073,7 +1095,7 @@ export default function ChatPanel() {
               {messages.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => invoke("clear_chat_messages")}
+                  onClick={() => invoke("clear_chat_messages").catch(() => {})}
                   className="flex items-center gap-1 px-2 py-1 rounded bg-surface-700 hover:bg-surface-600 text-[11px] text-zinc-300 transition"
                 >
                   <Trash2 className="w-3 h-3" /> Clear

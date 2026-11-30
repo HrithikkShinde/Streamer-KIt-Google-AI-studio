@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { isTauriRuntime, safeInvoke as invoke } from "../utils/tauriBridge";
 import {
   Headphones,
   Radio,
@@ -285,7 +285,10 @@ export default function RouterPanel() {
     }
   };
 
+  const inDesktopRuntime = isTauriRuntime();
+
   useEffect(() => {
+    if (!inDesktopRuntime) return;
     refreshRouter().catch(() => {});
     invoke<[string, string, string]>("get_router_audio_urls")
       .then(setAudioUrls)
@@ -307,7 +310,7 @@ export default function RouterPanel() {
       clearInterval(meterTimer);
       clearInterval(sessionTimer);
     };
-  }, []);
+  }, [inDesktopRuntime]);
 
   const pushStrip = async (nextStrip: StripConfig) => {
     if (!state) return;
@@ -432,6 +435,20 @@ export default function RouterPanel() {
     setCopied(key);
     setTimeout(() => setCopied(null), 1400);
   };
+
+  if (!inDesktopRuntime) {
+    return (
+      <div className="bg-[#131720] border border-white/10 rounded-xl p-6 space-y-2 text-zinc-200">
+        <div className="flex items-center gap-2 text-sm font-bold">
+          <Cable className="w-4 h-4 text-indigo-400" />
+          Audio Router — Desktop Runtime Required
+        </div>
+        <p className="text-xs text-zinc-400">
+          Launch Streamer Kit on Windows via <span className="font-mono text-zinc-200">npm run tauri dev</span> or the Windows installer to route per-app WASAPI audio sessions and manage your Stream Audio virtual cable.
+        </p>
+      </div>
+    );
+  }
 
   if (!state) {
     return <div className="p-6 text-sm text-zinc-400">Loading Mixer Console...</div>;
@@ -731,7 +748,7 @@ export default function RouterPanel() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => invoke("open_sound_control_panel")}
+                    onClick={() => invoke("open_sound_control_panel").catch(() => {})}
                     className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-zinc-200 whitespace-nowrap"
                     title="Open classic Windows Sound Control Panel (mmsys.cpl)"
                   >

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { isTauriRuntime, safeInvoke as invoke } from "../utils/tauriBridge";
 import {
   Play,
   Square,
@@ -323,48 +323,62 @@ export default function MicPanel() {
     }
   };
 
+  const inDesktopRuntime = isTauriRuntime();
+
   useEffect(() => {
+    if (!inDesktopRuntime) return;
+    let cancelled = false;
     Promise.all([
       invoke<SonarMicPreset[]>("get_mic_presets"),
       invoke<PersistedMicProfile>("get_mic_profile"),
       invoke<[AudioDeviceInfo[], AudioDeviceInfo[]]>("list_audio_devices"),
-    ]).then(([pr, prof, [ins, outs]]) => {
-      setPresets(pr);
-      setSettings(prof.settings);
-      setInputs(ins);
-      setOutputs(outs);
-      setAutoStartMic(prof.auto_start_mic);
-      if (prof.favorites?.length) setFavorites(prof.favorites);
+    ])
+      .then(([pr, prof, [ins, outs]]) => {
+        if (cancelled) return;
+        setPresets(pr);
+        setSettings(prof.settings);
+        setInputs(ins);
+        setOutputs(outs);
+        setAutoStartMic(prof.auto_start_mic);
+        if (prof.favorites?.length) setFavorites(prof.favorites);
 
-      const defIn =
-        prof.selected_input && ins.some((d) => d.name === prof.selected_input)
-          ? prof.selected_input
-          : ins.find((d) => d.is_default)?.name ?? ins[0]?.name ?? "";
-      setSelectedInput(defIn);
+        const defIn =
+          prof.selected_input && ins.some((d) => d.name === prof.selected_input)
+            ? prof.selected_input
+            : ins.find((d) => d.is_default)?.name ?? ins[0]?.name ?? "";
+        setSelectedInput(defIn);
 
-      if (prof.selected_output && outs.some((d) => d.name === prof.selected_output)) {
-        setSelectedOutput(prof.selected_output);
-      } else {
-        const vb = outs.find((d) => d.name.toLowerCase().includes("cable input"));
-        if (vb) setSelectedOutput(vb.name);
-      }
-    });
-  }, []);
+        if (prof.selected_output && outs.some((d) => d.name === prof.selected_output)) {
+          setSelectedOutput(prof.selected_output);
+        } else {
+          const vb = outs.find((d) => d.name.toLowerCase().includes("cable input"));
+          if (vb) setSelectedOutput(vb.name);
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) setError(String(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [inDesktopRuntime]);
 
   useEffect(() => {
+    if (!inDesktopRuntime) return;
     invoke<HwMicStatus>("get_hw_mic_status").then(setHwMic).catch(() => {});
     const hwId = setInterval(() => {
       invoke<HwMicStatus>("get_hw_mic_status").then(setHwMic).catch(() => {});
     }, 2000);
     return () => clearInterval(hwId);
-  }, []);
+  }, [inDesktopRuntime]);
 
   useEffect(() => {
+    if (!inDesktopRuntime) return;
     const id = setInterval(() => {
       invoke<MicMeterSnapshot>("get_mic_meters").then(setMeters).catch(() => {});
     }, 65);
     return () => clearInterval(id);
-  }, []);
+  }, [inDesktopRuntime]);
 
   const persistPrefs = (
     nextIn: string,
@@ -556,6 +570,20 @@ export default function MicPanel() {
     }
     return pts.join(" ");
   }, [waveAmp]);
+
+  if (!inDesktopRuntime) {
+    return (
+      <div className="bg-[#1d2027] border border-white/10 rounded-xl p-6 space-y-2 text-zinc-200">
+        <div className="flex items-center gap-2 text-sm font-bold">
+          <Mic className="w-4 h-4 text-[#5b6ef5]" />
+          AI Mic Filter — Desktop Runtime Required
+        </div>
+        <p className="text-xs text-zinc-400">
+          Launch Streamer Kit on Windows via <span className="font-mono text-zinc-200">npm run tauri dev</span> or the built Windows installer to load live WASAPI microphones, DeepFilterNet3 DSP, and 48 kHz virtual cable sync.
+        </p>
+      </div>
+    );
+  }
 
   if (!settings) {
     return <div className="p-8 text-zinc-400">Loading 11-Stage Broadcast Mic DSP...</div>;

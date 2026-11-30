@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { isTauriRuntime, safeInvoke as invoke, safeListen as listen } from "../utils/tauriBridge";
 import {
   Settings,
   Mic,
@@ -51,7 +50,10 @@ export default function SettingsPanel() {
     setHwMic(m);
   };
 
+  const inDesktopRuntime = isTauriRuntime();
+
   useEffect(() => {
+    if (!inDesktopRuntime) return;
     refreshAll().catch(() => {});
     const id = setInterval(() => {
       invoke<HwMicStatus>("get_hw_mic_status").then(setHwMic).catch(() => {});
@@ -61,9 +63,9 @@ export default function SettingsPanel() {
     });
     return () => {
       clearInterval(id);
-      unlistenPromise.then((fn) => fn());
+      unlistenPromise.then((fn) => fn()).catch(() => {});
     };
-  }, []);
+  }, [inDesktopRuntime]);
 
   const pushCfg = async (next: AppGlobalSettings) => {
     setCfg(next);
@@ -92,6 +94,20 @@ export default function SettingsPanel() {
     }
   };
 
+  if (!inDesktopRuntime) {
+    return (
+      <div className="bg-[#1e222b] border border-white/10 rounded-xl p-6 space-y-2 text-zinc-200 max-w-4xl">
+        <div className="flex items-center gap-2 text-sm font-bold">
+          <Settings className="w-4 h-4 text-indigo-400" />
+          App Settings — Desktop Runtime Required
+        </div>
+        <p className="text-xs text-zinc-400">
+          Launch Streamer Kit on Windows via <span className="font-mono text-zinc-200">npm run tauri dev</span> or the Windows installer to configure System Tray behavior, Startup registry integration, and the 80% hardware mic lock.
+        </p>
+      </div>
+    );
+  }
+
   if (!cfg) {
     return <div className="text-zinc-400 text-sm p-6">Loading App Settings...</div>;
   }
@@ -116,7 +132,7 @@ export default function SettingsPanel() {
             </span>
           )}
           <button
-            onClick={() => invoke("hide_main_to_tray")}
+            onClick={() => invoke("hide_main_to_tray").catch(() => {})}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#252a34] hover:bg-[#303643] border border-white/10 text-xs font-semibold text-zinc-200"
           >
             <Minimize2 className="w-3.5 h-3.5 text-indigo-400" />
