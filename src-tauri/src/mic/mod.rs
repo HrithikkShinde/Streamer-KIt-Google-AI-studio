@@ -1774,6 +1774,7 @@ impl MicEngine {
             }
             Ok(true)
         } else {
+            let _ = join_handle.join();
             Err(res.unwrap_err())
         }
     }
