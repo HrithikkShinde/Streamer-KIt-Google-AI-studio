@@ -1,0 +1,327 @@
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  Settings,
+  Mic,
+  Minimize2,
+  Power,
+  Zap,
+  Lock,
+  CheckCircle2,
+  ExternalLink,
+} from "lucide-react";
+import type { AppGlobalSettings, HwMicStatus } from "../types";
+
+function Toggle({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-5 w-10 flex-shrink-0 items-center rounded-full transition-colors ${
+        checked ? "bg-[#5b6ef5]" : "bg-[#383d48]"
+      }`}
+    >
+      <span
+        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+          checked ? "translate-x-5" : "translate-x-1"
+        }`}
+      />
+    </button>
+  );
+}
+
+export default function SettingsPanel() {
+  const [cfg, setCfg] = useState<AppGlobalSettings | null>(null);
+  const [hwMic, setHwMic] = useState<HwMicStatus | null>(null);
+  const [savedBanner, setSavedBanner] = useState(false);
+
+  const refreshAll = async () => {
+    const [s, m] = await Promise.all([
+      invoke<AppGlobalSettings>("get_app_settings"),
+      invoke<HwMicStatus>("get_hw_mic_status"),
+    ]);
+    setCfg(s);
+    setHwMic(m);
+  };
+
+  useEffect(() => {
+    refreshAll().catch(() => {});
+    const id = setInterval(() => {
+      invoke<HwMicStatus>("get_hw_mic_status").then(setHwMic).catch(() => {});
+    }, 2000);
+    const unlistenPromise = listen("app-settings-updated", () => {
+      refreshAll().catch(() => {});
+    });
+    return () => {
+      clearInterval(id);
+      unlistenPromise.then((fn) => fn());
+    };
+  }, []);
+
+  const pushCfg = async (next: AppGlobalSettings) => {
+    setCfg(next);
+    const saved = await invoke<AppGlobalSettings>("update_app_settings", {
+      settings: next,
+    });
+    setCfg(saved);
+    const m = await invoke<HwMicStatus>("get_hw_mic_status");
+    setHwMic(m);
+    setSavedBanner(true);
+    setTimeout(() => setSavedBanner(false), 1400);
+  };
+
+  const applyHwVolume = async (pct: number, lock?: boolean) => {
+    const status = await invoke<HwMicStatus>("set_hw_mic_volume", {
+      volumePct: pct,
+      lockVolume: lock ?? null,
+    });
+    setHwMic(status);
+    if (cfg) {
+      setCfg({
+        ...cfg,
+        hw_mic_target_pct: status.target_pct,
+        lock_hw_mic_volume: status.locked,
+      });
+    }
+  };
+
+  if (!cfg) {
+    return <div className="text-zinc-400 text-sm p-6">Loading App Settings...</div>;
+  }
+
+  return (
+    <div className="max-w-4xl space-y-5 text-zinc-100 select-none pb-8">
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-lg font-extrabold tracking-tight flex items-center gap-2">
+            <Settings className="w-5 h-5 text-indigo-400" />
+            App Settings &amp; System Behavior
+          </h1>
+          <p className="text-xs text-zinc-400 mt-0.5">
+            Configure System Tray behavior, Taskbar hiding, 80% Hardware PnP Mic protection, and Low-Latency WASAPI buffers.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          {savedBanner && (
+            <span className="flex items-center gap-1 text-xs font-semibold text-emerald-400">
+              <CheckCircle2 className="w-3.5 h-3.5" /> Saved
+            </span>
+          )}
+          <button
+            onClick={() => invoke("hide_main_to_tray")}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#252a34] hover:bg-[#303643] border border-white/10 text-xs font-semibold text-zinc-200"
+          >
+            <Minimize2 className="w-3.5 h-3.5 text-indigo-400" />
+            Send to System Tray Now
+          </button>
+        </div>
+      </div>
+
+      {/* SECTION 1: SYSTEM TRAY & TASKBAR */}
+      <div className="bg-[#1e222b] border border-white/10 rounded-xl p-5 space-y-4">
+        <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-indigo-300">
+          <Minimize2 className="w-4 h-4" />
+          System Tray &amp; Taskbar Behavior
+        </div>
+
+        <div className="divide-y divide-white/5 space-y-3">
+          <div className="flex items-center justify-between pt-1">
+            <div>
+              <div className="text-sm font-semibold text-zinc-100">
+                Close button (✕) sends app to System Tray
+              </div>
+              <div className="text-xs text-zinc-400">
+                Clicking ✕ hides Streamer Kit to the bottom-right Windows System Tray instead of quitting, keeping your AI Mic &amp; Overlays active. (Use Right-Click Tray → Quit Completely to exit.)
+              </div>
+            </div>
+            <Toggle
+              checked={cfg.close_to_tray}
+              onChange={(v) => pushCfg({ ...cfg, close_to_tray: v })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between pt-3">
+            <div>
+              <div className="text-sm font-semibold text-zinc-100">
+                Minimize button (—) hides to System Tray instead of Taskbar
+              </div>
+              <div className="text-xs text-zinc-400">
+                Minimizing removes Streamer Kit from your Windows Taskbar and tucks it cleanly into the System Tray. Left-click the tray icon anytime to pop it back up.
+              </div>
+            </div>
+            <Toggle
+              checked={cfg.minimize_to_tray}
+              onChange={(v) => pushCfg({ ...cfg, minimize_to_tray: v })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between pt-3">
+            <div>
+              <div className="text-sm font-semibold text-zinc-100">
+                Always hide from Taskbar (Pure Tray Utility Mode)
+              </div>
+              <div className="text-xs text-zinc-400">
+                Keeps Streamer Kit off the Taskbar even while this window is open on screen.
+              </div>
+            </div>
+            <Toggle
+              checked={cfg.always_hide_from_taskbar}
+              onChange={(v) => pushCfg({ ...cfg, always_hide_from_taskbar: v })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between pt-3">
+            <div>
+              <div className="text-sm font-semibold text-zinc-100">
+                Start minimized in System Tray when opened
+              </div>
+              <div className="text-xs text-zinc-400">
+                Launches silently into the System Tray with zero window popup.
+              </div>
+            </div>
+            <Toggle
+              checked={cfg.start_minimized_to_tray}
+              onChange={(v) => pushCfg({ ...cfg, start_minimized_to_tray: v })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between pt-3">
+            <div className="flex items-start gap-2">
+              <Power className="w-4 h-4 text-emerald-400 mt-0.5 flex-shrink-0" />
+              <div>
+                <div className="text-sm font-semibold text-zinc-100">
+                  Launch Streamer Kit automatically when Windows starts
+                </div>
+                <div className="text-xs text-zinc-400">
+                  Registers StreamerKit.exe in Windows CurrentVersion\Run (combine with &ldquo;Auto-start Mic&rdquo; + &ldquo;Start minimized in Tray&rdquo; for hands-free boot!).
+                </div>
+              </div>
+            </div>
+            <Toggle
+              checked={cfg.launch_at_startup}
+              onChange={(v) => pushCfg({ ...cfg, launch_at_startup: v })}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* SECTION 2: PHYSICAL PNP MIC 80% HARDWARE GAIN GUARD */}
+      <div className="bg-[#1e222b] border border-indigo-500/25 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-cyan-300">
+            <Mic className="w-4 h-4" />
+            Physical Microphone Windows System Volume Guard (80% Sweet Spot)
+          </div>
+          <button
+            onClick={() => applyHwVolume(80, true)}
+            className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white shadow"
+          >
+            <Lock className="w-3 h-3" />
+            Set &amp; Lock to 80% Now
+          </button>
+        </div>
+
+        <p className="text-xs text-zinc-400">
+          Directly controls your physical USB PnP microphone&apos;s Windows Sound Control Panel level (never touches{" "}
+          <span className="font-mono text-zinc-300">CABLE Output</span>). Keeping your PnP mic at{" "}
+          <span className="text-emerald-300 font-semibold">80%</span> prevents analog preamp clipping and harsh distortion before audio reaches the AI denoiser.
+        </p>
+
+        <div className="bg-[#151820] border border-white/10 rounded-lg p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="text-zinc-400">Detected Physical Mic:</span>
+              <span className="font-semibold text-zinc-100">
+                {hwMic?.device_name ?? "Detecting..."}
+              </span>
+              {hwMic?.is_windows_default && (
+                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-300">
+                  Windows Default Mic
+                </span>
+              )}
+            </div>
+            <div className="font-mono text-xs">
+              Live Windows Level:{" "}
+              <span
+                className={`font-bold ${
+                  hwMic?.volume_pct === 80 ? "text-emerald-400" : "text-amber-300"
+                }`}
+              >
+                {hwMic?.volume_pct ?? cfg.hw_mic_target_pct}%
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <span className="text-xs text-zinc-400 w-24">Target Level</span>
+            <input
+              type="range"
+              min={10}
+              max={100}
+              step={1}
+              value={cfg.hw_mic_target_pct}
+              onChange={(e) => applyHwVolume(parseInt(e.target.value, 10))}
+              className="flex-1 accent-[#5b6ef5]"
+            />
+            <span className="text-xs font-mono font-bold text-zinc-100 w-12 text-right">
+              {cfg.hw_mic_target_pct}%
+            </span>
+          </div>
+
+          <div className="flex items-center justify-between pt-2 border-t border-white/5">
+            <div>
+              <div className="text-xs font-semibold text-zinc-200">
+                Auto-Lock Physical Mic Volume (blocks Discord / Games / Browser from boosting to 100%)
+              </div>
+              <div className="text-[11px] text-zinc-500">
+                Checks every 2 seconds and gently restores {cfg.hw_mic_target_pct}% if another app alters your Windows mic slider.
+              </div>
+            </div>
+            <Toggle
+              checked={cfg.lock_hw_mic_volume}
+              onChange={(v) => pushCfg({ ...cfg, lock_hw_mic_volume: v })}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* SECTION 3: ULTRA-LOW LATENCY AUDIO ENGINE */}
+      <div className="bg-[#1e222b] border border-white/10 rounded-xl p-5 space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-start gap-2.5">
+            <Zap className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
+            <div>
+              <div className="text-sm font-semibold text-zinc-100">
+                Ultra-Low Latency WASAPI Buffer &amp; Anti-Drift Engine
+              </div>
+              <div className="text-xs text-zinc-400 mt-0.5">
+                Requests 5 ms WASAPI hardware periods and caps internal USB-to-Virtual-Cable clock drift at &lt;25 ms so voice delay never builds up over long streams. (Restart Mic Engine after toggling.)
+              </div>
+            </div>
+          </div>
+          <Toggle
+            checked={cfg.ultra_low_latency}
+            onChange={(v) => pushCfg({ ...cfg, ultra_low_latency: v })}
+          />
+        </div>
+
+        <div className="bg-[#151820] border border-white/5 rounded-lg px-3.5 py-2.5 text-[11px] text-zinc-400 flex items-center justify-between gap-3">
+          <span>
+            <strong className="text-zinc-200">Pro Tip for VB-CABLE:</strong> Open{" "}
+            <span className="font-mono text-zinc-300">C:\Program Files\VB\CABLE\VBCABLE_ControlPanel.exe</span>{" "}
+            as Administrator → Options → Max Latency → <strong className="text-emerald-300">1024 smp</strong> to remove VB-CABLE&apos;s factory 149 ms buffer.
+          </span>
+          <ExternalLink className="w-3.5 h-3.5 text-zinc-500 flex-shrink-0" />
+        </div>
+      </div>
+    </div>
+  );
+}

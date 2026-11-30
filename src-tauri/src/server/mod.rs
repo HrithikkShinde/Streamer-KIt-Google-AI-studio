@@ -1,0 +1,481 @@
+use crate::chat::ChatAggregator;
+use crate::media::MediaMonitor;
+use crate::router::AudioRouter;
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    response::{Html, IntoResponse},
+    routing::get,
+    Json, Router,
+};
+use std::sync::Arc;
+use tokio::sync::broadcast::error::RecvError;
+use tower_http::cors::CorsLayer;
+
+#[derive(Clone)]
+pub struct OverlayServerState {
+    pub chat: Arc<ChatAggregator>,
+    pub media: Arc<MediaMonitor>,
+    pub router: Arc<AudioRouter>,
+}
+
+pub async fn start_overlay_server(state: OverlayServerState, port: u16) {
+    let app = Router::new()
+        .route("/overlay/chat", get(chat_overlay_html))
+        .route("/overlay/now-playing", get(now_playing_overlay_html))
+        .route("/overlay/stream-audio", get(stream_audio_html))
+        .route("/overlay/vod-audio", get(vod_audio_html))
+        .route("/overlay/music-audio", get(music_audio_html))
+        .route("/ws/chat", get(ws_chat_handler))
+        .route("/ws/media", get(ws_media_handler))
+        .route("/ws/stream-mix", get(ws_stream_mix_handler))
+        .route("/ws/vod-mix", get(ws_vod_mix_handler))
+        .route("/ws/music-mix", get(ws_music_mix_handler))
+        .route("/api/now-playing", get(api_now_playing))
+        .layer(CorsLayer::permissive())
+        .with_state(state);
+
+    let addr = format!("127.0.0.1:{port}");
+    if let Ok(listener) = tokio::net::TcpListener::bind(&addr).await {
+        let _ = axum::serve(listener, app).await;
+    }
+}
+
+async fn api_now_playing(State(st): State<OverlayServerState>) -> impl IntoResponse {
+    Json(st.media.get_current())
+}
+
+async fn ws_stream_mix_handler(
+    ws: WebSocketUpgrade,
+    State(st): State<OverlayServerState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_pcm_ws(socket, st.router.live_tx.subscribe()))
+}
+
+async fn ws_vod_mix_handler(
+    ws: WebSocketUpgrade,
+    State(st): State<OverlayServerState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_pcm_ws(socket, st.router.vod_tx.subscribe()))
+}
+
+async fn ws_music_mix_handler(
+    ws: WebSocketUpgrade,
+    State(st): State<OverlayServerState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_pcm_ws(socket, st.router.music_tx.subscribe()))
+}
+
+async fn handle_pcm_ws(
+    mut socket: WebSocket,
+    mut rx: tokio::sync::broadcast::Receiver<Arc<Vec<u8>>>,
+) {
+    loop {
+        match rx.recv().await {
+            Ok(pkt) => {
+                if socket.send(Message::Binary(pkt.as_ref().clone())).await.is_err() {
+                    break;
+                }
+            }
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => break,
+        }
+    }
+}
+
+async fn stream_audio_html() -> Html<String> {
+    Html(build_audio_worklet_receiver_html(
+        "StreamerKit — Live Stream Mix (Track 1)",
+        "/ws/stream-mix",
+    ))
+}
+
+async fn vod_audio_html() -> Html<String> {
+    Html(build_audio_worklet_receiver_html(
+        "StreamerKit — Main VOD-Safe Mix",
+        "/ws/vod-mix",
+    ))
+}
+
+async fn music_audio_html() -> Html<String> {
+    Html(build_audio_worklet_receiver_html(
+        "StreamerKit — Music Only (VOD-Excluded)",
+        "/ws/music-mix",
+    ))
+}
+
+fn build_audio_worklet_receiver_html(title: &str, ws_path: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>{title}</title>
+<style>
+  html, body {{ margin: 0; padding: 0; background: transparent; overflow: hidden; }}
+</style>
+</head>
+<body>
+<script>
+const WS_PATH = "{ws_path}";
+const WORKLET_CODE = `
+class PcmRingProcessor extends AudioWorkletProcessor {{
+  constructor() {{
+    super();
+    this.cap = 4800; // 100 ms ring @ 48kHz
+    this.bufL = new Float32Array(this.cap);
+    this.bufR = new Float32Array(this.cap);
+    this.readIdx = 0;
+    this.writeIdx = 0;
+    this.count = 0;
+    this.port.onmessage = (e) => {{
+      const [inL, inR] = e.data;
+      const n = inL.length;
+      // Anti-drift latency guard: cap steady queue at <= 40 ms (1920 frames)
+      if (this.count + n > 1920) {{
+        const drop = (this.count + n) - 960;
+        if (drop > 0 && drop <= this.count) {{
+          this.readIdx = (this.readIdx + drop) % this.cap;
+          this.count -= drop;
+        }}
+      }}
+      for (let i = 0; i < n; i++) {{
+        if (this.count < this.cap) {{
+          this.bufL[this.writeIdx] = inL[i];
+          this.bufR[this.writeIdx] = inR[i];
+          this.writeIdx = (this.writeIdx + 1) % this.cap;
+          this.count++;
+        }}
+      }}
+    }};
+  }}
+  process(_inputs, outputs) {{
+    const out = outputs[0];
+    const outL = out[0];
+    const outR = out.length > 1 ? out[1] : out[0];
+    for (let i = 0; i < outL.length; i++) {{
+      if (this.count > 0) {{
+        outL[i] = this.bufL[this.readIdx];
+        outR[i] = this.bufR[this.readIdx];
+        this.readIdx = (this.readIdx + 1) % this.cap;
+        this.count--;
+      }} else {{
+        outL[i] = 0;
+        outR[i] = 0;
+      }}
+    }}
+    return true;
+  }}
+}}
+registerProcessor('pcm-ring-processor', PcmRingProcessor);
+`;
+
+let ctx = null;
+let node = null;
+
+async function ensureAudio() {{
+  if (ctx) {{
+    if (ctx.state === 'suspended') await ctx.resume().catch(() => {{}});
+    return;
+  }}
+  ctx = new AudioContext({{ sampleRate: 48000, latencyHint: 'interactive' }});
+  const blobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], {{ type: 'application/javascript' }}));
+  await ctx.audioWorklet.addModule(blobUrl);
+  node = new AudioWorkletNode(ctx, 'pcm-ring-processor', {{ outputChannelCount: [2] }});
+  node.connect(ctx.destination);
+  if (ctx.state === 'suspended') await ctx.resume().catch(() => {{}});
+}}
+
+function connectWs() {{
+  ensureAudio();
+  const ws = new WebSocket(`ws://${{location.host}}${{WS_PATH}}`);
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = (ev) => {{
+    if (!node) return;
+    const i16 = new Int16Array(ev.data);
+    const frames = i16.length >> 1;
+    const fL = new Float32Array(frames);
+    const fR = new Float32Array(frames);
+    for (let i = 0; i < frames; i++) {{
+      fL[i] = i16[i * 2] / 32768.0;
+      fR[i] = i16[i * 2 + 1] / 32768.0;
+    }}
+    node.port.postMessage([fL, fR], [fL.buffer, fR.buffer]);
+  }};
+  ws.onclose = () => setTimeout(connectWs, 1200);
+}}
+
+window.addEventListener('click', () => ensureAudio());
+setInterval(() => {{ if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {{}}); }}, 1500);
+connectWs();
+</script>
+</body>
+</html>"#
+    )
+}
+
+async fn ws_chat_handler(
+    ws: WebSocketUpgrade,
+    State(st): State<OverlayServerState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_chat_ws(socket, st))
+}
+
+async fn handle_chat_ws(mut socket: WebSocket, st: OverlayServerState) {
+    let mut rx = st.chat.tx.subscribe();
+    while let Ok(msg) = rx.recv().await {
+        if st.chat.is_message_blocked(&msg) {
+            continue;
+        }
+        if let Ok(json) = serde_json::to_string(&msg) {
+            if socket.send(Message::Text(json)).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+async fn ws_media_handler(
+    ws: WebSocketUpgrade,
+    State(st): State<OverlayServerState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_media_ws(socket, st))
+}
+
+async fn handle_media_ws(mut socket: WebSocket, st: OverlayServerState) {
+    let init = st.media.get_overlay_payload();
+    if let Ok(json) = serde_json::to_string(&init) {
+        let _ = socket.send(Message::Text(json)).await;
+    }
+    let mut rx = st.media.overlay_tx.subscribe();
+    while let Ok(payload) = rx.recv().await {
+        if let Ok(json) = serde_json::to_string(&payload) {
+            if socket.send(Message::Text(json)).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+async fn chat_overlay_html() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Streamer Kit — OBS Chat Overlay</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: transparent; font-family: 'Inter', 'Segoe UI', sans-serif; color: #f4f4f5; overflow: hidden; padding: 12px; }
+  #chat { display: flex; flex-direction: column; gap: 8px; justify-content: flex-end; height: calc(100vh - 24px); }
+  .msg { background: rgba(12, 14, 20, 0.72); backdrop-filter: blur(8px); border-left: 3px solid #6366f1; padding: 8px 12px; border-radius: 10px; font-size: 15px; line-height: 1.4; animation: slideIn 0.2s ease-out; word-break: break-word; }
+  .msg.twitch { border-left-color: #9146ff; }
+  .msg.yt-h { border-left-color: #ff4e45; }
+  .msg.yt-v { border-left-color: #ff8a00; }
+  .msg.kick { border-left-color: #53fc18; }
+  .badge { display: inline-block; font-size: 10px; font-weight: 800; padding: 2px 6px; border-radius: 4px; margin-right: 6px; vertical-align: middle; letter-spacing: 0.04em; }
+  .b-twitch { background: #9146ff; color: #fff; }
+  .b-yt-h { background: #ff0000; color: #fff; }
+  .b-yt-v { background: #ff6a00; color: #fff; }
+  .b-kick { background: #53fc18; color: #09090b; }
+  .author { font-weight: 700; margin-right: 6px; }
+  @keyframes slideIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+</style>
+</head>
+<body>
+<div id="chat"></div>
+<script>
+  const chat = document.getElementById('chat');
+  const labels = { twitch: 'TWITCH', 'yt-h': 'YT HORIZ', 'yt-v': 'YT VERT', kick: 'KICK' };
+  const emoteMap = new Map();
+  Promise.allSettled([
+    fetch('https://7tv.io/v3/emote-sets/global').then(r => r.json()).then(d => {
+      for (const e of (d.emotes || [])) emoteMap.set(e.name, `https://cdn.7tv.app/emote/${e.id}/1x.webp`);
+    }),
+    fetch('https://api.betterttv.net/3/cached/emotes/global').then(r => r.json()).then(list => {
+      for (const e of (list || [])) if (!emoteMap.has(e.code)) emoteMap.set(e.code, `https://cdn.betterttv.net/emote/${e.id}/1x`);
+    })
+  ]).catch(() => {});
+
+  function appendRichText(parent, rawText) {
+    const parts = String(rawText || '').split(/(\s+)/);
+    for (const part of parts) {
+      const url = emoteMap.get(part);
+      if (url) {
+        const img = document.createElement('img');
+        img.src = url;
+        img.alt = part;
+        img.style.cssText = 'height:1.35em;width:auto;vertical-align:middle;display:inline-block;margin:0 2px;';
+        parent.appendChild(img);
+      } else {
+        parent.appendChild(document.createTextNode(part));
+      }
+    }
+  }
+
+  function connect() {
+    const ws = new WebSocket(`ws://${location.host}/ws/chat`);
+    ws.onmessage = (ev) => {
+      const m = JSON.parse(ev.data);
+      const el = document.createElement('div');
+      el.className = `msg ${m.platform}`;
+      const badge = document.createElement('span');
+      badge.className = `badge b-${m.platform}`;
+      badge.textContent = labels[m.platform] || m.platform.toUpperCase();
+      const author = document.createElement('span');
+      author.className = 'author';
+      author.style.color = m.color || '#fff';
+      author.textContent = m.author + ':';
+      const text = document.createElement('span');
+      appendRichText(text, m.text);
+      el.append(badge, author, text);
+      chat.appendChild(el);
+      while (chat.children.length > 35) chat.removeChild(chat.firstChild);
+    };
+    ws.onclose = () => setTimeout(connect, 2000);
+  }
+  connect();
+</script>
+</body>
+</html>"#,
+    )
+}
+
+async fn now_playing_overlay_html() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Streamer Kit — Now Playing Overlay</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: transparent; font-family: 'Inter', 'Segoe UI', sans-serif; color: #fff; padding: 14px; overflow: hidden; }
+  .card {
+    display: flex; align-items: center; gap: 14px; width: 390px; padding: 12px 14px;
+    border-radius: 16px; background: rgba(12, 15, 23, 0.84); backdrop-filter: blur(18px);
+    border: 1px solid rgba(255,255,255,0.12); box-shadow: 0 14px 36px rgba(0,0,0,0.48);
+    transition: opacity 0.35s ease, transform 0.35s ease, border-radius 0.25s ease, width 0.25s ease;
+  }
+  .card.theme-pill { border-radius: 999px; padding: 8px 16px 8px 8px; width: 360px; }
+  .card.theme-pill .art-wrap { border-radius: 999px; width: 52px; height: 52px; }
+  .card.theme-vinyl .art-wrap { border-radius: 999px; border: 2px solid rgba(255,255,255,0.22); }
+  .card.theme-vinyl.playing .art-wrap { animation: spin 7s linear infinite; }
+  .card.paused { opacity: 0.48; }
+  .card.hidden-idle { opacity: 0; transform: translateY(10px) scale(0.97); pointer-events: none; }
+  .art-wrap {
+    width: 64px; height: 64px; border-radius: 12px; overflow: hidden; background: #1e2433;
+    flex-shrink: 0; display: flex; align-items: center; justify-content: center;
+    border: 1px solid rgba(255,255,255,0.1);
+  }
+  .art { width: 100%; height: 100%; object-fit: cover; display: none; }
+  .art.visible { display: block; }
+  .fallback-disc { width: 28px; height: 28px; color: #818cf8; }
+  .meta { flex: 1; min-width: 0; }
+  .pill { display: inline-block; font-size: 10px; font-weight: 800; padding: 2px 7px; border-radius: 999px; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .pill.hidden { display: none; }
+  .pill.spotify { background: #1db954; color: #052e16; }
+  .pill.ytmusic { background: #ff0033; color: #fff; }
+  .pill.other { background: #6366f1; color: #fff; }
+  .title { font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .artist { font-size: 12px; color: #a1a1aa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+  .progress-wrap { margin-top: 8px; }
+  .progress-wrap.hidden { display: none; }
+  .bar-bg { height: 4px; background: rgba(255,255,255,0.12); border-radius: 99px; overflow: hidden; }
+  .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #6366f1, #22d3ee); transition: width 0.5s linear; }
+  .bar-fill.spotify { background: linear-gradient(90deg, #1db954, #34d399); }
+  .bar-fill.ytmusic { background: linear-gradient(90deg, #ff0033, #fb7185); }
+  .times { display: flex; justify-content: space-between; font-size: 10px; color: #71717a; font-family: ui-monospace, monospace; margin-top: 3px; }
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="card" class="card">
+  <div class="art-wrap">
+    <img id="art" class="art" src="" alt="" />
+    <svg id="disc" class="fallback-disc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="2"/>
+    </svg>
+  </div>
+  <div class="meta">
+    <div id="pill" class="pill other">NOW PLAYING</div>
+    <div id="title" class="title">Waiting for music...</div>
+    <div id="artist" class="artist">Spotify / YouTube Music</div>
+    <div id="prog" class="progress-wrap">
+      <div class="bar-bg"><div id="bar" class="bar-fill"></div></div>
+      <div class="times"><span id="tpos">0:00</span><span id="tdur">0:00</span></div>
+    </div>
+  </div>
+</div>
+<script>
+  const card = document.getElementById('card');
+  const art = document.getElementById('art');
+  const disc = document.getElementById('disc');
+  const pill = document.getElementById('pill');
+  const title = document.getElementById('title');
+  const artist = document.getElementById('artist');
+  const prog = document.getElementById('prog');
+  const bar = document.getElementById('bar');
+  const tpos = document.getElementById('tpos');
+  const tdur = document.getElementById('tdur');
+
+  let livePos = 0, liveDur = 0, livePlaying = false, lastTick = Date.now();
+  function fmt(s) {
+    const x = Math.max(0, Math.floor(s));
+    return Math.floor(x / 60) + ':' + String(x % 60).padStart(2, '0');
+  }
+  function renderProgress() {
+    if (livePlaying && liveDur > 0) {
+      const dt = (Date.now() - lastTick) / 1000;
+      livePos = Math.min(liveDur, livePos + dt);
+      lastTick = Date.now();
+    }
+    const pct = liveDur > 0 ? Math.min(100, (livePos / liveDur) * 100) : 0;
+    bar.style.width = pct.toFixed(1) + '%';
+    tpos.textContent = fmt(livePos);
+    tdur.textContent = fmt(liveDur);
+  }
+  setInterval(renderProgress, 500);
+
+  function connect() {
+    const ws = new WebSocket(`ws://${location.host}/ws/media`);
+    ws.onmessage = (ev) => {
+      const data = JSON.parse(ev.data);
+      const m = data.info || data;
+      const cfg = data.config || { theme: 'glass', hide_when_paused: false, show_progress: true, show_platform_badge: true };
+
+      title.textContent = m.title || 'Nothing Playing';
+      artist.textContent = m.artist || m.album || '';
+      const plat = m.platform || 'other';
+
+      card.className = `card theme-${cfg.theme || 'glass'} ${m.is_playing ? 'playing' : 'paused'} ${cfg.hide_when_paused && !m.is_playing ? 'hidden-idle' : ''}`;
+      pill.className = `pill ${plat} ${cfg.show_platform_badge === false ? 'hidden' : ''}`;
+      pill.textContent = plat === 'spotify' ? 'SPOTIFY' : plat === 'ytmusic' ? 'YT MUSIC' : 'MEDIA';
+      prog.className = `progress-wrap ${cfg.show_progress === false ? 'hidden' : ''}`;
+      bar.className = `bar-fill ${plat}`;
+
+      if (m.thumbnail_data_url) {
+        art.src = m.thumbnail_data_url;
+        art.classList.add('visible');
+        disc.style.display = 'none';
+      } else {
+        art.classList.remove('visible');
+        disc.style.display = 'block';
+      }
+
+      livePos = m.position_secs || 0;
+      liveDur = m.duration_secs || 0;
+      livePlaying = !!m.is_playing;
+      lastTick = Date.now();
+      renderProgress();
+    };
+    ws.onclose = () => setTimeout(connect, 2000);
+  }
+  connect();
+</script>
+</body>
+</html>"#,
+    )
+}

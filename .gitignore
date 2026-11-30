@@ -1,0 +1,24 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+installer/output/
+
+# Build binaries & logs (keep bundled stream driver!)
+StreamerKit.exe
+*.log
+!drivers/stream-cable/HiFiCableAsioBridgeSetup.exe
+
+# User runtime configs (persisted locally)
+streamer_kit_config.json
+streamer_kit_router.json
+streamer_kit_chat.json
+streamer_kit_media.json
+streamer_kit_app_settings.json
+portable.flag
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

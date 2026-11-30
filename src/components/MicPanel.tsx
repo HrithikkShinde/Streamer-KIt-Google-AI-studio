@@ -1,0 +1,1611 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Play,
+  Square,
+  Star,
+  Search,
+  RotateCcw,
+  Radio,
+  Mic,
+  Volume2,
+  X,
+  Save,
+  Sparkles,
+  Lock,
+  Info,
+  Wrench,
+} from "lucide-react";
+import type {
+  AudioDeviceInfo,
+  EqFilterBand,
+  HwMicStatus,
+  MicDspSettings,
+  MicMeterSnapshot,
+  PersistedMicProfile,
+  SonarMicPreset,
+} from "../types";
+
+const DOT_COLORS = [
+  "#a855f7",
+  "#6366f1",
+  "#3b82f6",
+  "#06b6d4",
+  "#10b981",
+  "#eab308",
+  "#f97316",
+  "#ec4899",
+  "#ef4444",
+  "#fb923c",
+];
+
+const GRAPH_FREQS = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
+const LOG_MIN = Math.log10(18);
+const LOG_MAX = Math.log10(22000);
+const SR = 48000;
+
+function freqToX(freq: number, width: number) {
+  const f = Math.max(18, Math.min(22000, freq));
+  return ((Math.log10(f) - LOG_MIN) / (LOG_MAX - LOG_MIN)) * width;
+}
+
+function xToFreq(x: number, width: number) {
+  const ratio = Math.max(0, Math.min(1, x / width));
+  return Math.pow(10, LOG_MIN + ratio * (LOG_MAX - LOG_MIN));
+}
+
+function dbToY(db: number, height: number) {
+  const clamped = Math.max(-14, Math.min(14, db));
+  return ((14 - clamped) / 28) * height;
+}
+
+function yToDb(y: number, height: number) {
+  const ratio = Math.max(0, Math.min(1, y / height));
+  return Math.max(-12, Math.min(12, 14 - ratio * 28));
+}
+
+function biquadMagDb(band: EqFilterBand, f: number): number {
+  if (!band.enabled) return 0;
+  const f0 = Math.max(20, Math.min(SR * 0.45, band.frequency));
+  const q = Math.max(0.1, Math.min(18, band.q));
+  const w0 = (2 * Math.PI * f0) / SR;
+  const cosW0 = Math.cos(w0);
+  const sinW0 = Math.sin(w0);
+  const alpha = sinW0 / (2 * q);
+  const A = Math.pow(10, band.gain / 40);
+
+  let b0 = 1,
+    b1 = 0,
+    b2 = 0,
+    a0 = 1,
+    a1 = 0,
+    a2 = 0;
+
+  if (band.filter_type === "lowShelving" || band.filter_type === "lowShelf") {
+    const s = Math.max(0.1, Math.min(4, q * 1.4142));
+    const alphaS =
+      (sinW0 / 2) * Math.sqrt(Math.max(0.01, (A + 1 / A) * (1 / s - 1) + 2));
+    const twoSqrtA = 2 * Math.sqrt(A) * alphaS;
+    b0 = A * (A + 1 - (A - 1) * cosW0 + twoSqrtA);
+    b1 = 2 * A * (A - 1 - (A + 1) * cosW0);
+    b2 = A * (A + 1 - (A - 1) * cosW0 - twoSqrtA);
+    a0 = A + 1 + (A - 1) * cosW0 + twoSqrtA;
+    a1 = -2 * (A - 1 + (A + 1) * cosW0);
+    a2 = A + 1 + (A - 1) * cosW0 - twoSqrtA;
+  } else if (band.filter_type === "highShelving" || band.filter_type === "highShelf") {
+    const s = Math.max(0.1, Math.min(4, q * 1.4142));
+    const alphaS =
+      (sinW0 / 2) * Math.sqrt(Math.max(0.01, (A + 1 / A) * (1 / s - 1) + 2));
+    const twoSqrtA = 2 * Math.sqrt(A) * alphaS;
+    b0 = A * (A + 1 + (A - 1) * cosW0 + twoSqrtA);
+    b1 = -2 * A * (A - 1 + (A + 1) * cosW0);
+    b2 = A * (A + 1 + (A - 1) * cosW0 - twoSqrtA);
+    a0 = A + 1 - (A - 1) * cosW0 + twoSqrtA;
+    a1 = 2 * (A - 1 - (A + 1) * cosW0);
+    a2 = A + 1 - (A - 1) * cosW0 - twoSqrtA;
+  } else if (band.filter_type === "highPass" || band.filter_type === "highPassFilter") {
+    b0 = (1 + cosW0) * 0.5;
+    b1 = -(1 + cosW0);
+    b2 = (1 + cosW0) * 0.5;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  } else if (band.filter_type === "lowPass" || band.filter_type === "lowPassFilter") {
+    b0 = (1 - cosW0) * 0.5;
+    b1 = 1 - cosW0;
+    b2 = (1 - cosW0) * 0.5;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  } else {
+    b0 = 1 + alpha * A;
+    b1 = -2 * cosW0;
+    b2 = 1 - alpha * A;
+    a0 = 1 + alpha / A;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha / A;
+  }
+
+  b0 /= a0;
+  b1 /= a0;
+  b2 /= a0;
+  a1 /= a0;
+  a2 /= a0;
+
+  const w = (2 * Math.PI * f) / SR;
+  const cw = Math.cos(w);
+  const c2w = Math.cos(2 * w);
+  const sw = Math.sin(w);
+  const s2w = Math.sin(2 * w);
+
+  const numRe = b0 + b1 * cw + b2 * c2w;
+  const numIm = -(b1 * sw + b2 * s2w);
+  const denRe = 1 + a1 * cw + a2 * c2w;
+  const denIm = -(a1 * sw + a2 * s2w);
+
+  const mag2 =
+    (numRe * numRe + numIm * numIm) / Math.max(1e-12, denRe * denRe + denIm * denIm);
+  return 10 * Math.log10(Math.max(1e-12, mag2));
+}
+
+function InfoPopoverCard({
+  title,
+  summary,
+  detail,
+  sweetSpot,
+  align = "left",
+}: {
+  title: string;
+  summary: string;
+  detail: string;
+  sweetSpot: string;
+  align?: "left" | "center" | "right";
+}) {
+  const [hovered, setHovered] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const open = hovered || pinned;
+
+  useEffect(() => {
+    if (!pinned) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setPinned(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [pinned]);
+
+  const posClass =
+    align === "right"
+      ? "right-0"
+      : align === "center"
+      ? "left-1/2 -translate-x-1/2"
+      : "left-0";
+
+  return (
+    <div
+      ref={wrapRef}
+      className="relative inline-flex items-center"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+    >
+      <button
+        type="button"
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setPinned((v) => !v);
+        }}
+        className={`w-4 h-4 rounded-full flex items-center justify-center transition ${
+          open
+            ? "bg-indigo-500/30 text-cyan-300 ring-1 ring-cyan-400/50"
+            : "bg-white/[0.06] text-zinc-400 hover:text-cyan-300 hover:bg-white/[0.12]"
+        }`}
+        aria-label={`About ${title}`}
+      >
+        <Info className="w-3 h-3" />
+      </button>
+
+      {open && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className={`absolute ${posClass} top-6 z-40 w-72 rounded-xl bg-[#111520] border border-indigo-400/35 shadow-[0_14px_36px_rgba(0,0,0,0.75)] p-3.5 space-y-2 text-left normal-case tracking-normal pointer-events-auto`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-white">{title}</span>
+            {pinned && (
+              <button
+                type="button"
+                onClick={() => setPinned(false)}
+                className="text-zinc-400 hover:text-white"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+          <p className="text-[11px] leading-relaxed text-zinc-200">{summary}</p>
+          <p className="text-[10.5px] leading-relaxed text-zinc-400">{detail}</p>
+          <div className="pt-1 border-t border-white/[0.08]">
+            <span className="inline-block text-[10px] font-semibold text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-md px-2 py-0.5">
+              Sweet Spot: {sweetSpot}
+            </span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SonarToggle({
+  checked,
+  onChange,
+  disabled = false,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`relative w-10 h-5 rounded-full transition-colors flex-shrink-0 ${
+        disabled ? "opacity-40 cursor-not-allowed" : "cursor-pointer"
+      } ${checked ? "bg-[#5b6ef5]" : "bg-[#3b404d]"}`}
+    >
+      <span
+        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+          checked ? "translate-x-5" : "translate-x-0"
+        }`}
+      />
+    </button>
+  );
+}
+
+export default function MicPanel() {
+  const [presets, setPresets] = useState<SonarMicPreset[]>([]);
+  const [settings, setSettings] = useState<MicDspSettings | null>(null);
+  const [inputs, setInputs] = useState<AudioDeviceInfo[]>([]);
+  const [outputs, setOutputs] = useState<AudioDeviceInfo[]>([]);
+  const [selectedInput, setSelectedInput] = useState("");
+  const [selectedOutput, setSelectedOutput] = useState("None (Metering Only)");
+  const [autoStartMic, setAutoStartMic] = useState(false);
+  const [favorites, setFavorites] = useState<string[]>([
+    "Clarity High Pitch",
+    "Flat",
+    "Alias Pro - Boom Arm",
+    "Broadcast Low Pitch",
+  ]);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState("");
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [newPresetName, setNewPresetName] = useState("");
+  const [selectedBandIdx, setSelectedBandIdx] = useState<number | null>(null);
+  const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+
+  const [meters, setMeters] = useState<MicMeterSnapshot>({
+    running: false,
+    input_db: -90,
+    output_db: -90,
+    noise_floor_db: -70,
+    gate_open: true,
+    gain_reduction_db: 0,
+    deesser_gr_db: 0,
+    agc_gain_db: 0,
+    lufs_short: -60,
+    vad_prob: 0,
+    lsnr_db: -15,
+    primary_speaker_prob: 0,
+    recording_test: false,
+    playing_test: false,
+    has_test_clip: false,
+    test_clip_secs: 0,
+    route_status: "Stopped",
+  });
+  const [error, setError] = useState<string | null>(null);
+  const [hwMic, setHwMic] = useState<HwMicStatus | null>(null);
+  const [repairingCable, setRepairingCable] = useState(false);
+  const [cableRepairNote, setCableRepairNote] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const handleSetHwMicVol = async (pct: number, lock?: boolean) => {
+    try {
+      const st = await invoke<HwMicStatus>("set_hw_mic_volume", {
+        volumePct: pct,
+        lockVolume: lock ?? null,
+      });
+      setHwMic(st);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    Promise.all([
+      invoke<SonarMicPreset[]>("get_mic_presets"),
+      invoke<PersistedMicProfile>("get_mic_profile"),
+      invoke<[AudioDeviceInfo[], AudioDeviceInfo[]]>("list_audio_devices"),
+    ]).then(([pr, prof, [ins, outs]]) => {
+      setPresets(pr);
+      setSettings(prof.settings);
+      setInputs(ins);
+      setOutputs(outs);
+      setAutoStartMic(prof.auto_start_mic);
+      if (prof.favorites?.length) setFavorites(prof.favorites);
+
+      const defIn =
+        prof.selected_input && ins.some((d) => d.name === prof.selected_input)
+          ? prof.selected_input
+          : ins.find((d) => d.is_default)?.name ?? ins[0]?.name ?? "";
+      setSelectedInput(defIn);
+
+      if (prof.selected_output && outs.some((d) => d.name === prof.selected_output)) {
+        setSelectedOutput(prof.selected_output);
+      } else {
+        const vb = outs.find((d) => d.name.toLowerCase().includes("cable input"));
+        if (vb) setSelectedOutput(vb.name);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    invoke<HwMicStatus>("get_hw_mic_status").then(setHwMic).catch(() => {});
+    const hwId = setInterval(() => {
+      invoke<HwMicStatus>("get_hw_mic_status").then(setHwMic).catch(() => {});
+    }, 2000);
+    return () => clearInterval(hwId);
+  }, []);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      invoke<MicMeterSnapshot>("get_mic_meters").then(setMeters).catch(() => {});
+    }, 65);
+    return () => clearInterval(id);
+  }, []);
+
+  const persistPrefs = (
+    nextIn: string,
+    nextOut: string,
+    nextAuto: boolean,
+    nextFavs: string[]
+  ) => {
+    invoke("save_mic_profile_prefs", {
+      selectedInput: nextIn,
+      selectedOutput: nextOut,
+      autoStartMic: nextAuto,
+      favorites: nextFavs,
+    }).catch(() => {});
+  };
+
+  const pushSettings = async (next: MicDspSettings) => {
+    setSettings(next);
+    await invoke("update_mic_settings", { settings: next });
+  };
+
+  const handleApplyPreset = async (presetId: string) => {
+    const updated = await invoke<MicDspSettings | null>("apply_mic_preset", { presetId });
+    if (updated) {
+      setSettings(updated);
+      setPickerOpen(false);
+    }
+  };
+
+  const handleSaveCustomPreset = async () => {
+    const trimmed = newPresetName.trim();
+    if (!trimmed) return;
+    const all = await invoke<SonarMicPreset[]>("save_custom_mic_preset", { name: trimmed });
+    setPresets(all);
+    const created = all[all.length - 1];
+    if (created && settings) {
+      setSettings({ ...settings, active_preset_id: created.id });
+    }
+    setNewPresetName("");
+    setSaveModalOpen(false);
+  };
+
+  const isVirtualCableSelected =
+    selectedOutput !== "None (Metering Only)" &&
+    /(hi-fi|hifi|stream audio|streamer kit|stream mix|vb-audio|cable|virtual)/i.test(
+      selectedOutput
+    );
+
+  const handleRepairCableSync = async () => {
+    if (!isVirtualCableSelected || repairingCable) return;
+    setRepairingCable(true);
+    setCableRepairNote(null);
+    setError(null);
+    const wasRunning = meters.running;
+    try {
+      if (wasRunning) {
+        await invoke("stop_mic_engine");
+      }
+      const msg = await invoke<string>("repair_virtual_cable_audio", {
+        deviceName: selectedOutput,
+      });
+      if (wasRunning) {
+        await invoke("start_mic_engine", {
+          inputDevice: selectedInput || null,
+          outputDevice: selectedOutput,
+        });
+      }
+      setCableRepairNote({
+        ok: true,
+        msg: wasRunning ? `${msg} Mic engine restarted cleanly.` : msg,
+      });
+    } catch (e) {
+      setCableRepairNote({ ok: false, msg: String(e) });
+    } finally {
+      setRepairingCable(false);
+    }
+  };
+
+  const handleToggleRun = async () => {
+    setError(null);
+    if (meters.running) {
+      await invoke("stop_mic_engine");
+    } else {
+      try {
+        persistPrefs(selectedInput, selectedOutput, autoStartMic, favorites);
+        await invoke("start_mic_engine", {
+          inputDevice: selectedInput || null,
+          outputDevice: selectedOutput === "None (Metering Only)" ? null : selectedOutput,
+        });
+      } catch (e) {
+        setError(String(e));
+      }
+    }
+  };
+
+  const handleTestRecord = async () => {
+    setError(null);
+    if (meters.recording_test) {
+      await invoke("stop_mic_test_record");
+    } else {
+      try {
+        if (!meters.running) {
+          await invoke("start_mic_engine", {
+            inputDevice: selectedInput || null,
+            outputDevice: selectedOutput === "None (Metering Only)" ? null : selectedOutput,
+          });
+        }
+        await invoke("start_mic_test_record");
+      } catch (e) {
+        setError(String(e));
+      }
+    }
+  };
+
+  const handleTestPlay = async () => {
+    setError(null);
+    try {
+      await invoke("toggle_mic_test_playback");
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const activePreset = useMemo(
+    () => presets.find((p) => p.id === settings?.active_preset_id),
+    [presets, settings?.active_preset_id]
+  );
+
+  const toggleFavorite = (name: string) => {
+    setFavorites((prev) => {
+      const next = prev.includes(name)
+        ? prev.filter((n) => n !== name)
+        : prev.length >= 9
+        ? prev
+        : [...prev, name];
+      persistPrefs(selectedInput, selectedOutput, autoStartMic, next);
+      return next;
+    });
+  };
+
+  const W = 1000;
+  const H = 225;
+  const curvePath = useMemo(() => {
+    if (!settings) return "";
+    const pts: string[] = [];
+    const steps = 180;
+    for (let i = 0; i <= steps; i++) {
+      const x = (i / steps) * W;
+      const f = xToFreq(x, W);
+      let totalDb = 0;
+      if (settings.parametric_eq_enabled) {
+        for (const band of settings.filters) {
+          totalDb += biquadMagDb(band, f);
+        }
+      }
+      const y = dbToY(totalDb, H);
+      pts.push(`${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`);
+    }
+    return pts.join(" ");
+  }, [settings]);
+
+  const handleSvgPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (draggingIdx === null || !settings || !svgRef.current) return;
+    const rect = svgRef.current.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * W;
+    const y = ((e.clientY - rect.top) / rect.height) * H;
+    const nextFreq = Math.round(xToFreq(x, W));
+    const nextGain = Math.round(yToDb(y, H) * 2) / 2;
+    const nextFilters = [...settings.filters];
+    const band = nextFilters[draggingIdx];
+    nextFilters[draggingIdx] = {
+      ...band,
+      enabled: true,
+      frequency: nextFreq,
+      gain: band.filter_type === "highPass" ? 0 : nextGain,
+    };
+    pushSettings({ ...settings, filters: nextFilters });
+  };
+
+  const waveAmp = meters.running
+    ? Math.max(0.15, Math.min(1, (meters.output_db + 65) / 55))
+    : 0.35;
+  const wavePath = useMemo(() => {
+    const pts: string[] = [];
+    for (let x = 0; x <= 200; x += 2) {
+      const norm = x / 200;
+      const env = Math.sin(norm * Math.PI);
+      const y = 26 + Math.sin(x * 0.28) * 22 * env * env * waveAmp;
+      pts.push(`${x === 0 ? "M" : "L"}${x},${y.toFixed(1)}`);
+    }
+    return pts.join(" ");
+  }, [waveAmp]);
+
+  if (!settings) {
+    return <div className="p-8 text-zinc-400">Loading 11-Stage Broadcast Mic DSP...</div>;
+  }
+
+  const aiOn = settings.ai_noise_canceling.enabled;
+  const bc = settings.broadcast;
+  const selectedBand = selectedBandIdx !== null ? settings.filters[selectedBandIdx] : null;
+
+  return (
+    <div className="space-y-4 text-zinc-100">
+      {/* Compact Device, Auto-Start & Engine Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-[#1d2027] border border-white/10 rounded-xl px-4 py-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-300 mr-1">
+            <Mic className="w-3.5 h-3.5 text-[#5b6ef5]" />
+            <span>MIC ROUTING</span>
+          </div>
+          <select
+            value={selectedInput}
+            onChange={(e) => {
+              setSelectedInput(e.target.value);
+              persistPrefs(e.target.value, selectedOutput, autoStartMic, favorites);
+            }}
+            className="bg-[#14171d] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-zinc-200 max-w-[200px]"
+          >
+            {inputs.map((d) => (
+              <option key={d.name} value={d.name}>
+                In: {d.name}
+              </option>
+            ))}
+          </select>
+          <select
+            value={selectedOutput}
+            onChange={(e) => {
+              setSelectedOutput(e.target.value);
+              persistPrefs(selectedInput, e.target.value, autoStartMic, favorites);
+            }}
+            className="bg-[#14171d] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-zinc-200 max-w-[215px]"
+          >
+            <option value="None (Metering Only)">Out: Metering Only</option>
+            {outputs.map((d) => (
+              <option key={d.name} value={d.name}>
+                Out: {d.name}
+              </option>
+            ))}
+          </select>
+
+          {isVirtualCableSelected && (
+            <button
+              type="button"
+              disabled={repairingCable}
+              onClick={handleRepairCableSync}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-[11px] font-semibold text-cyan-200 transition disabled:opacity-50"
+              title="Lock both Playback and Recording sides of this virtual cable to identical 48 kHz stereo and disable Enhancements/Exclusive Mode to eliminate rhythmic tapping or clicks"
+            >
+              <Wrench className="w-3 h-3" />
+              {repairingCable ? "Syncing 48kHz..." : "Fix 48kHz Sync"}
+            </button>
+          )}
+
+          <label className="flex items-center gap-1.5 text-[11px] text-zinc-300 ml-1 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoStartMic}
+              onChange={(e) => {
+                setAutoStartMic(e.target.checked);
+                persistPrefs(selectedInput, selectedOutput, e.target.checked, favorites);
+              }}
+              className="accent-[#5b6ef5] rounded"
+            />
+            Auto-Start
+          </label>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span
+            className={`text-[11px] font-mono px-2.5 py-1 rounded-md border ${
+              meters.running
+                ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                : "bg-zinc-800 border-white/10 text-zinc-400"
+            }`}
+          >
+            {meters.running
+              ? `IN ${meters.input_db.toFixed(0)} → OUT ${meters.output_db.toFixed(0)} dB • ${meters.lufs_short.toFixed(1)} LUFS`
+              : "Stopped"}
+          </span>
+
+          <button
+            onClick={() => pushSettings({ ...settings, bypass: !settings.bypass })}
+            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold border ${
+              settings.bypass
+                ? "bg-amber-500/20 border-amber-500/40 text-amber-300"
+                : "bg-[#282c34] border-white/10 text-zinc-300"
+            }`}
+          >
+            {settings.bypass ? "Bypassed" : "DSP On"}
+          </button>
+
+          <button
+            onClick={handleToggleRun}
+            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-bold ${
+              meters.running
+                ? "bg-rose-600 hover:bg-rose-500 text-white"
+                : "bg-[#5b6ef5] hover:bg-[#4e60e6] text-white"
+            }`}
+          >
+            {meters.running ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+            {meters.running ? "Stop" : "Start Mic"}
+          </button>
+        </div>
+      </div>
+
+      {/* PHYSICAL PNP MIC WINDOWS SYSTEM VOLUME GUARD (80% SWEET SPOT) */}
+      <div className="bg-[#1b1f28] border border-emerald-500/20 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <Lock className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+          <span className="text-xs text-zinc-400">System PnP Mic Volume:</span>
+          <span className="text-xs font-semibold text-zinc-100 truncate">
+            {hwMic?.device_name ?? "Physical USB Mic"}
+          </span>
+          {hwMic?.is_windows_default && (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-300">
+              Default Mic
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-3 flex-wrap">
+          <input
+            type="range"
+            min={10}
+            max={100}
+            step={1}
+            value={hwMic?.volume_pct ?? 80}
+            onChange={(e) => handleSetHwMicVol(parseInt(e.target.value, 10))}
+            className="w-28 accent-emerald-400"
+          />
+          <span
+            className={`text-xs font-mono font-bold w-10 text-right ${
+              (hwMic?.volume_pct ?? 80) === 80 ? "text-emerald-400" : "text-amber-300"
+            }`}
+          >
+            {hwMic?.volume_pct ?? 80}%
+          </span>
+
+          <button
+            onClick={() => handleSetHwMicVol(80, true)}
+            className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-[11px] font-bold text-white"
+            title="Set Windows hardware mic volume to 80% and keep it locked (never touches CABLE Output)"
+          >
+            80% Sweet Spot
+          </button>
+
+          <label className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={hwMic?.locked ?? true}
+              onChange={(e) =>
+                handleSetHwMicVol(hwMic?.target_pct ?? 80, e.target.checked)
+              }
+              className="rounded accent-emerald-500"
+            />
+            Lock {hwMic?.target_pct ?? 80}%
+          </label>
+        </div>
+      </div>
+
+      {meters.running && (
+        <div className="text-[11px] font-mono text-zinc-400 px-1 truncate">
+          Chain: <span className="text-zinc-300">{meters.route_status}</span>
+        </div>
+      )}
+
+      {cableRepairNote && (
+        <div
+          className={`flex items-center justify-between gap-2 text-xs px-4 py-2 rounded-lg border ${
+            cableRepairNote.ok
+              ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-200"
+              : "bg-amber-500/15 border-amber-500/30 text-amber-200"
+          }`}
+        >
+          <span>{cableRepairNote.msg}</span>
+          <button
+            type="button"
+            onClick={() => setCableRepairNote(null)}
+            className="text-current opacity-70 hover:opacity-100"
+            aria-label="Dismiss cable sync notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <div className="bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs px-4 py-2 rounded-lg">
+          {error}
+        </div>
+      )}
+
+      {/* SONAR TOP ROW: PRESET | FAVORITES (X/9) | TEST */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+        {/* PRESET */}
+        <div className="lg:col-span-4 space-y-1.5 relative">
+          <div className="flex items-center justify-between text-[10px] font-bold tracking-wider text-zinc-400 uppercase">
+            <span className="flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" /> PRESET ({presets.length})
+            </span>
+            <button
+              onClick={() => setSaveModalOpen((v) => !v)}
+              className="flex items-center gap-1 text-indigo-300 hover:text-indigo-200 normal-case"
+            >
+              <Save className="w-3 h-3" /> Save Custom
+            </button>
+          </div>
+
+          <div className="flex gap-1.5 h-[74px]">
+            <div className="flex-1 bg-[#232730] border border-white/10 rounded-lg p-2.5 flex items-center gap-3 min-w-0">
+              <div className="w-11 h-11 rounded-md bg-[#5b6ef5] flex items-center justify-center flex-shrink-0">
+                <Radio className="w-5 h-5 text-white" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <div className="text-xs font-semibold text-zinc-100 truncate">
+                  {activePreset?.name ?? "Custom"}
+                </div>
+                <div className="text-[10px] text-zinc-400 mt-0.5">
+                  {activePreset?.is_custom ? "User Preset" : "Sonar Preset"}
+                </div>
+              </div>
+              <button
+                onClick={() => activePreset && toggleFavorite(activePreset.name)}
+                className="p-1.5 text-zinc-400 hover:text-amber-400"
+                title="Pin to Favorites"
+              >
+                <Star
+                  className={`w-4 h-4 ${
+                    activePreset && favorites.includes(activePreset.name)
+                      ? "fill-amber-400 text-amber-400"
+                      : ""
+                  }`}
+                />
+              </button>
+            </div>
+            <button
+              onClick={() => setPickerOpen((v) => !v)}
+              className="w-12 bg-[#232730] hover:bg-[#2d323e] border border-white/10 rounded-lg flex items-center justify-center text-zinc-200"
+              title="Browse all presets"
+            >
+              <Search className="w-5 h-5" />
+            </button>
+          </div>
+
+          {saveModalOpen && (
+            <div className="absolute left-0 top-[96px] z-30 w-72 bg-[#1c2028] border border-white/15 rounded-xl shadow-2xl p-3 space-y-2">
+              <div className="text-xs font-bold">Save Current Settings as Preset</div>
+              <input
+                value={newPresetName}
+                onChange={(e) => setNewPresetName(e.target.value)}
+                placeholder="e.g. My SM7B Night Mode"
+                className="w-full bg-[#13161c] border border-white/10 rounded-md px-2.5 py-1.5 text-xs"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  onClick={() => setSaveModalOpen(false)}
+                  className="px-2.5 py-1 text-xs text-zinc-400"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleSaveCustomPreset}
+                  className="px-3 py-1 rounded bg-[#5b6ef5] text-xs font-semibold text-white"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          )}
+
+          {pickerOpen && (
+            <div className="absolute left-0 top-[96px] z-30 w-80 bg-[#1c2028] border border-white/15 rounded-xl shadow-2xl p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-zinc-200">
+                  Presets ({presets.length})
+                </span>
+                <button onClick={() => setPickerOpen(false)} className="text-zinc-400 hover:text-white">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <input
+                value={pickerQuery}
+                onChange={(e) => setPickerQuery(e.target.value)}
+                placeholder="Search presets..."
+                className="w-full bg-[#13161c] border border-white/10 rounded-md px-2.5 py-1.5 text-xs"
+              />
+              <div className="max-h-60 overflow-y-auto space-y-1">
+                {presets
+                  .filter((p) => p.name.toLowerCase().includes(pickerQuery.toLowerCase()))
+                  .map((p) => (
+                    <button
+                      key={p.id}
+                      onClick={() => handleApplyPreset(p.id)}
+                      className={`w-full text-left px-2.5 py-2 rounded-md text-xs flex items-center justify-between ${
+                        p.id === settings.active_preset_id
+                          ? "bg-[#5b6ef5] text-white font-semibold"
+                          : "hover:bg-white/5 text-zinc-300"
+                      }`}
+                    >
+                      <span>{p.name}</span>
+                      <span className="text-[10px] opacity-75">
+                        {p.is_custom ? "Custom" : `AI ${Math.round(p.ai_noise_canceling.mix * 100)}%`}
+                      </span>
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* FAVORITES (X/9) */}
+        <div className="lg:col-span-6 space-y-1.5">
+          <div className="text-[10px] font-bold tracking-wider text-zinc-400 uppercase">
+            FAVORITES ({favorites.length}/9)
+          </div>
+          <div className="bg-[#232730] border border-white/10 rounded-lg p-1.5 grid grid-cols-9 gap-1.5 h-[74px]">
+            {Array.from({ length: 9 }).map((_, idx) => {
+              const favName = favorites[idx];
+              const presetObj = presets.find((p) => p.name === favName);
+              if (!presetObj) {
+                return (
+                  <button
+                    key={idx}
+                    onClick={() => setPickerOpen(true)}
+                    className="rounded-md border border-dashed border-white/15 bg-[#1b1e25] hover:border-white/30 transition"
+                  />
+                );
+              }
+              const isActive = presetObj.id === settings.active_preset_id;
+              return (
+                <button
+                  key={presetObj.id}
+                  onClick={() => handleApplyPreset(presetObj.id)}
+                  className={`relative rounded-md bg-[#5264e8] hover:bg-[#6072f5] p-1.5 flex flex-col justify-between text-left overflow-hidden transition border-b-[3px] ${
+                    isActive
+                      ? "border-b-cyan-300 ring-1 ring-cyan-300/40"
+                      : "border-b-transparent opacity-85"
+                  }`}
+                >
+                  <Radio className="w-3 h-3 text-white/75 self-end" />
+                  <span className="text-[9px] leading-tight font-semibold text-white line-clamp-2">
+                    {presetObj.name}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* TEST */}
+        <div className="lg:col-span-2 space-y-1.5">
+          <div className="flex items-center justify-between text-[10px] font-bold tracking-wider text-zinc-400 uppercase">
+            <span>TEST</span>
+            {meters.has_test_clip && (
+              <span className="text-cyan-400 font-mono">{meters.test_clip_secs.toFixed(1)}s</span>
+            )}
+          </div>
+          <div className="bg-[#232730] border border-white/10 rounded-lg p-1.5 flex flex-col gap-1.5 h-[74px]">
+            <button
+              onClick={handleTestRecord}
+              className={`flex-1 rounded flex items-center justify-center gap-1.5 text-[11px] font-semibold transition ${
+                meters.recording_test
+                  ? "bg-rose-600 text-white animate-pulse"
+                  : "bg-[#2d323e] hover:bg-[#383e4c] text-zinc-200"
+              }`}
+            >
+              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 border border-white/40" />
+              {meters.recording_test ? "Stop Rec" : "Record"}
+            </button>
+            <button
+              onClick={handleTestPlay}
+              disabled={!meters.has_test_clip && !meters.playing_test}
+              className={`flex-1 rounded flex items-center justify-center gap-1.5 text-[11px] font-semibold transition ${
+                meters.playing_test
+                  ? "bg-cyan-600 text-white"
+                  : meters.has_test_clip
+                  ? "bg-[#2d323e] hover:bg-[#383e4c] text-zinc-200"
+                  : "bg-[#1c2028] text-zinc-600 cursor-not-allowed"
+              }`}
+            >
+              {meters.playing_test ? <Volume2 className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+              {meters.playing_test ? "Stop Loop" : "Play Live"}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* BROADCAST STUDIO POLISH STRIP (SM7B + De-Esser + Low-Cut + Gentle Leveler) */}
+      <div className="bg-gradient-to-r from-[#232732] to-[#1e2330] border border-indigo-500/25 rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-cyan-400" />
+            <span className="text-xs font-bold tracking-wider uppercase text-zinc-100">
+              BROADCAST STUDIO POLISH (SM7B TONE • SPLIT-BAND DE-ESSER • AUTO-LEVELER)
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <label className="flex items-center gap-1.5 cursor-pointer text-zinc-300">
+              <input
+                type="checkbox"
+                checked={bc.low_cut_enabled}
+                onChange={(e) =>
+                  pushSettings({
+                    ...settings,
+                    broadcast: { ...bc, low_cut_enabled: e.target.checked },
+                  })
+                }
+                className="accent-cyan-400"
+              />
+              24dB Sub-Rumble Low-Cut ({Math.round(bc.low_cut_hz)}Hz)
+            </label>
+            <InfoPopoverCard
+              align="right"
+              title="24dB Sub-Rumble Low-Cut"
+              summary="Cuts deep, muddy vibrations below 85 Hz—like desk bumps, AC rumble, and PC fan hum—without thinning out your natural voice."
+              detail="Uses a steep studio 24 dB/octave filter so low boominess is cleaned up before reaching your compressor or stream."
+              sweetSpot="Keep ON for almost all setups"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+          {/* SM7B Capsule Voicing + Triode Warmth */}
+          <div className="bg-[#181b22] border border-white/10 rounded-lg p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-zinc-200">
+                  SM7B Capsule &amp; Warmth
+                </span>
+                <InfoPopoverCard
+                  align="left"
+                  title="SM7B Capsule & Warmth"
+                  summary="Gives bright USB condenser mics (like Fifine, HyperX, or Yeti) the warm, deep podcast tone of a Shure SM7B dynamic mic."
+                  detail="Adds rich 145 Hz chest weight, scoops out 380 Hz bedroom boxiness, and smooths harsh 7.8 kHz+ top-end fizz with subtle transformer warmth."
+                  sweetSpot="35% – 55% for radio warmth"
+                />
+              </div>
+              <SonarToggle
+                checked={bc.sm7b_warmth_enabled}
+                onChange={(v) =>
+                  pushSettings({ ...settings, broadcast: { ...bc, sm7b_warmth_enabled: v } })
+                }
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                disabled={!bc.sm7b_warmth_enabled}
+                value={bc.warmth_amount}
+                onChange={(e) =>
+                  pushSettings({
+                    ...settings,
+                    broadcast: { ...bc, warmth_amount: parseFloat(e.target.value) },
+                  })
+                }
+                className="flex-1 accent-[#5b6ef5]"
+              />
+              <span className="text-[11px] font-mono text-zinc-300 w-10 text-right">
+                {Math.round(bc.warmth_amount * 100)}%
+              </span>
+            </div>
+            <div className="text-[10px] text-zinc-500">
+              Podcast chest warmth + 380Hz boxiness cut + smooth top-end
+            </div>
+          </div>
+
+          {/* dbx 902 Relative De-Esser */}
+          <div className="bg-[#181b22] border border-white/10 rounded-lg p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-zinc-200">dbx-902 De-Esser</span>
+                <InfoPopoverCard
+                  align="center"
+                  title="dbx-902 Split-Band De-Esser"
+                  summary="Softens sharp, piercing 'S', 'SH', and 'CH' sounds so they never sound harsh in your viewers' headphones."
+                  detail="Tracks sibilance relative to your voice level—working smoothly whether you whisper or shout, without giving you a lisp."
+                  sweetSpot="45% – 60% (aim for -2 to -5 dB on 'S')"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-mono text-cyan-300">
+                  -{meters.deesser_gr_db.toFixed(1)} dB
+                </span>
+                <SonarToggle
+                  checked={bc.deesser_enabled}
+                  onChange={(v) =>
+                    pushSettings({ ...settings, broadcast: { ...bc, deesser_enabled: v } })
+                  }
+                />
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                disabled={!bc.deesser_enabled}
+                value={bc.deesser_amount}
+                onChange={(e) =>
+                  pushSettings({
+                    ...settings,
+                    broadcast: { ...bc, deesser_amount: parseFloat(e.target.value) },
+                  })
+                }
+                className="flex-1 accent-[#5b6ef5]"
+              />
+              <span className="text-[11px] font-mono text-zinc-300 w-10 text-right">
+                {Math.round(bc.deesser_amount * 100)}%
+              </span>
+            </div>
+            <div className="text-[10px] text-zinc-500">
+              Phase-clean &gt;4.8 kHz sibilance tamer (whisper &amp; shout safe)
+            </div>
+          </div>
+
+          {/* Gentle Speech-Gated Broadcast AGC */}
+          <div className="bg-[#181b22] border border-white/10 rounded-lg p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-zinc-200">
+                  Gentle LUFS Auto-Leveler
+                </span>
+                <InfoPopoverCard
+                  align="right"
+                  title="Gentle LUFS Auto-Leveler"
+                  summary="Keeps your voice at a steady, comfortable broadcast volume—gently lifting quiet speech and taming loud moments."
+                  detail="Strictly speech-gated: freezes its gain whenever you pause so background room noise is never boosted between sentences."
+                  sweetSpot="-18 to -16 LUFS (higher = louder)"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-mono text-emerald-300">
+                  {meters.agc_gain_db >= 0
+                    ? `+${meters.agc_gain_db.toFixed(1)}`
+                    : meters.agc_gain_db.toFixed(1)}{" "}
+                  dB
+                </span>
+                <SonarToggle
+                  checked={bc.agc_enabled}
+                  onChange={(v) =>
+                    pushSettings({
+                      ...settings,
+                      broadcast: { ...bc, agc_enabled: v },
+                    })
+                  }
+                />
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="range"
+                min={-24}
+                max={-12}
+                step={0.5}
+                disabled={!bc.agc_enabled}
+                value={bc.target_lufs}
+                onChange={(e) =>
+                  pushSettings({
+                    ...settings,
+                    broadcast: { ...bc, target_lufs: parseFloat(e.target.value) },
+                  })
+                }
+                className="flex-1 accent-[#5b6ef5]"
+              />
+              <span className="text-[11px] font-mono text-zinc-300 w-16 text-right">
+                {bc.target_lufs.toFixed(0)} LUFS
+              </span>
+            </div>
+            <div className="text-[10px] text-zinc-500">
+              Speech-gated BS.1770 hold (freezes gain during pauses)
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* EQUALIZER CARD */}
+      <div className="bg-[#232730] border border-white/10 rounded-xl p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <SonarToggle
+              checked={settings.parametric_eq_enabled}
+              onChange={(v) => pushSettings({ ...settings, parametric_eq_enabled: v })}
+            />
+            <span className="text-xs font-bold tracking-wider uppercase text-zinc-200">
+              EQUALIZER
+            </span>
+            {selectedBand && (
+              <span className="text-[11px] font-mono text-cyan-300 bg-[#181b22] px-2.5 py-0.5 rounded border border-white/10">
+                Band {selectedBand.index}: {Math.round(selectedBand.frequency)} Hz •{" "}
+                {selectedBand.gain >= 0
+                  ? `+${selectedBand.gain.toFixed(1)}`
+                  : selectedBand.gain.toFixed(1)}{" "}
+                dB • Q {selectedBand.q.toFixed(2)} ({selectedBand.filter_type})
+              </span>
+            )}
+          </div>
+          <button
+            onClick={() => {
+              const flat = presets.find((p) => p.name === "Flat");
+              if (flat) handleApplyPreset(flat.id);
+            }}
+            className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-white"
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> Reset Flat
+          </button>
+        </div>
+
+        <div className="grid grid-cols-6 text-center text-[10px] font-bold tracking-wider text-zinc-400 bg-[#1b1f27] border border-white/5 rounded-t-lg py-1.5">
+          <span>SUB BASS</span>
+          <span>BASS</span>
+          <span>LOW MIDS</span>
+          <span>MID RANGE</span>
+          <span>UPPER MIDS</span>
+          <span>HIGHS</span>
+        </div>
+
+        <div className="relative bg-[#181b22] border border-white/5 rounded-b-lg overflow-hidden select-none">
+          <svg
+            ref={svgRef}
+            viewBox={`0 0 ${W} ${H}`}
+            className="w-full h-[215px] block cursor-crosshair"
+            onPointerMove={handleSvgPointerMove}
+            onPointerUp={() => setDraggingIdx(null)}
+            onPointerLeave={() => setDraggingIdx(null)}
+          >
+            {[12, 6, 0, -6, -12].map((db) => {
+              const y = dbToY(db, H);
+              return (
+                <g key={db}>
+                  <line
+                    x1={0}
+                    y1={y}
+                    x2={W}
+                    y2={y}
+                    stroke={db === 0 ? "rgba(255,255,255,0.16)" : "rgba(255,255,255,0.06)"}
+                    strokeWidth={db === 0 ? 1.2 : 1}
+                  />
+                  <text x={8} y={y - 4} fill="#71717a" fontSize={10} fontFamily="monospace">
+                    {db > 0 ? `+${db} dB` : `${db} dB`}
+                  </text>
+                </g>
+              );
+            })}
+
+            {GRAPH_FREQS.map((f) => {
+              const x = freqToX(f, W);
+              return (
+                <g key={f}>
+                  <line x1={x} y1={0} x2={x} y2={H} stroke="rgba(255,255,255,0.05)" strokeWidth={1} />
+                  <text x={x + 4} y={H - 6} fill="#71717a" fontSize={10} fontFamily="monospace">
+                    {f >= 1000 ? `${f / 1000}kHz` : `${f}Hz`}
+                  </text>
+                </g>
+              );
+            })}
+
+            <path
+              d={curvePath}
+              fill="none"
+              stroke={settings.parametric_eq_enabled ? "#e4e4e7" : "#52525b"}
+              strokeWidth={2}
+            />
+
+            {settings.filters.map((band, idx) => {
+              if (!band.enabled) return null;
+              const cx = freqToX(band.frequency, W);
+              const cy = dbToY(band.filter_type === "highPass" ? 0 : band.gain, H);
+              const color = DOT_COLORS[idx % DOT_COLORS.length];
+              const isSelected = selectedBandIdx === idx || draggingIdx === idx;
+              return (
+                <g
+                  key={band.index}
+                  className="cursor-grab active:cursor-grabbing"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    setSelectedBandIdx(idx);
+                    setDraggingIdx(idx);
+                  }}
+                >
+                  {isSelected && <circle cx={cx} cy={cy} r={11} fill={color} opacity={0.25} />}
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={isSelected ? 6.5 : 5}
+                    fill={color}
+                    stroke="#181b22"
+                    strokeWidth={1.5}
+                  />
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+      </div>
+
+      {/* CLEARCAST AI NOISE CANCELLATION CARD */}
+      <div className="bg-[#232730] border border-white/10 rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <SonarToggle
+              checked={aiOn}
+              onChange={(v) =>
+                pushSettings({
+                  ...settings,
+                  ai_noise_canceling: { ...settings.ai_noise_canceling, enabled: v },
+                })
+              }
+            />
+            <span className="text-xs font-bold tracking-wider uppercase text-zinc-200">
+              CLEARCAST AI + HUSH SPEAKER ISOLATION
+            </span>
+            <div className="flex items-center bg-[#181b22] border border-white/10 rounded-md p-0.5 text-[10px] font-bold">
+              <button
+                type="button"
+                onClick={() =>
+                  pushSettings({
+                    ...settings,
+                    ai_noise_canceling: { ...settings.ai_noise_canceling, engine: "deepfilter" },
+                  })
+                }
+                className={`px-2 py-0.5 rounded transition ${
+                  (settings.ai_noise_canceling.engine ?? "deepfilter") !== "rnnoise"
+                    ? "bg-[#5b6ef5] text-white"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                Studio (DeepFilterNet3 48kHz + PostFilter)
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  pushSettings({
+                    ...settings,
+                    ai_noise_canceling: { ...settings.ai_noise_canceling, engine: "rnnoise" },
+                  })
+                }
+                className={`px-2 py-0.5 rounded transition ${
+                  settings.ai_noise_canceling.engine === "rnnoise"
+                    ? "bg-[#5b6ef5] text-white"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                Lite (RNNoise 10ms)
+              </button>
+            </div>
+          </div>
+          <span className="text-xs font-mono text-cyan-300">
+            {aiOn
+              ? `Primary Voice ${Math.round(meters.primary_speaker_prob * 100)}% • SNR ${meters.lsnr_db.toFixed(1)} dB`
+              : "Off"}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-5 pt-1">
+          <svg viewBox="0 0 200 52" className="w-48 h-12 flex-shrink-0">
+            <path
+              d={wavePath}
+              fill="none"
+              stroke={aiOn ? "#2dd4bf" : "#52525b"}
+              strokeWidth={2.2}
+              strokeLinecap="round"
+            />
+          </svg>
+          <span className="text-xs text-zinc-400">Min</span>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            disabled={!aiOn}
+            value={settings.ai_noise_canceling.mix}
+            onChange={(e) =>
+              pushSettings({
+                ...settings,
+                ai_noise_canceling: {
+                  ...settings.ai_noise_canceling,
+                  mix: parseFloat(e.target.value),
+                },
+              })
+            }
+            className="flex-1 accent-[#5b6ef5]"
+          />
+          <span className="text-xs text-zinc-400">Max</span>
+        </div>
+      </div>
+
+      {/* BOTTOM 2-COLUMN SONAR GRID */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="space-y-4">
+          {/* NOISE REDUCTION */}
+          <div
+            className={`bg-[#232730] border border-white/10 rounded-xl p-4 space-y-3 ${
+              aiOn ? "opacity-55" : ""
+            }`}
+          >
+            <div>
+              <div className="text-xs font-bold tracking-wider uppercase text-zinc-200">
+                NOISE REDUCTION
+              </div>
+              {aiOn && (
+                <div className="text-[11px] text-zinc-400 mt-0.5">
+                  Disabled while Clearcast AI noise cancellation is active
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-3">
+              <SonarToggle
+                disabled={aiOn}
+                checked={settings.noise_reduction.enabled}
+                onChange={(v) =>
+                  pushSettings({
+                    ...settings,
+                    noise_reduction: { ...settings.noise_reduction, enabled: v },
+                  })
+                }
+              />
+              <span className="text-xs text-zinc-300 w-20">Background</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                disabled={aiOn || !settings.noise_reduction.enabled}
+                value={settings.noise_reduction.background}
+                onChange={(e) =>
+                  pushSettings({
+                    ...settings,
+                    noise_reduction: {
+                      ...settings.noise_reduction,
+                      background: parseFloat(e.target.value),
+                    },
+                  })
+                }
+                className="flex-1 accent-[#5b6ef5]"
+              />
+              <span className="text-xs font-mono text-zinc-300 bg-[#181b22] px-2 py-1 rounded w-12 text-center">
+                {settings.noise_reduction.background.toFixed(2)}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <SonarToggle
+                disabled={aiOn}
+                checked={settings.noise_reduction.impact_enabled}
+                onChange={(v) =>
+                  pushSettings({
+                    ...settings,
+                    noise_reduction: { ...settings.noise_reduction, impact_enabled: v },
+                  })
+                }
+              />
+              <span className="text-xs text-zinc-300 w-20">Impact</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                disabled={aiOn || !settings.noise_reduction.impact_enabled}
+                value={settings.noise_reduction.impact}
+                onChange={(e) =>
+                  pushSettings({
+                    ...settings,
+                    noise_reduction: {
+                      ...settings.noise_reduction,
+                      impact: parseFloat(e.target.value),
+                    },
+                  })
+                }
+                className="flex-1 accent-[#5b6ef5]"
+              />
+              <span className="text-xs font-mono text-zinc-300 bg-[#181b22] px-2 py-1 rounded w-12 text-center">
+                {settings.noise_reduction.impact.toFixed(2)}
+              </span>
+            </div>
+          </div>
+
+          {/* COMPRESSOR */}
+          <div className="bg-[#232730] border border-white/10 rounded-xl p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <SonarToggle
+                  checked={settings.compressor.enabled}
+                  onChange={(v) =>
+                    pushSettings({
+                      ...settings,
+                      compressor: { ...settings.compressor, enabled: v },
+                    })
+                  }
+                />
+                <span className="text-xs font-bold tracking-wider uppercase text-zinc-200">
+                  OPTICAL COMPRESSOR
+                </span>
+              </div>
+              <span className="text-[11px] font-mono text-amber-300">
+                GR: -{meters.gain_reduction_db.toFixed(1)} dB
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-zinc-400 w-14">Level</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                disabled={!settings.compressor.enabled}
+                value={settings.compressor.amount}
+                onChange={(e) =>
+                  pushSettings({
+                    ...settings,
+                    compressor: { ...settings.compressor, amount: parseFloat(e.target.value) },
+                  })
+                }
+                className="flex-1 accent-[#5b6ef5]"
+              />
+              <span className="text-xs font-mono text-zinc-300 bg-[#181b22] px-2 py-1 rounded w-12 text-center">
+                {settings.compressor.amount.toFixed(2)}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Right Column: 5ms LOOKAHEAD HYSTERESIS EXPANDER / NOISE GATE */}
+        <div className="bg-[#232730] border border-white/10 rounded-xl p-4 space-y-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <SonarToggle
+                checked={settings.noise_gate.enabled}
+                onChange={(v) =>
+                  pushSettings({
+                    ...settings,
+                    noise_gate: { ...settings.noise_gate, enabled: v },
+                  })
+                }
+              />
+              <span className="text-xs font-bold tracking-wider uppercase text-zinc-200">
+                5ms LOOKAHEAD HYSTERESIS EXPANDER / GATE
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-[11px] font-mono">
+              <span className="text-zinc-400">Floor {meters.noise_floor_db.toFixed(0)} dB</span>
+              <span
+                className={`px-2 py-0.5 rounded font-bold ${
+                  meters.gate_open
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : "bg-zinc-700 text-zinc-400"
+                }`}
+              >
+                {meters.gate_open ? "OPEN" : "EXPANDER"}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <span className="text-xs text-zinc-400 w-16">Open At</span>
+            <input
+              type="range"
+              min={-60}
+              max={0}
+              step={0.5}
+              disabled={!settings.noise_gate.enabled || settings.noise_gate.auto_enabled}
+              value={settings.noise_gate.threshold_db}
+              onChange={(e) =>
+                pushSettings({
+                  ...settings,
+                  noise_gate: {
+                    ...settings.noise_gate,
+                    threshold_db: parseFloat(e.target.value),
+                  },
+                })
+              }
+              className="flex-1 accent-[#5b6ef5]"
+            />
+            <span className="text-xs font-mono text-zinc-300 bg-[#181b22] px-2 py-1 rounded w-16 text-center">
+              {settings.noise_gate.threshold_db.toFixed(1)} dB
+            </span>
+          </div>
+
+          <label className="flex items-center gap-2.5 text-xs text-zinc-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.noise_gate.auto_enabled}
+              onChange={(e) =>
+                pushSettings({
+                  ...settings,
+                  noise_gate: { ...settings.noise_gate, auto_enabled: e.target.checked },
+                })
+              }
+              className="w-4 h-4 accent-[#5b6ef5] rounded"
+            />
+            Automatically compute threshold (300Hz–3.8kHz vocal bandpass + 6dB hysteresis)
+          </label>
+
+          <label className="flex items-center gap-2.5 text-xs text-cyan-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.noise_gate.speech_only ?? true}
+              onChange={(e) =>
+                pushSettings({
+                  ...settings,
+                  noise_gate: { ...settings.noise_gate, speech_only: e.target.checked },
+                })
+              }
+              className="w-4 h-4 accent-cyan-400 rounded"
+            />
+            Hush AVX2 Primary-Speaker Lock (rejects snoring, distant voices, breaths &amp; clicks)
+          </label>
+
+          <div className="pt-1 space-y-1">
+            <div className="flex justify-between text-[10px] font-mono text-zinc-400">
+              <span>Live Mic: {meters.input_db.toFixed(1)} dB</span>
+              <span>Closes 6 dB below Open threshold (zero word-tail chop)</span>
+            </div>
+            <div className="relative h-2 bg-[#181b22] rounded-full overflow-hidden border border-white/5">
+              <div
+                className={`h-full transition-all duration-75 ${
+                  meters.gate_open ? "bg-emerald-400" : "bg-zinc-600"
+                }`}
+                style={{
+                  width: `${Math.max(0, Math.min(100, ((meters.input_db + 60) / 60) * 100))}%`,
+                }}
+              />
+              {!settings.noise_gate.auto_enabled && (
+                <div
+                  className="absolute top-0 bottom-0 w-0.5 bg-amber-400"
+                  style={{
+                    left: `${Math.max(
+                      0,
+                      Math.min(100, ((settings.noise_gate.threshold_db + 60) / 60) * 100)
+                    )}%`,
+                  }}
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

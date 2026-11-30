@@ -1,0 +1,1406 @@
+[
+  {
+    "id": "c761e2ae-8061-43b1-bc01-df11aab61d8e",
+    "name": "Deep Voice",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "lowShelving",
+        "frequency": 31.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 62.0,
+        "gain": 4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": 4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 250.0,
+        "gain": 3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1000.0,
+        "gain": -3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 7,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": -1.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": true,
+        "filter_type": "highShelving",
+        "frequency": 16000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": false,
+      "threshold_db": -60.0,
+      "auto_enabled": false,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": false,
+      "amount": 0.0
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 0.9
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "0bd5e813-752e-4cb9-98a4-727799a54292",
+    "name": "Broadcast High Pitch",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "lowShelving",
+        "frequency": 31.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 62.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": -3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 250.0,
+        "gain": 6.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": 3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1000.0,
+        "gain": -2.5,
+        "q": 0.7071
+      },
+      {
+        "index": 7,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": true,
+        "filter_type": "highShelving",
+        "frequency": 16000.0,
+        "gain": 4.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": false,
+      "threshold_db": -60.0,
+      "auto_enabled": false,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": false,
+      "amount": 0.0
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 0.9
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "13a5973b-88ba-435a-970b-6eb70f04efaf",
+    "name": "Broadcast Low Pitch",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "lowShelving",
+        "frequency": 31.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 62.0,
+        "gain": 2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": 5.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 250.0,
+        "gain": 2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": -3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1000.0,
+        "gain": -2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 7,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": true,
+        "filter_type": "highShelving",
+        "frequency": 16000.0,
+        "gain": 4.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": false,
+      "threshold_db": -60.0,
+      "auto_enabled": false,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": false,
+      "amount": 0.0
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 0.9
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "78643046-ac01-4457-936a-27a74bf40a62",
+    "name": "Clarity High Pitch",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "lowShelving",
+        "frequency": 31.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 62.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": -4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 250.0,
+        "gain": -4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 7,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": 3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": true,
+        "filter_type": "highShelving",
+        "frequency": 16000.0,
+        "gain": 4.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": true,
+      "threshold_db": -60.0,
+      "auto_enabled": true,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": false,
+      "amount": 0.0
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 1.0
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "1d009f31-4059-40e5-87ac-8205a4a828d6",
+    "name": "Clarity Low Pitch",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "lowShelving",
+        "frequency": 31.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 62.0,
+        "gain": -3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": -2.5,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 250.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 7,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": 3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": true,
+        "filter_type": "highShelving",
+        "frequency": 16000.0,
+        "gain": 4.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": false,
+      "threshold_db": -60.0,
+      "auto_enabled": false,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": false,
+      "amount": 0.0
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 1.0
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "1bbb3cd9-701f-4e6d-a548-4dd2c242d50a",
+    "name": "Balanced",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "lowShelving",
+        "frequency": 31.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 62.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 250.0,
+        "gain": -3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": -2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 7,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": 2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 1.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": true,
+        "filter_type": "highShelving",
+        "frequency": 16000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": false,
+      "threshold_db": -60.0,
+      "auto_enabled": false,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": false,
+      "amount": 0.0
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 0.9
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "f797038f-8231-4b91-9ef6-80fefe667444",
+    "name": "Less Nasal",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "lowShelving",
+        "frequency": 31.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 62.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 250.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": -2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1000.0,
+        "gain": -4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 7,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": -2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": true,
+        "filter_type": "highShelving",
+        "frequency": 16000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": false,
+      "threshold_db": -60.0,
+      "auto_enabled": false,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": false,
+      "amount": 0.0
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 0.9
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "726cc928-eb01-4d8f-b0e9-d594eb19fc37",
+    "name": "Walkie Talkie",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "lowShelving",
+        "frequency": 31.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 62.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 250.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": 5.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1000.0,
+        "gain": 6.0,
+        "q": 0.7071
+      },
+      {
+        "index": 7,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": 6.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 5.0,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": -12.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": true,
+        "filter_type": "highShelving",
+        "frequency": 16000.0,
+        "gain": -12.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": false,
+      "threshold_db": -60.0,
+      "auto_enabled": false,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": false,
+      "amount": 0.0
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 0.9
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "9fe7bd15-e6b2-4d02-b408-2d310f7ba1a4",
+    "name": "Alias Pro - Desk Stand",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "highPass",
+        "frequency": 40.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": 3.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 200.0,
+        "gain": 2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": -1.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1000.0,
+        "gain": -1.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": -0.5,
+        "q": 1.0
+      },
+      {
+        "index": 7,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 1.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 6000.0,
+        "gain": 0.5,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 16000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": false,
+      "threshold_db": -60.0,
+      "auto_enabled": false,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": true,
+      "amount": 0.4
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 0.926
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "86db87da-9b56-4b92-82c0-193a5bcd0f00",
+    "name": "Alias Pro - Boom Arm",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "highPass",
+        "frequency": 35.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": -2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1500.0,
+        "gain": -2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 11000.0,
+        "gain": -4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": -0.5,
+        "q": 1.0
+      },
+      {
+        "index": 7,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 1.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 6000.0,
+        "gain": 0.5,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 16000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": true,
+      "threshold_db": -60.0,
+      "auto_enabled": true,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": false,
+      "amount": 0.3
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 1.0,
+      "impact_enabled": false,
+      "impact": 1.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 1.0
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "9c0d000b-81d9-4f44-bee6-ebbb94c760e6",
+    "name": "Alias - Desk Stand",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "highPass",
+        "frequency": 40.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": 4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 200.0,
+        "gain": 2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1000.0,
+        "gain": -1.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": -0.5,
+        "q": 1.0
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 6000.0,
+        "gain": 0.5,
+        "q": 0.7071
+      },
+      {
+        "index": 7,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 1.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 6000.0,
+        "gain": 0.5,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 16000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": false,
+      "threshold_db": -60.0,
+      "auto_enabled": false,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": true,
+      "amount": 0.4
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 0.926
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "9ed5bb56-6b2e-411f-8c70-dadfda65d855",
+    "name": "Alias - Boom Arm",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "highPass",
+        "frequency": 35.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": 1.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": -1.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1500.0,
+        "gain": -2.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": -1.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 2.0,
+        "q": 1.0
+      },
+      {
+        "index": 7,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 11000.0,
+        "gain": -4.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 6000.0,
+        "gain": 0.5,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": false,
+        "filter_type": "peakingEQ",
+        "frequency": 16000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": false,
+      "threshold_db": -60.0,
+      "auto_enabled": false,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": true,
+      "amount": 0.3
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 0.926
+    },
+    "aec_enabled": false
+  },
+  {
+    "id": "fb0f9987-dacf-410e-8752-f5ac8ad91353",
+    "name": "Flat",
+    "parametric_eq_enabled": true,
+    "filters": [
+      {
+        "index": 1,
+        "enabled": true,
+        "filter_type": "lowShelving",
+        "frequency": 31.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 2,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 62.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 3,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 125.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 4,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 250.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 5,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 500.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 6,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 1000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 7,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 2000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 8,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 4000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 9,
+        "enabled": true,
+        "filter_type": "peakingEQ",
+        "frequency": 8000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      },
+      {
+        "index": 10,
+        "enabled": true,
+        "filter_type": "highShelving",
+        "frequency": 16000.0,
+        "gain": 0.0,
+        "q": 0.7071
+      }
+    ],
+    "noise_gate": {
+      "enabled": true,
+      "threshold_db": -60.0,
+      "auto_enabled": false,
+      "auto_offset_db": 0.0
+    },
+    "compressor": {
+      "enabled": false,
+      "amount": 0.0
+    },
+    "noise_reduction": {
+      "enabled": false,
+      "background": 0.0,
+      "impact_enabled": false,
+      "impact": 0.0
+    },
+    "ai_noise_canceling": {
+      "enabled": true,
+      "mix": 1.0
+    },
+    "aec_enabled": false
+  }
+]

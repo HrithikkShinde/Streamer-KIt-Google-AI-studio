@@ -1,0 +1,300 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Eye, Lock, ShieldCheck, Move } from "lucide-react";
+import type { ChatConfig, ChatMessage, ChatOverlayState } from "../types";
+import { ensureReadableAuthorColor, isDirectMentionOrSuperChat } from "../utils/chatAudio";
+import { preloadGlobalEmotes, renderTextWithEmotes } from "../utils/emotes";
+
+interface TimedChatMessage extends ChatMessage {
+  receivedAt: number;
+}
+
+function PlatformMiniDot({ platform }: { platform: string }) {
+  const color =
+    platform === "twitch"
+      ? "#9146ff"
+      : platform === "yt-h"
+      ? "#ff0033"
+      : platform === "yt-v"
+      ? "#ff8a00"
+      : platform === "kick"
+      ? "#53fc18"
+      : "#6366f1";
+
+  return (
+    <span
+      className="inline-block w-2 h-2 rounded-full mr-1.5 align-middle shrink-0"
+      style={{
+        backgroundColor: color,
+        boxShadow: "0 0 4px rgba(0,0,0,0.9)",
+      }}
+    />
+  );
+}
+
+const DEFAULT_CFG: ChatConfig = {
+  twitch_channel: "",
+  yt_horizontal_url: "",
+  yt_vertical_url: "",
+  kick_channel: "",
+  kick_chatroom_id: "",
+  streamer_name: "",
+  hide_from_capture: true,
+  auto_fade_secs: 10,
+  mouse_dodge_enabled: true,
+  hud_theme: "minimal",
+  opacity: 0.85,
+  font_size: 13,
+  max_messages: 6,
+  hotkeys_enabled: true,
+  sound_enabled: true,
+  sound_mode: "wakeup",
+  sound_style: "soft_pop",
+  sound_volume: 0.45,
+  sound_cooldown_ms: 2500,
+  tts_enabled: false,
+  tts_mode: "all",
+  tts_volume: 0.55,
+  tts_rate: 1.15,
+  tts_read_author: true,
+  tts_max_chars: 120,
+  filter_hide_bots: true,
+  filter_hide_commands: false,
+};
+
+export default function ChatOverlayWindow() {
+  const [messages, setMessages] = useState<TimedChatMessage[]>([]);
+  const [config, setConfig] = useState<ChatConfig>(DEFAULT_CFG);
+  const [overlayState, setOverlayState] = useState<ChatOverlayState>({
+    visible: false,
+    clickthrough: true,
+    hide_from_capture: true,
+    cursor_hovering: false,
+    peeking: false,
+  });
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    preloadGlobalEmotes();
+    invoke<ChatConfig>("get_chat_config")
+      .then((c) => {
+        if (!cancelled) setConfig(c);
+      })
+      .catch(() => {});
+    invoke<ChatOverlayState>("get_chat_overlay_state")
+      .then((ov) => {
+        if (!cancelled) setOverlayState(ov);
+      })
+      .catch(() => {});
+    invoke<ChatMessage[]>("get_recent_chat_messages")
+      .then((recent) => {
+        if (cancelled) return;
+        const now = Date.now();
+        setMessages(recent.slice(-45).map((m) => ({ ...m, receivedAt: now })));
+      })
+      .catch(() => {});
+
+    const unlistenMsg = listen<ChatMessage>("chat-message", (ev) => {
+      if (cancelled) return;
+      const incoming: TimedChatMessage = { ...ev.payload, receivedAt: Date.now() };
+      setMessages((prev) => {
+        if (prev.some((x) => x.id === incoming.id)) return prev;
+        return [...prev.slice(-49), incoming];
+      });
+    });
+
+    const unlistenClear = listen("chat-cleared", () => {
+      if (!cancelled) setMessages([]);
+    });
+
+    const unlistenCfg = listen<ChatConfig>("chat-config-updated", (ev) => {
+      if (!cancelled) setConfig(ev.payload);
+    });
+
+    const unlistenOv = listen<ChatOverlayState>("chat-overlay-state", (ev) => {
+      if (!cancelled) setOverlayState(ev.payload);
+    });
+
+    const unlistenLegacyLock = listen<boolean>("overlay-lock-changed", (ev) => {
+      if (!cancelled) setOverlayState((prev) => ({ ...prev, clickthrough: ev.payload }));
+    });
+
+    const fadeTimer = setInterval(() => {
+      if (!cancelled) setNowTick(Date.now());
+    }, 500);
+
+    return () => {
+      cancelled = true;
+      unlistenMsg.then((f) => f()).catch(() => {});
+      unlistenClear.then((f) => f()).catch(() => {});
+      unlistenCfg.then((f) => f()).catch(() => {});
+      unlistenOv.then((f) => f()).catch(() => {});
+      unlistenLegacyLock.then((f) => f()).catch(() => {});
+      clearInterval(fadeTimer);
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages, overlayState.peeking]);
+
+  const locked = overlayState.clickthrough;
+  const isPeeking = overlayState.peeking;
+  const isDodging = locked && config.mouse_dodge_enabled && overlayState.cursor_hovering;
+
+  const visibleMessages = useMemo(() => {
+    const maxCount = isPeeking || !locked ? 24 : Math.max(3, config.max_messages || 6);
+    const sliced = messages.slice(-maxCount);
+    if (!locked || isPeeking || !config.auto_fade_secs || config.auto_fade_secs <= 0) {
+      return sliced;
+    }
+    const maxAgeMs = config.auto_fade_secs * 1000;
+    return sliced.filter((m) => nowTick - m.receivedAt < maxAgeMs);
+  }, [messages, locked, isPeeking, config.max_messages, config.auto_fade_secs, nowTick]);
+
+  const containerOpacity = isDodging ? 0.06 : Math.max(0.2, Math.min(1.0, config.opacity || 0.85));
+  const isMinimal = config.hud_theme !== "glass";
+
+  const lockNow = () => {
+    invoke("set_chat_overlay_clickthrough", { clickthrough: true }).catch(() => {});
+  };
+
+  return (
+    <div
+      className={`h-screen w-screen flex flex-col bg-transparent select-none overflow-hidden no-scrollbar transition-opacity duration-150 ${
+        !locked
+          ? "p-2 border-2 border-dashed border-indigo-400/70 bg-zinc-950/35"
+          : "p-1.5 border-0 shadow-none outline-none"
+      }`}
+      style={{ opacity: locked ? containerOpacity : 1 }}
+    >
+      {/* Unlocked Move / Resize Header ONLY */}
+      {!locked && (
+        <div
+          onMouseDown={(e) => {
+            if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+            getCurrentWindow().startDragging().catch(() => {});
+          }}
+          className="mb-2 flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-zinc-950/95 border border-indigo-500/45 cursor-move text-xs text-zinc-200"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Move className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+            <span className="font-bold truncate">Move / Resize Zone</span>
+            {overlayState.hide_from_capture && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 text-[10px] font-semibold text-emerald-300 shrink-0">
+                <ShieldCheck className="w-3 h-3" /> Stream-Invisible
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={lockNow}
+            className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold text-[11px] shrink-0 transition cursor-pointer"
+            title="Lock Click-Through & Hide Box (Alt+L)"
+          >
+            <Lock className="w-3 h-3" /> Done / Lock (Alt+L)
+          </button>
+        </div>
+      )}
+
+      {/* Subtle Peek Pill */}
+      {locked && isPeeking && (
+        <div className="mb-1 self-start inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-950/80 text-[10px] font-bold text-indigo-300">
+          <Eye className="w-3 h-3" /> Peek (10s • Alt+C)
+        </div>
+      )}
+
+      {/* Unlocked Empty Placement Hint */}
+      {!locked && visibleMessages.length === 0 && (
+        <div className="my-auto mx-auto text-center px-3 py-2.5 rounded-lg bg-zinc-950/85 text-xs text-zinc-300 max-w-xs">
+          Drag this zone where you want chat to appear, then click{" "}
+          <span className="text-amber-400 font-bold">Done / Lock (Alt+L)</span> — the border box
+          disappears 100%!
+        </div>
+      )}
+
+      {/* Zero-Scrollbar Compact Message Flow */}
+      <div
+        ref={scrollRef}
+        className={`flex-1 flex flex-col justify-end gap-1 no-scrollbar ${
+          !locked ? "overflow-y-auto" : "overflow-hidden"
+        }`}
+      >
+        {visibleMessages.map((m) => {
+          const highlighted = isDirectMentionOrSuperChat(m, config.streamer_name);
+          const authorColor = ensureReadableAuthorColor(m.color);
+          const ageMs = nowTick - m.receivedAt;
+          const fadeMs = (config.auto_fade_secs || 0) * 1000;
+          const isDying =
+            locked && !isPeeking && fadeMs > 0 && ageMs > Math.max(0, fadeMs - 1400);
+          const clampClass = locked && !isPeeking ? "line-clamp-2" : "";
+
+          if (isMinimal) {
+            return (
+              <div
+                key={m.id}
+                style={{
+                  fontSize: `${config.font_size || 13}px`,
+                  textShadow:
+                    "0 1px 2px rgba(0,0,0,0.98), -1px -1px 0 rgba(0,0,0,0.94), 1px -1px 0 rgba(0,0,0,0.94), -1px 1px 0 rgba(0,0,0,0.94), 1px 1px 0 rgba(0,0,0,0.94)",
+                }}
+                className={`px-1 py-0.5 leading-snug transition-opacity duration-500 ${clampClass} ${
+                  isDying ? "opacity-15" : "opacity-100"
+                } ${highlighted ? "rounded bg-amber-500/25 pl-2 border-l-2 border-amber-400" : ""}`}
+              >
+                <PlatformMiniDot platform={m.platform} />
+                {m.badges.includes("SUPERCHAT") && (
+                  <span
+                    className="inline-block text-[9px] font-extrabold px-1 py-0.5 rounded mr-1 align-middle bg-amber-400 text-zinc-950"
+                    style={{ textShadow: "none" }}
+                  >
+                    SUPER
+                  </span>
+                )}
+                <span className="font-bold mr-1" style={{ color: authorColor }}>
+                  {m.author}:
+                </span>
+                <span className="text-zinc-50 font-medium break-words">
+                  {renderTextWithEmotes(m.text)}
+                </span>
+              </div>
+            );
+          }
+
+          return (
+            <div
+              key={m.id}
+              style={{
+                fontSize: `${config.font_size || 13}px`,
+                backgroundColor: highlighted
+                  ? `rgba(120, 83, 14, ${Math.min(0.88, (config.opacity || 0.85) * 0.72)})`
+                  : `rgba(10, 11, 16, ${Math.min(0.84, (config.opacity || 0.85) * 0.78)})`,
+              }}
+              className={`rounded-md px-2 py-1 leading-snug transition-opacity duration-500 ${clampClass} ${
+                highlighted ? "border-l-2 border-l-amber-400" : ""
+              } ${isDying ? "opacity-15" : "opacity-100"}`}
+            >
+              <PlatformMiniDot platform={m.platform} />
+              {m.badges.includes("SUPERCHAT") && (
+                <span className="inline-block text-[9px] font-extrabold px-1 py-0.5 rounded mr-1 align-middle bg-amber-400 text-zinc-950">
+                  SUPER
+                </span>
+              )}
+              <span className="font-bold mr-1" style={{ color: authorColor }}>
+                {m.author}:
+              </span>
+              <span className="text-zinc-100 break-words">{renderTextWithEmotes(m.text)}</span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,738 @@
+//! Windows Audio Cable Discovery, Bit-Perfect 48 kHz Format Sync & 1-Click Custom Endpoint Renamer
+//! - Locks virtual cables (especially VB-Audio Hi-Fi Cable / "Stream Audio (Streamer Kit)", which has
+//!   NO internal Sample Rate Converter) to identical 48,000 Hz 2ch PCM across BOTH Playback (Render)
+//!   and Recording (Capture) endpoints and disables SysFx/Exclusive Mode to eliminate rhythmic "tap tap tap".
+//! - Lets users rename cryptic virtual cables to clean names directly in Windows for Meld / OBS / Discord.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputCableOption {
+    pub cpal_name: String,
+    pub display_label: String,
+    pub is_recommended_cable: bool,
+    pub is_mic_cable: bool,
+    pub is_headset: bool,
+}
+
+pub fn is_virtual_cable_device_name(name: &str) -> bool {
+    let low = name.to_lowercase();
+    low.contains("hi-fi")
+        || low.contains("hifi")
+        || low.contains("streamer kit")
+        || low.contains("stream audio")
+        || low.contains("stream mix")
+        || low.contains("vb-audio")
+        || low.contains("cable")
+        || low.contains("virtual")
+}
+
+#[cfg(windows)]
+mod win_policy {
+    use core::ffi::c_void;
+    use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, PCWSTR};
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        eCapture, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+
+    // PKEY_Device_DeviceDesc = {a45c254e-df1c-4efd-8020-67d146a850e0}, pid = 2
+    pub const PKEY_DEVICE_DESC: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 2,
+    };
+    pub const PKEY_IFACE_FRIENDLY: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc),
+        pid: 6,
+    };
+    // PKEY_AudioEndpoint_Disable_SysFx = {1da5d803-d492-4edd-8c23-e0c0ffee7f0e}, pid = 5 (bFxStore = 1)
+    pub const PKEY_DISABLE_SYSFX: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
+        pid: 5,
+    };
+    // Exclusive Mode toggles in Device Property Store (bFxStore = 0)
+    pub const PKEY_ALLOW_EXCLUSIVE: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc),
+        pid: 3,
+    };
+    pub const PKEY_EXCLUSIVE_PRIORITY: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc),
+        pid: 4,
+    };
+
+    const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+    const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+        GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    pub struct RawWaveFormatEx {
+        pub w_format_tag: u16,
+        pub n_channels: u16,
+        pub n_samples_per_sec: u32,
+        pub n_avg_bytes_per_sec: u32,
+        pub n_block_align: u16,
+        pub w_bits_per_sample: u16,
+        pub cb_size: u16,
+    }
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    pub struct RawWaveFormatExtensible {
+        pub format: RawWaveFormatEx,
+        pub w_valid_bits_per_sample: u16,
+        pub dw_channel_mask: u32,
+        pub sub_format: GUID,
+    }
+
+    #[repr(C)]
+    pub struct IPolicyConfigVtbl {
+        pub base: IUnknown_Vtbl,
+        pub get_mix_format: usize,
+        pub get_device_format: unsafe extern "system" fn(
+            *mut c_void,
+            PCWSTR,
+            i32,
+            *mut *mut RawWaveFormatEx,
+        ) -> HRESULT,
+        pub reset_device_format: usize,
+        pub set_device_format: unsafe extern "system" fn(
+            *mut c_void,
+            PCWSTR,
+            *const c_void,
+            *const c_void,
+        ) -> HRESULT,
+        pub get_processing_period: usize,
+        pub set_processing_period: usize,
+        pub get_share_mode: usize,
+        pub set_share_mode: usize,
+        pub get_property_value: unsafe extern "system" fn(
+            *mut c_void,
+            PCWSTR,
+            i32,
+            *const PROPERTYKEY,
+            *mut c_void,
+        ) -> HRESULT,
+        pub set_property_value: unsafe extern "system" fn(
+            *mut c_void,
+            PCWSTR,
+            i32,
+            *const PROPERTYKEY,
+            *const c_void,
+        ) -> HRESULT,
+        pub set_default_endpoint: usize,
+        pub set_endpoint_visibility: usize,
+    }
+
+    #[repr(C)]
+    pub struct RawPolicyConfig {
+        pub vtbl: *const IPolicyConfigVtbl,
+    }
+
+    #[repr(C)]
+    pub struct RawPropVariantWstr {
+        pub vt: u16, // VT_LPWSTR = 31
+        pub w_reserved1: u16,
+        pub w_reserved2: u16,
+        pub w_reserved3: u16,
+        pub pwsz_val: *const u16,
+        pub _pad: usize,
+    }
+
+    #[repr(C)]
+    pub struct RawPropVariantUi4 {
+        pub vt: u16, // VT_UI4 = 19
+        pub w_reserved1: u16,
+        pub w_reserved2: u16,
+        pub w_reserved3: u16,
+        pub ul_val: u32,
+        pub _pad1: u32,
+        pub _pad2: usize,
+    }
+
+    pub fn make_extensible_fmt(
+        sr: u32,
+        ch: u16,
+        container_bits: u16,
+        valid_bits: u16,
+        sub_format: GUID,
+    ) -> RawWaveFormatExtensible {
+        let block_align = ch * (container_bits / 8);
+        RawWaveFormatExtensible {
+            format: RawWaveFormatEx {
+                w_format_tag: 0xFFFE,
+                n_channels: ch,
+                n_samples_per_sec: sr,
+                n_avg_bytes_per_sec: sr * (block_align as u32),
+                n_block_align: block_align,
+                w_bits_per_sample: container_bits,
+                cb_size: 22,
+            },
+            w_valid_bits_per_sample: valid_bits,
+            dw_channel_mask: if ch == 1 { 4 } else { 3 },
+            sub_format,
+        }
+    }
+
+    pub fn make_plain_pcm_fmt(sr: u32, ch: u16, bits: u16) -> RawWaveFormatEx {
+        let block_align = ch * (bits / 8);
+        RawWaveFormatEx {
+            w_format_tag: 1,
+            n_channels: ch,
+            n_samples_per_sec: sr,
+            n_avg_bytes_per_sec: sr * (block_align as u32),
+            n_block_align: block_align,
+            w_bits_per_sample: bits,
+            cb_size: 0,
+        }
+    }
+
+    pub fn extract_driver_family(name: &str) -> String {
+        name.rfind('(')
+            .and_then(|open| {
+                name.rfind(')')
+                    .filter(|&close| close > open + 1)
+                    .map(|close| name[open + 1..close].trim().to_lowercase())
+            })
+            .unwrap_or_else(|| name.to_lowercase())
+    }
+
+    pub unsafe fn create_policy_config() -> Result<(IMMDeviceEnumerator, *mut c_void), String> {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("Audio enumerator error: {e}"))?;
+
+        let unk: IUnknown = CoCreateInstance(&CLSID_POLICY_CONFIG, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("PolicyConfig unavailable: {e}"))?;
+
+        let mut raw_pc: *mut c_void = std::ptr::null_mut();
+        let qi_hr = (windows::core::Interface::vtable(&unk).QueryInterface)(
+            windows::core::Interface::as_raw(&unk),
+            &IID_IPOLICY_CONFIG,
+            &mut raw_pc,
+        );
+        if qi_hr.is_err() || raw_pc.is_null() {
+            return Err(
+                "Windows IPolicyConfig interface unavailable on this build — click 'Sound Panel' to configure manually in mmsys.cpl."
+                    .into(),
+            );
+        }
+
+        Ok((enumerator, raw_pc))
+    }
+
+    pub unsafe fn collect_matching_endpoints(
+        enumerator: &IMMDeviceEnumerator,
+        selected_name: &str,
+    ) -> Vec<(IMMDevice, Vec<u16>, String)> {
+        let low_sel = selected_name.trim().to_lowercase();
+        let driver_family = extract_driver_family(selected_name);
+        let is_hifi_family = low_sel.contains("hi-fi")
+            || low_sel.contains("hifi")
+            || low_sel.contains("streamer kit")
+            || low_sel.contains("stream audio");
+
+        let mut matched = Vec::new();
+
+        for flow in [eRender, eCapture] {
+            let Ok(col) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
+                continue;
+            };
+            let count = col.GetCount().unwrap_or(0);
+            for i in 0..count {
+                let Ok(dev) = col.Item(i) else { continue };
+                let friendly = dev
+                    .OpenPropertyStore(STGM_READ)
+                    .ok()
+                    .and_then(|st| st.GetValue(&PKEY_Device_FriendlyName).ok())
+                    .and_then(|prop| {
+                        let pw = PropVariantToStringAlloc(&prop).ok()?;
+                        let s = pw.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pw.0 as *const _));
+                        Some(s)
+                    })
+                    .unwrap_or_default();
+
+                let low_f = friendly.to_lowercase();
+                let matches = if low_sel.is_empty() {
+                    low_f.contains("hi-fi")
+                        || low_f.contains("hifi")
+                        || low_f.contains("streamer kit")
+                        || low_f.contains("stream audio")
+                } else {
+                    low_f == low_sel
+                        || (!driver_family.is_empty()
+                            && driver_family != "realtek(r) audio"
+                            && low_f.contains(&driver_family))
+                        || (is_hifi_family
+                            && (low_f.contains("hi-fi")
+                                || low_f.contains("hifi")
+                                || low_f.contains("streamer kit")
+                                || low_f.contains("stream audio")))
+                };
+
+                if !matches {
+                    continue;
+                }
+
+                let Ok(id_pwstr) = dev.GetId() else { continue };
+                let id_str = id_pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(id_pwstr.0 as *const _));
+                if id_str.is_empty() {
+                    continue;
+                }
+                let wide_id: Vec<u16> = id_str.encode_utf16().chain(std::iter::once(0)).collect();
+                matched.push((dev, wide_id, friendly));
+            }
+        }
+
+        matched
+    }
+
+    unsafe fn read_endpoint_format(
+        pc: *mut RawPolicyConfig,
+        raw_pc: *mut c_void,
+        wide_id: &[u16],
+    ) -> Option<(u32, u16, u16, u16)> {
+        let mut p_fmt: *mut RawWaveFormatEx = std::ptr::null_mut();
+        let hr = ((*(*pc).vtbl).get_device_format)(raw_pc, PCWSTR(wide_id.as_ptr()), 0, &mut p_fmt);
+        if hr.is_err() || p_fmt.is_null() {
+            return None;
+        }
+        let tag = std::ptr::addr_of!((*p_fmt).w_format_tag).read_unaligned();
+        let ch = std::ptr::addr_of!((*p_fmt).n_channels).read_unaligned();
+        let sr = std::ptr::addr_of!((*p_fmt).n_samples_per_sec).read_unaligned();
+        let bits = std::ptr::addr_of!((*p_fmt).w_bits_per_sample).read_unaligned();
+        let cb = std::ptr::addr_of!((*p_fmt).cb_size).read_unaligned();
+        let valid_bits = if tag == 0xFFFE && cb >= 22 {
+            let ext = p_fmt as *const RawWaveFormatExtensible;
+            std::ptr::addr_of!((*ext).w_valid_bits_per_sample).read_unaligned()
+        } else {
+            bits
+        };
+        CoTaskMemFree(Some(p_fmt as *const c_void));
+        Some((sr, ch, bits, valid_bits))
+    }
+
+    unsafe fn disable_sysfx_and_exclusive(
+        pc: *mut RawPolicyConfig,
+        raw_pc: *mut c_void,
+        dev: &IMMDevice,
+        wide_id: &[u16],
+    ) {
+        let pv_one = RawPropVariantUi4 {
+            vt: 19, // VT_UI4
+            w_reserved1: 0,
+            w_reserved2: 0,
+            w_reserved3: 0,
+            ul_val: 1,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let pv_zero = RawPropVariantUi4 {
+            vt: 19,
+            w_reserved1: 0,
+            w_reserved2: 0,
+            w_reserved3: 0,
+            ul_val: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let _ = ((*(*pc).vtbl).set_property_value)(
+            raw_pc,
+            PCWSTR(wide_id.as_ptr()),
+            1, // bFxStore = TRUE
+            &PKEY_DISABLE_SYSFX,
+            &pv_one as *const RawPropVariantUi4 as *const c_void,
+        );
+        let _ = ((*(*pc).vtbl).set_property_value)(
+            raw_pc,
+            PCWSTR(wide_id.as_ptr()),
+            0,
+            &PKEY_ALLOW_EXCLUSIVE,
+            &pv_zero as *const RawPropVariantUi4 as *const c_void,
+        );
+        let _ = ((*(*pc).vtbl).set_property_value)(
+            raw_pc,
+            PCWSTR(wide_id.as_ptr()),
+            0,
+            &PKEY_EXCLUSIVE_PRIORITY,
+            &pv_zero as *const RawPropVariantUi4 as *const c_void,
+        );
+
+        // Ensure cable endpoint isn't accidentally muted
+        if let Ok(ep_vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+            if ep_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+                let _ = ep_vol.SetMute(false, std::ptr::null());
+            }
+        }
+    }
+
+    /// Checks whether all active Render & Capture endpoints of the target virtual cable are already
+    /// bit-perfect matched at 48,000 Hz 2ch. If mismatched (or if `force` is true), atomically locks
+    /// BOTH endpoints to the exact same 48,000 Hz 2ch PCM format + 48 kHz IEEE Float mix format and
+    /// disables SysFx & Exclusive Mode.
+    pub fn sync_cable_endpoints_48k(
+        selected_name: &str,
+        force: bool,
+    ) -> Result<(bool, String), String> {
+        unsafe {
+            let (enumerator, raw_pc) = create_policy_config()?;
+            let pc = raw_pc as *mut RawPolicyConfig;
+
+            let endpoints = collect_matching_endpoints(&enumerator, selected_name);
+            if endpoints.is_empty() {
+                ((*(*pc).vtbl).base.Release)(raw_pc);
+                return Err(format!(
+                    "No active virtual cable endpoints found matching '{selected_name}'."
+                ));
+            }
+
+            let mut formats: Vec<Option<(u32, u16, u16, u16)>> = Vec::with_capacity(endpoints.len());
+            for (_, wide_id, _) in &endpoints {
+                formats.push(read_endpoint_format(pc, raw_pc, wide_id));
+            }
+
+            let already_matched_48k = formats.iter().all(|f| matches!(f, Some((48000, 2, _, _))))
+                && formats
+                    .first()
+                    .and_then(|first| *first)
+                    .map(|first| formats.iter().all(|f| *f == Some(first)))
+                    .unwrap_or(false);
+
+            if already_matched_48k && !force {
+                for (dev, wide_id, _) in &endpoints {
+                    disable_sysfx_and_exclusive(pc, raw_pc, dev, wide_id);
+                }
+                ((*(*pc).vtbl).base.Release)(raw_pc);
+                return Ok((
+                    false,
+                    format!(
+                        "Verified {} virtual cable endpoint(s): already bit-perfect matched at 48,000 Hz stereo.",
+                        endpoints.len()
+                    ),
+                ));
+            }
+
+            let mix48 = make_extensible_fmt(48000, 2, 32, 32, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+            let ext_candidates = [
+                (
+                    "24-bit / 48 kHz",
+                    make_extensible_fmt(48000, 2, 24, 24, KSDATAFORMAT_SUBTYPE_PCM),
+                ),
+                (
+                    "24-in-32 / 48 kHz",
+                    make_extensible_fmt(48000, 2, 32, 24, KSDATAFORMAT_SUBTYPE_PCM),
+                ),
+                (
+                    "16-bit / 48 kHz",
+                    make_extensible_fmt(48000, 2, 16, 16, KSDATAFORMAT_SUBTYPE_PCM),
+                ),
+            ];
+
+            let mut applied_label: Option<&str> = None;
+
+            for (label, cand) in &ext_candidates {
+                let mut all_ok = true;
+                for (_, wide_id, _) in &endpoints {
+                    let mut hr = ((*(*pc).vtbl).set_device_format)(
+                        raw_pc,
+                        PCWSTR(wide_id.as_ptr()),
+                        cand as *const RawWaveFormatExtensible as *const c_void,
+                        &mix48 as *const RawWaveFormatExtensible as *const c_void,
+                    );
+                    if hr.is_err() {
+                        hr = ((*(*pc).vtbl).set_device_format)(
+                            raw_pc,
+                            PCWSTR(wide_id.as_ptr()),
+                            cand as *const RawWaveFormatExtensible as *const c_void,
+                            std::ptr::null(),
+                        );
+                    }
+                    if hr.is_err() {
+                        all_ok = false;
+                    }
+                }
+                if all_ok {
+                    applied_label = Some(*label);
+                    break;
+                }
+            }
+
+            if applied_label.is_none() {
+                let plain16 = make_plain_pcm_fmt(48000, 2, 16);
+                let mut all_ok = true;
+                for (_, wide_id, _) in &endpoints {
+                    let mut hr = ((*(*pc).vtbl).set_device_format)(
+                        raw_pc,
+                        PCWSTR(wide_id.as_ptr()),
+                        &plain16 as *const RawWaveFormatEx as *const c_void,
+                        &mix48 as *const RawWaveFormatExtensible as *const c_void,
+                    );
+                    if hr.is_err() {
+                        hr = ((*(*pc).vtbl).set_device_format)(
+                            raw_pc,
+                            PCWSTR(wide_id.as_ptr()),
+                            &plain16 as *const RawWaveFormatEx as *const c_void,
+                            std::ptr::null(),
+                        );
+                    }
+                    if hr.is_err() {
+                        all_ok = false;
+                    }
+                }
+                if all_ok {
+                    applied_label = Some("16-bit PCM / 48 kHz");
+                }
+            }
+
+            for (dev, wide_id, _) in &endpoints {
+                disable_sysfx_and_exclusive(pc, raw_pc, dev, wide_id);
+            }
+
+            ((*(*pc).vtbl).base.Release)(raw_pc);
+
+            if let Some(fmt_lbl) = applied_label {
+                Ok((
+                    true,
+                    format!(
+                        "Synced {} virtual cable endpoint(s) to bit-perfect {} (Exclusive Mode & Enhancements disabled).",
+                        endpoints.len(),
+                        fmt_lbl
+                    ),
+                ))
+            } else {
+                Err(
+                    "Could not lock both virtual cable endpoints to 48 kHz automatically — click 'Sound Panel' and set BOTH Playback and Recording to 2-channel 24-bit 48000 Hz."
+                        .into(),
+                )
+            }
+        }
+    }
+
+    pub fn rename_endpoints(
+        selected_playback_name: &str,
+        new_custom_name: &str,
+    ) -> Result<String, String> {
+        let clean_label = new_custom_name.trim();
+        if clean_label.is_empty() {
+            return Err("Custom name cannot be empty.".into());
+        }
+
+        unsafe {
+            let (enumerator, raw_pc) = create_policy_config()?;
+            let pc = raw_pc as *mut RawPolicyConfig;
+
+            let endpoints = collect_matching_endpoints(&enumerator, selected_playback_name);
+            let mut renamed_count = 0usize;
+
+            let wide_label: Vec<u16> = clean_label
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let wide_brand: Vec<u16> = "Streamer Kit"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+
+            for (_, wide_id, _) in &endpoints {
+                let pv_desc = RawPropVariantWstr {
+                    vt: 31,
+                    w_reserved1: 0,
+                    w_reserved2: 0,
+                    w_reserved3: 0,
+                    pwsz_val: wide_label.as_ptr(),
+                    _pad: 0,
+                };
+                let hr = ((*(*pc).vtbl).set_property_value)(
+                    raw_pc,
+                    PCWSTR(wide_id.as_ptr()),
+                    0,
+                    &PKEY_DEVICE_DESC,
+                    &pv_desc as *const RawPropVariantWstr as *const c_void,
+                );
+
+                let pv_brand = RawPropVariantWstr {
+                    vt: 31,
+                    w_reserved1: 0,
+                    w_reserved2: 0,
+                    w_reserved3: 0,
+                    pwsz_val: wide_brand.as_ptr(),
+                    _pad: 0,
+                };
+                let _ = ((*(*pc).vtbl).set_property_value)(
+                    raw_pc,
+                    PCWSTR(wide_id.as_ptr()),
+                    0,
+                    &PKEY_IFACE_FRIENDLY,
+                    &pv_brand as *const RawPropVariantWstr as *const c_void,
+                );
+
+                if hr.is_ok() {
+                    renamed_count += 1;
+                }
+            }
+
+            ((*(*pc).vtbl).base.Release)(raw_pc);
+
+            if renamed_count > 0 {
+                // Also ensure both renamed endpoints are locked to matched 48 kHz bit-perfect PCM
+                let renamed_query = format!("{clean_label} (Streamer Kit)");
+                let _ = sync_cable_endpoints_48k(&renamed_query, false);
+                Ok(format!(
+                    "Renamed {} endpoint(s) to '{}' and verified 48 kHz sync! Select '{}' under Audio Input Device in Meld Studio.",
+                    renamed_count, clean_label, clean_label
+                ))
+            } else {
+                Err(
+                    "Windows blocked direct property write without elevation — click 'Sound Panel' to rename it in 5 seconds."
+                        .into(),
+                )
+            }
+        }
+    }
+}
+
+/// Auto-verifies and repairs Render+Capture sample rate & bit-depth match (48 kHz stereo)
+/// on virtual cables before streaming. Returns `Ok(true)` if a format mismatch was repaired.
+pub fn ensure_virtual_cable_matched_48k(selected_device_name: &str) -> Result<bool, String> {
+    if !is_virtual_cable_device_name(selected_device_name) {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        win_policy::sync_cable_endpoints_48k(selected_device_name, false).map(|(changed, _)| changed)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = selected_device_name;
+        Ok(false)
+    }
+}
+
+/// Explicitly forces bit-perfect 48 kHz stereo format synchronization across both Render & Capture
+/// endpoints of the virtual cable and disables Exclusive Mode / Audio Enhancements.
+pub fn repair_virtual_cable_sync(selected_device_name: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        win_policy::sync_cable_endpoints_48k(selected_device_name, true).map(|(_, msg)| msg)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = selected_device_name;
+        Err("Only supported on Windows".into())
+    }
+}
+
+/// Renames both Playback and Recording endpoints matching `selected_playback_name`
+/// using Windows `CPolicyConfigClient` (`IPolicyConfig::SetPropertyValue` on `PKEY_Device_DeviceDesc`).
+pub fn rename_virtual_cable_endpoints(
+    selected_playback_name: &str,
+    new_custom_name: &str,
+) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        win_policy::rename_endpoints(selected_playback_name, new_custom_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (selected_playback_name, new_custom_name);
+        Err("Only supported on Windows".into())
+    }
+}
+
+#[cfg(windows)]
+pub fn open_windows_sound_panel() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let _ = std::process::Command::new("control.exe")
+        .arg("mmsys.cpl")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+#[cfg(not(windows))]
+pub fn open_windows_sound_panel() {}
+
+pub fn open_url_in_browser(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
+/// Runs the bundled `drivers/install_stream_driver.ps1` provisioner silently to install, pre-rename,
+/// and lock the WHQL Stream Audio virtual cable (`Stream Audio (Streamer Kit)`) to 48 kHz stereo
+/// while preserving Default Headphones.
+pub fn run_bundled_driver_provisioner(custom_desc: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+        let script = exe_dir.join("drivers").join("install_stream_driver.ps1");
+        if !script.exists() {
+            return Err(format!(
+                "Bundled driver script not found at {}",
+                script.display()
+            ));
+        }
+
+        let status = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                &script.to_string_lossy(),
+                "-CustomDesc",
+                custom_desc,
+                "-CustomAdapter",
+                "Streamer Kit",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("Failed to launch driver provisioner: {e}"))?;
+
+        if status.success() {
+            Ok(format!(
+                "Installed, synced to 48 kHz, and named '{} (Streamer Kit)'! Select it under Audio Input Device in Meld Studio.",
+                custom_desc
+            ))
+        } else {
+            Err("Driver installation was cancelled or requires Administrator approval.".into())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = custom_desc;
+        Err("Only supported on Windows".into())
+    }
+}

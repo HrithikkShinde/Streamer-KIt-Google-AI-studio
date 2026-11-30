@@ -1,0 +1,1194 @@
+import React, { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Headphones,
+  Radio,
+  Gamepad2,
+  MessageCircle,
+  Music2,
+  Globe,
+  Plus,
+  X,
+  VolumeX,
+  RefreshCw,
+  Copy,
+  Check,
+  ShieldAlert,
+  Sliders,
+  Cable,
+  Disc3,
+  Mic,
+  ExternalLink,
+  Tag,
+  Search,
+  Wrench,
+} from "lucide-react";
+import type {
+  AvailableAppInfo,
+  RouterMeterSnapshot,
+  RouterState,
+  StripConfig,
+} from "../types";
+
+const STRIP_META: Record<
+  string,
+  {
+    shortTitle: string;
+    icon: typeof Gamepad2;
+    accent: string;
+  }
+> = {
+  game: {
+    shortTitle: "Game",
+    icon: Gamepad2,
+    accent: "#38bdf8",
+  },
+  voice: {
+    shortTitle: "Voice Chat",
+    icon: MessageCircle,
+    accent: "#818cf8",
+  },
+  music: {
+    shortTitle: "Music",
+    icon: Music2,
+    accent: "#34d399",
+  },
+  browser: {
+    shortTitle: "Browser",
+    icon: Globe,
+    accent: "#fb923c",
+  },
+};
+
+function dbToPercent(db: number): number {
+  const clamped = Math.max(-58, Math.min(0, db));
+  return ((clamped + 58) / 58) * 100;
+}
+
+/** 18-segment vertical micro-LED VU meter running between the two precision faders */
+function SegmentedLedMeter({ pct }: { pct: number }) {
+  const segments = 18;
+  return (
+    <div className="flex flex-col-reverse justify-between h-[184px] py-1 px-0.5 select-none">
+      {Array.from({ length: segments }).map((_, idx) => {
+        const threshold = ((idx + 1) / segments) * 100;
+        const lit = pct >= threshold - 2;
+        const color =
+          idx >= 15
+            ? lit
+              ? "bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.7)]"
+              : "bg-white/[0.05]"
+            : idx >= 11
+            ? lit
+              ? "bg-cyan-400 shadow-[0_0_5px_rgba(34,211,238,0.6)]"
+              : "bg-white/[0.05]"
+            : lit
+            ? "bg-emerald-400 shadow-[0_0_5px_rgba(52,211,153,0.55)]"
+            : "bg-white/[0.05]";
+        return (
+          <div
+            key={idx}
+            className={`w-1.5 h-[5px] rounded-[1.5px] transition-colors duration-75 ${color}`}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+/** Sleek studio hardware rail fader with machined cap, pointer capture, and scroll-wheel fine tune */
+function StudioPrecisionFader({
+  label,
+  kind,
+  value,
+  muted,
+  onChange,
+  onToggleMute,
+}: {
+  label: string;
+  kind: "monitor" | "stream";
+  value: number;
+  muted: boolean;
+  onChange: (next: number) => void;
+  onToggleMute: () => void;
+}) {
+  const railRef = useRef<HTMLDivElement>(null);
+  const [dragging, setDragging] = useState(false);
+
+  const updateFromClientY = (clientY: number) => {
+    const el = railRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const pad = 8;
+    const usable = Math.max(1, rect.height - pad * 2);
+    const ratio = 1 - (clientY - (rect.top + pad)) / usable;
+    onChange(Math.max(0, Math.min(1, ratio)));
+  };
+
+  const handleWheel = (e: React.WheelEvent) => {
+    e.preventDefault();
+    const step = e.deltaY < 0 ? 0.02 : -0.02;
+    onChange(Math.max(0, Math.min(1, value + step)));
+  };
+
+  const pct = muted ? 0 : Math.round(value * 100);
+  const isMon = kind === "monitor";
+  const Icon = isMon ? Headphones : Radio;
+
+  return (
+    <div className="flex flex-col items-center gap-2 select-none">
+      <div
+        className={`text-[11px] font-mono font-semibold tracking-tight h-4 leading-4 ${
+          muted
+            ? "text-rose-400"
+            : isMon
+            ? "text-emerald-300"
+            : "text-indigo-300"
+        }`}
+      >
+        {muted ? "MUTE" : `${pct}%`}
+      </div>
+
+      <div
+        ref={railRef}
+        onWheel={handleWheel}
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          setDragging(true);
+          updateFromClientY(e.clientY);
+        }}
+        onPointerMove={(e) => {
+          if (dragging) updateFromClientY(e.clientY);
+        }}
+        onPointerUp={() => setDragging(false)}
+        onPointerCancel={() => setDragging(false)}
+        className="relative w-10 h-[184px] flex items-center justify-center cursor-ns-resize group"
+      >
+        <div className="absolute inset-y-2 left-0.5 flex flex-col justify-between pointer-events-none">
+          {[0, 1, 2, 3, 4].map((t) => (
+            <div key={t} className="w-1.5 h-[1px] bg-white/15" />
+          ))}
+        </div>
+        <div className="absolute inset-y-2 right-0.5 flex flex-col justify-between pointer-events-none">
+          {[0, 1, 2, 3, 4].map((t) => (
+            <div key={t} className="w-1.5 h-[1px] bg-white/15" />
+          ))}
+        </div>
+
+        <div className="relative w-[6px] h-[168px] rounded-full bg-[#080a0f] border border-white/[0.08] shadow-inner overflow-hidden">
+          <div
+            className={`absolute bottom-0 inset-x-0 rounded-full transition-[height] duration-75 ${
+              muted
+                ? "bg-zinc-600/30"
+                : isMon
+                ? "bg-gradient-to-t from-emerald-600 to-emerald-400"
+                : "bg-gradient-to-t from-indigo-600 to-[#7c8cff]"
+            }`}
+            style={{ height: `${pct}%` }}
+          />
+        </div>
+
+        <div
+          className={`absolute w-7 h-[15px] rounded-[4px] border transition-[bottom] duration-75 pointer-events-none flex items-center justify-center shadow-[0_3px_8px_rgba(0,0,0,0.65)] ${
+            muted
+              ? "bg-[#222631] border-rose-500/40"
+              : "bg-gradient-to-b from-[#343b4c] to-[#1e2330] border-white/25 group-hover:border-white/45"
+          }`}
+          style={{
+            bottom: `calc(8px + ${(pct / 100) * 168}px - 7.5px)`,
+          }}
+        >
+          <div
+            className={`w-4 h-[2px] rounded-full ${
+              muted
+                ? "bg-rose-400"
+                : isMon
+                ? "bg-emerald-400 shadow-[0_0_6px_#34d399]"
+                : "bg-indigo-400 shadow-[0_0_6px_#818cf8]"
+            }`}
+          />
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={onToggleMute}
+        className={`w-9 h-8 rounded-lg border flex items-center justify-center transition ${
+          muted
+            ? "bg-rose-500/20 border-rose-500/45 text-rose-400 shadow-[0_0_10px_rgba(244,63,94,0.18)]"
+            : isMon
+            ? "bg-[#161b26] hover:bg-emerald-500/15 border-white/10 text-emerald-400"
+            : "bg-[#161b26] hover:bg-indigo-500/15 border-white/10 text-indigo-400"
+        }`}
+        title={
+          isMon
+            ? muted
+              ? "Unmute in Headphones"
+              : "Mute in Headphones (Stream still hears)"
+            : muted
+            ? "Unmute on Stream"
+            : "Mute on Stream (You still hear)"
+        }
+      >
+        {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Icon className="w-3.5 h-3.5" />}
+      </button>
+
+      <span className="text-[9px] font-bold uppercase tracking-widest text-zinc-500">
+        {label}
+      </span>
+    </div>
+  );
+}
+
+export default function RouterPanel() {
+  const [state, setState] = useState<RouterState | null>(null);
+  const [meters, setMeters] = useState<RouterMeterSnapshot>({
+    strip_db: {},
+    stream_master_db: -90,
+    vod_master_db: -90,
+    ducking_active: false,
+    obs_live_clients: 0,
+    obs_vod_clients: 0,
+    active_app_taps: 0,
+    stream_cable_active: false,
+  });
+  const [openPickerStrip, setOpenPickerStrip] = useState<string | null>(null);
+  const [pickerSearch, setPickerSearch] = useState("");
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [setupMode, setSetupMode] = useState<"cable" | "browser" | "obs">("cable");
+  const [customLabelInput, setCustomLabelInput] = useState("Stream Audio");
+  const [provisioningDriver, setProvisioningDriver] = useState(false);
+  const [syncingCable, setSyncingCable] = useState(false);
+  const [renameFeedback, setRenameFeedback] = useState<{
+    ok: boolean;
+    msg: string;
+  } | null>(null);
+  const [audioUrls, setAudioUrls] = useState<[string, string, string]>([
+    "http://127.0.0.1:17890/overlay/stream-audio",
+    "http://127.0.0.1:17890/overlay/vod-audio",
+    "http://127.0.0.1:17890/overlay/music-audio",
+  ]);
+  const [obsPort, setObsPort] = useState(4455);
+  const [obsPassword, setObsPassword] = useState("");
+  const [obsBusy, setObsBusy] = useState(false);
+  const [obsBanner, setObsBanner] = useState<{ ok: boolean; msg: string } | null>(
+    null
+  );
+  const [copied, setCopied] = useState<string | null>(null);
+
+  const refreshRouter = async () => {
+    const st = await invoke<RouterState>("refresh_audio_router");
+    setState(st);
+    setObsPort(st.obs_ws_port || 4455);
+    if (st.custom_cable_label) {
+      setCustomLabelInput(st.custom_cable_label);
+    }
+  };
+
+  useEffect(() => {
+    refreshRouter().catch(() => {});
+    invoke<[string, string, string]>("get_router_audio_urls")
+      .then(setAudioUrls)
+      .catch(() => {});
+
+    const meterTimer = setInterval(() => {
+      invoke<RouterMeterSnapshot>("get_router_meters")
+        .then(setMeters)
+        .catch(() => {});
+    }, 65);
+
+    const sessionTimer = setInterval(() => {
+      invoke<RouterState>("refresh_audio_router")
+        .then(setState)
+        .catch(() => {});
+    }, 2500);
+
+    return () => {
+      clearInterval(meterTimer);
+      clearInterval(sessionTimer);
+    };
+  }, []);
+
+  const pushStrip = async (nextStrip: StripConfig) => {
+    if (!state) return;
+    setState({
+      ...state,
+      strips: state.strips.map((s) => (s.id === nextStrip.id ? nextStrip : s)),
+    });
+    const saved = await invoke<RouterState>("update_router_strip", {
+      strip: nextStrip,
+    });
+    setState(saved);
+  };
+
+  const assignApp = async (appKey: string, stripId: string | null) => {
+    const saved = await invoke<RouterState>("assign_router_app", {
+      appKey,
+      stripId,
+    });
+    setState(saved);
+    setOpenPickerStrip(null);
+  };
+
+  const pushMaster = async (patch: Partial<RouterState>) => {
+    if (!state) return;
+    const merged = { ...state, ...patch };
+    setState(merged);
+    const saved = await invoke<RouterState>("update_router_master", {
+      monitorMasterVolume: merged.monitor_master_volume,
+      streamMasterVolume: merged.stream_master_volume,
+      monitorMasterMuted: merged.monitor_master_muted,
+      streamPrivacyShield: merged.stream_privacy_shield,
+      previewStreamInHeadphones: merged.preview_stream_in_headphones,
+      autoDuckEnabled: merged.auto_duck_enabled,
+    });
+    setState(saved);
+  };
+
+  const handleSelectStreamCable = async (devName: string) => {
+    const saved = await invoke<RouterState>("set_router_stream_cable", {
+      deviceName: devName,
+      customLabel: customLabelInput.trim() || "Stream Mix",
+    });
+    setState(saved);
+  };
+
+  const handleInstallBundledDriver = async () => {
+    setProvisioningDriver(true);
+    setRenameFeedback(null);
+    try {
+      const saved = await invoke<RouterState>("install_bundled_stream_driver", {
+        customName: customLabelInput.trim() || "Stream Audio",
+      });
+      setState(saved);
+      setRenameFeedback({
+        ok: true,
+        msg: `Pre-installed and named '${customLabelInput.trim() || "Stream Audio"} (Streamer Kit)'! Select it under Audio Input Device in Meld Studio.`,
+      });
+    } catch (e) {
+      setRenameFeedback({ ok: false, msg: String(e) });
+    } finally {
+      setProvisioningDriver(false);
+    }
+  };
+
+  const handleRepairCableSync = async () => {
+    setSyncingCable(true);
+    setRenameFeedback(null);
+    try {
+      const msg = await invoke<string>("repair_virtual_cable_audio", {
+        deviceName: state?.stream_output_device || null,
+      });
+      setRenameFeedback({ ok: true, msg });
+      await refreshRouter();
+    } catch (e) {
+      setRenameFeedback({ ok: false, msg: String(e) });
+    } finally {
+      setSyncingCable(false);
+    }
+  };
+
+  const handleRenameCableInWindows = async () => {
+    if (!state) return;
+    setRenameFeedback(null);
+    const targetDev = state.stream_output_device;
+    if (!targetDev) {
+      setRenameFeedback({
+        ok: false,
+        msg: "Select your Stream Cable in the dropdown first (install free Hi-Fi Cable if you haven't yet).",
+      });
+      return;
+    }
+    try {
+      const msg = await invoke<string>("rename_stream_cable_windows", {
+        selectedDeviceName: targetDev,
+        newCustomName: customLabelInput.trim() || "Stream Mix",
+      });
+      setRenameFeedback({ ok: true, msg });
+      await refreshRouter();
+    } catch (e) {
+      setRenameFeedback({ ok: false, msg: String(e) });
+    }
+  };
+
+  const handleAutoSetupObs = async () => {
+    setObsBusy(true);
+    setObsBanner(null);
+    try {
+      const msg = await invoke<string>("auto_setup_obs_audio", {
+        obsPort,
+        password: obsPassword.trim() ? obsPassword.trim() : null,
+      });
+      setObsBanner({ ok: true, msg });
+    } catch (e) {
+      setObsBanner({ ok: false, msg: String(e) });
+    } finally {
+      setObsBusy(false);
+    }
+  };
+
+  const copyUrl = (key: string, val: string) => {
+    navigator.clipboard.writeText(val);
+    setCopied(key);
+    setTimeout(() => setCopied(null), 1400);
+  };
+
+  if (!state) {
+    return <div className="p-6 text-sm text-zinc-400">Loading Mixer Console...</div>;
+  }
+
+  const dedupMap = new Map<string, AvailableAppInfo>();
+  for (const app of state.available_apps) {
+    const existing = dedupMap.get(app.app_key);
+    if (!existing) {
+      dedupMap.set(app.app_key, { ...app });
+    } else if (app.has_audio_session && !existing.has_audio_session) {
+      dedupMap.set(app.app_key, { ...app, has_audio_session: true });
+    }
+  }
+  const uniqueAvailableApps: AvailableAppInfo[] = Array.from(
+    dedupMap.values()
+  ).sort((a, b) => {
+    const aAudio = a.has_audio_session ? 1 : 0;
+    const bAudio = b.has_audio_session ? 1 : 0;
+    if (bAudio !== aAudio) return bAudio - aAudio;
+    return a.display_name.localeCompare(b.display_name);
+  });
+
+  const cableLive = meters.stream_cable_active || state.stream_cable_active;
+  const browserLive = meters.obs_live_clients > 0 || meters.obs_vod_clients > 0;
+  const streamActive = cableLive || browserLive;
+  const routedCount = uniqueAvailableApps.filter((a) => a.assigned_strip).length;
+
+  const hasPreinstalledStreamCable = state.cable_options.some(
+    (o) => o.is_recommended_cable && !o.is_mic_cable && !o.is_headset
+  );
+
+  return (
+    <div className="max-w-[1120px] mx-auto space-y-4 text-zinc-100 select-none pb-6">
+      {!hasPreinstalledStreamCable && (
+        <div className="bg-indigo-500/15 border border-indigo-400/35 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div>
+            <span className="font-bold text-indigo-200">
+              1-Time Bundled Driver Setup:
+            </span>{" "}
+            <span className="text-zinc-300">
+              Click once to silently install &amp; pre-name the bundled{" "}
+              <strong>Stream Audio (Streamer Kit)</strong> virtual cable (keeps your Realtek headset untouched).
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={provisioningDriver}
+            onClick={handleInstallBundledDriver}
+            className="px-3.5 py-1.5 rounded-lg bg-[#5b6ef5] hover:bg-[#4b5ee6] font-bold text-white"
+          >
+            {provisioningDriver
+              ? "Installing Stream Audio Driver..."
+              : "Install Stream Audio Driver"}
+          </button>
+        </div>
+      )}
+      {/* TOP CONSOLE HEADER BAR */}
+      <div className="bg-[#131720] border border-white/[0.08] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-lg">
+        <div className="flex items-center gap-3 flex-wrap">
+          <div className="flex items-center gap-2">
+            <span className="text-sm font-extrabold tracking-wide text-white">
+              AUDIO ROUTER
+            </span>
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                streamActive
+                  ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                  : "bg-amber-500/10 border-amber-500/30 text-amber-300"
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  streamActive ? "bg-emerald-400 animate-pulse" : "bg-amber-400"
+                }`}
+              />
+              {cableLive
+                ? `Routing → ${state.custom_cable_label || "Stream Mix"}`
+                : browserLive
+                ? "Browser Stream Active"
+                : "Select Stream Cable"}
+            </span>
+          </div>
+
+          {/* Direct Stream Output Cable Dropdown */}
+          <div className="flex items-center gap-1.5 bg-[#0c0f16] border border-white/10 rounded-lg px-2.5 py-1">
+            <Cable className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
+            <span className="text-[11px] text-zinc-400">Stream Out:</span>
+            <select
+              value={state.stream_output_device}
+              onChange={(e) => handleSelectStreamCable(e.target.value)}
+              className="bg-transparent text-xs font-semibold text-zinc-100 outline-none max-w-[230px] truncate"
+            >
+              <option value="" className="bg-[#131720] text-zinc-300">
+                None (Browser Link Only)
+              </option>
+              {state.cable_options.map((opt) => (
+                <option
+                  key={opt.cpal_name}
+                  value={opt.cpal_name}
+                  disabled={opt.is_headset || opt.is_mic_cable}
+                  className="bg-[#131720] text-zinc-100 disabled:text-zinc-600"
+                >
+                  {opt.display_label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* Clean Action Controls */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              pushMaster({
+                preview_stream_in_headphones: !state.preview_stream_in_headphones,
+              })
+            }
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
+              state.preview_stream_in_headphones
+                ? "bg-cyan-500/20 border-cyan-400/60 text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.18)]"
+                : "bg-[#1a1f2c] hover:bg-[#22293a] border-white/10 text-zinc-300"
+            }`}
+            title="Temporarily listen to the exact Stream Mix in your headphones"
+          >
+            <Headphones className="w-3.5 h-3.5 text-cyan-400" />
+            {state.preview_stream_in_headphones ? "Auditioning" : "Hear Stream"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              pushMaster({ stream_privacy_shield: !state.stream_privacy_shield })
+            }
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
+              state.stream_privacy_shield
+                ? "bg-rose-600 border-rose-400 text-white shadow-[0_0_14px_rgba(225,29,72,0.35)]"
+                : "bg-[#1a1f2c] hover:bg-[#22293a] border-white/10 text-zinc-300"
+            }`}
+            title="Mute all desktop audio to Stream immediately"
+          >
+            <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
+            {state.stream_privacy_shield ? "Stream Muted" : "Privacy Mute"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setConnectOpen((v) => !v)}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+              connectOpen
+                ? "bg-indigo-500 text-white"
+                : "bg-[#5b6ef5] hover:bg-[#4c5fe8] text-white"
+            }`}
+          >
+            <Tag className="w-3.5 h-3.5" />
+            Cable Setup &amp; Rename
+          </button>
+        </div>
+      </div>
+
+      {/* STREAM CABLE SETUP & CUSTOM RENAMER DRAWER */}
+      {connectOpen && (
+        <div className="bg-[#131720] border border-indigo-500/30 rounded-xl p-4 space-y-3.5 text-xs shadow-xl">
+          <div className="flex items-center justify-between border-b border-white/[0.07] pb-2.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setSetupMode("cable")}
+                className={`px-3 py-1 rounded-lg font-bold transition ${
+                  setupMode === "cable"
+                    ? "bg-[#5b6ef5] text-white"
+                    : "bg-white/[0.04] text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                Dedicated Stream Cable + Custom Name (Recommended)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSetupMode("browser")}
+                className={`px-3 py-1 rounded-lg font-bold transition ${
+                  setupMode === "browser"
+                    ? "bg-[#5b6ef5] text-white"
+                    : "bg-white/[0.04] text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                Browser Link (Zero-Install Alternative)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSetupMode("obs")}
+                className={`px-3 py-1 rounded-lg font-bold transition ${
+                  setupMode === "obs"
+                    ? "bg-[#5b6ef5] text-white"
+                    : "bg-white/[0.04] text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                OBS Studio
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setConnectOpen(false)}
+              className="text-zinc-400 hover:text-white p-1"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {setupMode === "cable" && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              {/* Step 1: Bundled Pre-Configured Stream Audio Driver */}
+              <div className="bg-[#0d1017] border border-white/[0.07] rounded-xl p-3.5 space-y-2.5">
+                <div className="font-bold text-emerald-300">
+                  Bundled Driver — &ldquo;Stream Audio (Streamer Kit)&rdquo;
+                </div>
+                <p className="text-[11px] text-zinc-400 leading-relaxed">
+                  Bundled directly inside <span className="font-mono text-zinc-300">drivers/</span> for your installer! Installs silently, keeps your Realtek headphones as Default, and pre-names the device{" "}
+                  <strong className="text-zinc-100">Stream Audio (Streamer Kit)</strong> for Meld Studio.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={provisioningDriver}
+                    onClick={handleInstallBundledDriver}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 font-bold text-white"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    {provisioningDriver
+                      ? "Provisioning..."
+                      : hasPreinstalledStreamCable
+                      ? "Re-Verify Driver & Name"
+                      : "Install Bundled Driver"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncingCable}
+                    onClick={handleRepairCableSync}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 font-semibold text-cyan-200 disabled:opacity-50"
+                    title="Force-match Playback & Recording endpoints to identical 48 kHz stereo and disable Enhancements/Exclusive Mode"
+                  >
+                    <Wrench className="w-3.5 h-3.5 text-cyan-300" />
+                    {syncingCable ? "Syncing..." : "Fix 48kHz Sync"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => refreshRouter()}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1a2030] hover:bg-[#232b40] border border-white/10 font-semibold text-zinc-200"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-indigo-400" />
+                    Rescan
+                  </button>
+                </div>
+              </div>
+
+              {/* Step 2: Rename Cable to Anything Easy ("Stream Mix") */}
+              <div className="bg-[#0d1017] border border-white/[0.07] rounded-xl p-3.5 space-y-2.5">
+                <div className="font-bold text-cyan-300">
+                  Step 2 — Give It a Clear Name (Shows Inside Meld Studio!)
+                </div>
+                <p className="text-[11px] text-zinc-400 leading-relaxed">
+                  Rename &ldquo;Hi-Fi Cable&rdquo; directly in Windows so when you open{" "}
+                  <strong>Meld Studio → + → Audio Input Device</strong>, it clearly says{" "}
+                  <strong className="text-zinc-100">{customLabelInput || "Stream Mix"}</strong>:
+                </p>
+
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {["Stream Mix", "Stream Audio", "Meld Stream"].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setCustomLabelInput(preset)}
+                      className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                        customLabelInput === preset
+                          ? "bg-cyan-500/20 border-cyan-400/40 text-cyan-200"
+                          : "bg-white/5 border-white/10 text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    value={customLabelInput}
+                    onChange={(e) => setCustomLabelInput(e.target.value)}
+                    placeholder="e.g. Stream Mix"
+                    className="flex-1 bg-[#151a25] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleRenameCableInWindows}
+                    className="px-3 py-1.5 rounded-lg bg-[#5b6ef5] hover:bg-[#4b5ee6] font-bold text-white whitespace-nowrap"
+                  >
+                    Rename Cable
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => invoke("open_sound_control_panel")}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-zinc-200 whitespace-nowrap"
+                    title="Open classic Windows Sound Control Panel (mmsys.cpl)"
+                  >
+                    Sound Panel
+                  </button>
+                </div>
+
+                {renameFeedback && (
+                  <div
+                    className={`text-[11px] leading-snug ${
+                      renameFeedback.ok ? "text-emerald-300" : "text-amber-300"
+                    }`}
+                  >
+                    {renameFeedback.msg}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {setupMode === "browser" && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              <div className="bg-[#0d1017] border border-white/[0.07] rounded-xl p-3.5 space-y-2">
+                <div className="font-bold text-emerald-300">
+                  Single Browser Layer (All Stream Audio)
+                </div>
+                <p className="text-[11px] text-zinc-400">
+                  In Meld Studio: add Browser layer → paste URL → toggle ON{" "}
+                  <strong className="text-zinc-200">&ldquo;Add an audio track for the source&rdquo;</strong>.
+                </p>
+                <div className="flex items-center justify-between gap-2 bg-[#151a25] px-2.5 py-1.5 rounded-lg border border-white/5">
+                  <span className="font-mono text-[11px] text-indigo-300 truncate">
+                    {audioUrls[0]}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => copyUrl("meld-all", audioUrls[0])}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-white/10 hover:bg-white/15 text-[11px] font-semibold"
+                  >
+                    {copied === "meld-all" ? (
+                      <Check className="w-3 h-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    Copy
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-[#0d1017] border border-white/[0.07] rounded-xl p-3.5 space-y-2">
+                <div className="font-bold text-cyan-300">
+                  DMCA-Safe VOD Split (2 Browser Layers)
+                </div>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 bg-[#151a25] px-2.5 py-1 rounded-lg border border-white/5">
+                    <span className="text-[11px] truncate">
+                      <strong>Main (No Music):</strong>{" "}
+                      <span className="font-mono text-cyan-300">{audioUrls[1]}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyUrl("meld-vod", audioUrls[1])}
+                      className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/15 text-[11px]"
+                    >
+                      {copied === "meld-vod" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 bg-[#151a25] px-2.5 py-1 rounded-lg border border-white/5">
+                    <span className="text-[11px] truncate">
+                      <strong>Music Only:</strong>{" "}
+                      <span className="font-mono text-emerald-300">{audioUrls[2]}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyUrl("meld-mus", audioUrls[2])}
+                      className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/15 text-[11px]"
+                    >
+                      {copied === "meld-mus" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {setupMode === "obs" && (
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-[#0d1017] border border-white/[0.07] rounded-xl p-3.5">
+              <div className="text-[11px] text-zinc-400">
+                In OBS Studio: either add your renamed <strong>{customLabelInput || "Stream Mix"}</strong> under{" "}
+                <strong>Audio Input Capture</strong>, or use 1-Click WebSocket Setup:
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  value={obsPassword}
+                  onChange={(e) => setObsPassword(e.target.value)}
+                  placeholder="OBS Password (optional)"
+                  className="bg-[#151a25] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={handleAutoSetupObs}
+                  disabled={obsBusy}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#5b6ef5] hover:bg-[#4a5de6] font-bold text-white"
+                >
+                  {obsBusy ? "Connecting..." : "1-Click Setup OBS"}
+                </button>
+              </div>
+              {obsBanner && (
+                <div
+                  className={`w-full text-[11px] pt-1 ${
+                    obsBanner.ok ? "text-emerald-300" : "text-amber-300"
+                  }`}
+                >
+                  {obsBanner.msg}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* UNIFIED HARDWARE MIXING CONSOLE CHASSIS */}
+      <div className="bg-[#121620] border border-white/[0.09] rounded-2xl shadow-2xl grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 divide-y md:divide-y-0 lg:divide-x divide-white/[0.06]">
+        {state.strips.map((strip) => {
+          const meta = STRIP_META[strip.id] ?? STRIP_META.game;
+          const Icon = meta.icon;
+          const addedApps = uniqueAvailableApps.filter(
+            (a) => a.assigned_strip === strip.id
+          );
+          const pickableApps = uniqueAvailableApps.filter(
+            (a) => a.assigned_strip !== strip.id
+          );
+          const meterPct = dbToPercent(meters.strip_db[strip.id] ?? -90);
+          const pickerOpen = openPickerStrip === strip.id;
+
+          return (
+            <div
+              key={strip.id}
+              className="relative p-4 flex flex-col justify-between gap-3.5 hover:bg-white/[0.01] transition"
+            >
+              {/* Strip Header */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <div
+                      className="w-6 h-6 rounded-lg flex items-center justify-center flex-shrink-0 border border-white/10"
+                      style={{
+                        backgroundColor: `${meta.accent}18`,
+                        color: meta.accent,
+                      }}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                    </div>
+                    <span className="text-[12.5px] font-bold tracking-tight text-zinc-100 whitespace-nowrap">
+                      {meta.shortTitle}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!pickerOpen) {
+                        setPickerSearch("");
+                        await refreshRouter().catch(() => {});
+                        setOpenPickerStrip(strip.id);
+                      } else {
+                        setOpenPickerStrip(null);
+                      }
+                    }}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[10px] font-bold text-zinc-200 transition flex-shrink-0"
+                    title="Select a running app for this channel"
+                  >
+                    <Plus className="w-3 h-3 text-indigo-400" />
+                    App
+                  </button>
+                </div>
+
+                {/* Compact Recessed App Chip Tray */}
+                <div className="min-h-[52px] max-h-[68px] overflow-y-auto rounded-lg bg-[#0b0e15] border border-white/[0.06] px-2 py-1.5 flex flex-wrap items-center gap-1">
+                  {addedApps.length === 0 ? (
+                    <span className="w-full text-center text-[10px] text-zinc-600 font-medium">
+                      Empty — click + App
+                    </span>
+                  ) : (
+                    addedApps.map((app) => (
+                      <span
+                        key={app.app_key}
+                        className="inline-flex items-center gap-1.5 pl-2 pr-1.5 py-0.5 rounded-md bg-[#181e2c] border border-white/10 text-[10px] font-semibold text-zinc-200 max-w-full"
+                      >
+                        <span
+                          className="w-1.5 h-1.5 rounded-full flex-shrink-0"
+                          style={{ backgroundColor: meta.accent }}
+                        />
+                        <span className="truncate">{app.display_name}</span>
+                        <button
+                          type="button"
+                          onClick={() => assignApp(app.app_key, null)}
+                          className="text-zinc-500 hover:text-rose-400 ml-0.5"
+                          title="Remove app"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </span>
+                    ))
+                  )}
+                </div>
+
+                {/* Floating App Picker Menu */}
+                {pickerOpen && (
+                  <div className="absolute left-2 w-[232px] top-[46px] z-30 bg-[#171c28] border border-white/15 rounded-xl shadow-2xl p-2 space-y-1.5">
+                    <div className="flex items-center justify-between px-1.5 py-0.5 border-b border-white/[0.07]">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                        Running Apps ({pickableApps.length})
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => refreshRouter()}
+                          className="p-1 text-zinc-400 hover:text-white"
+                          title="Rescan running apps"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOpenPickerStrip(null)}
+                          className="p-1 text-zinc-400 hover:text-white"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {pickableApps.length > 4 && (
+                      <div className="relative">
+                        <Search className="w-3 h-3 text-zinc-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          value={pickerSearch}
+                          onChange={(e) => setPickerSearch(e.target.value)}
+                          placeholder="Filter apps..."
+                          className="w-full bg-[#0e121b] border border-white/10 rounded-lg pl-6 pr-2 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-indigo-400/50"
+                        />
+                      </div>
+                    )}
+
+                    {pickableApps.length === 0 ? (
+                      <div className="text-[11px] text-zinc-500 px-2 py-3 text-center">
+                        No other running apps detected.
+                      </div>
+                    ) : (
+                      <div className="max-h-52 overflow-y-auto space-y-0.5 pr-0.5">
+                        {pickableApps
+                          .filter((a) => {
+                            const q = pickerSearch.trim().toLowerCase();
+                            return (
+                              !q ||
+                              a.display_name.toLowerCase().includes(q) ||
+                              a.app_key.toLowerCase().includes(q)
+                            );
+                          })
+                          .map((app) => (
+                            <button
+                              key={app.app_key}
+                              type="button"
+                              onClick={() => assignApp(app.app_key, strip.id)}
+                              className="w-full px-2 py-1.5 rounded-lg hover:bg-indigo-500/20 text-left flex items-center justify-between gap-2 text-[11px] text-zinc-200 transition"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                                    app.has_audio_session
+                                      ? "bg-emerald-400 shadow-[0_0_5px_#34d399]"
+                                      : "bg-zinc-600"
+                                  }`}
+                                  title={
+                                    app.has_audio_session
+                                      ? "Active audio session"
+                                      : "Open desktop app"
+                                  }
+                                />
+                                <span className="truncate font-medium">
+                                  {app.display_name}
+                                </span>
+                              </div>
+                              {app.assigned_strip ? (
+                                <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/5 text-zinc-400 capitalize flex-shrink-0">
+                                  {app.assigned_strip}
+                                </span>
+                              ) : app.has_audio_session ? (
+                                <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 font-semibold flex-shrink-0">
+                                  Audio
+                                </span>
+                              ) : null}
+                            </button>
+                          ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Precision Dual Faders + Center Segmented LED Meter */}
+              <div className="flex items-center justify-center gap-2 py-1">
+                <StudioPrecisionFader
+                  label="You"
+                  kind="monitor"
+                  value={strip.monitor_volume}
+                  muted={strip.monitor_muted}
+                  onChange={(v) =>
+                    pushStrip({
+                      ...strip,
+                      monitor_volume: v,
+                      monitor_muted: false,
+                    })
+                  }
+                  onToggleMute={() =>
+                    pushStrip({ ...strip, monitor_muted: !strip.monitor_muted })
+                  }
+                />
+
+                <SegmentedLedMeter pct={meterPct} />
+
+                <StudioPrecisionFader
+                  label="Stream"
+                  kind="stream"
+                  value={strip.stream_volume}
+                  muted={strip.stream_muted || state.stream_privacy_shield}
+                  onChange={(v) =>
+                    pushStrip({
+                      ...strip,
+                      stream_volume: v,
+                      stream_muted: false,
+                    })
+                  }
+                  onToggleMute={() =>
+                    pushStrip({ ...strip, stream_muted: !strip.stream_muted })
+                  }
+                />
+              </div>
+
+              {/* Crisp Footer VOD Pill */}
+              <button
+                type="button"
+                onClick={() =>
+                  pushStrip({ ...strip, vod_enabled: !strip.vod_enabled })
+                }
+                className={`w-full py-1.5 px-2.5 rounded-lg border text-[10px] font-bold flex items-center justify-center gap-1.5 transition ${
+                  strip.vod_enabled
+                    ? "bg-white/[0.03] border-white/[0.08] text-zinc-300 hover:border-white/20"
+                    : "bg-amber-500/10 border-amber-500/30 text-amber-300"
+                }`}
+                title="Toggle whether this channel is saved in VODs when using VOD Split mode"
+              >
+                <Disc3 className="w-3 h-3" />
+                {strip.vod_enabled ? "Saved in VOD" : "Excluded from VOD"}
+              </button>
+            </div>
+          );
+        })}
+
+        {/* RECESSED MASTER OUTPUT SECTION */}
+        <div className="p-4 flex flex-col justify-between gap-3.5 bg-[#0d1018] rounded-b-2xl lg:rounded-bl-none lg:rounded-r-2xl">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5">
+                <div className="w-6 h-6 rounded-lg bg-indigo-500/20 border border-indigo-400/25 text-indigo-300 flex items-center justify-center flex-shrink-0">
+                  <Sliders className="w-3.5 h-3.5" />
+                </div>
+                <span className="text-[12.5px] font-bold tracking-tight text-white whitespace-nowrap">
+                  Master Bus
+                </span>
+              </div>
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.05] text-zinc-400 whitespace-nowrap flex-shrink-0">
+                {routedCount} app{routedCount === 1 ? "" : "s"}
+              </span>
+            </div>
+
+            <div className="min-h-[52px] rounded-lg bg-[#080a0f] border border-white/[0.05] px-2.5 py-1.5 flex flex-col justify-center gap-1 text-[10px]">
+              <div className="text-zinc-400 truncate" title={state.monitor_device_name}>
+                🎧 {state.monitor_device_name}
+              </div>
+              <div className="flex items-center gap-1.5 text-zinc-500">
+                <Mic className="w-3 h-3 text-indigo-400 flex-shrink-0" />
+                <span
+                  className={
+                    meters.ducking_active
+                      ? "text-cyan-300 font-semibold"
+                      : "text-zinc-500"
+                  }
+                >
+                  {meters.ducking_active
+                    ? "Auto-Ducking Music (-8dB)"
+                    : "AI Mic Separate on Cable"}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-center gap-2 py-1">
+            <StudioPrecisionFader
+              label="Headset"
+              kind="monitor"
+              value={state.monitor_master_volume}
+              muted={state.monitor_master_muted}
+              onChange={(v) =>
+                pushMaster({
+                  monitor_master_volume: v,
+                  monitor_master_muted: false,
+                })
+              }
+              onToggleMute={() =>
+                pushMaster({
+                  monitor_master_muted: !state.monitor_master_muted,
+                })
+              }
+            />
+
+            <SegmentedLedMeter pct={dbToPercent(meters.stream_master_db)} />
+
+            <StudioPrecisionFader
+              label="Stream"
+              kind="stream"
+              value={Math.min(1, state.stream_master_volume)}
+              muted={state.stream_privacy_shield}
+              onChange={(v) =>
+                pushMaster({
+                  stream_master_volume: v,
+                  stream_privacy_shield: false,
+                })
+              }
+              onToggleMute={() =>
+                pushMaster({
+                  stream_privacy_shield: !state.stream_privacy_shield,
+                })
+              }
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              pushMaster({ auto_duck_enabled: !state.auto_duck_enabled })
+            }
+            className={`w-full py-1.5 px-2.5 rounded-lg border text-[10px] font-bold transition ${
+              state.auto_duck_enabled
+                ? "bg-cyan-500/12 border-cyan-500/30 text-cyan-300"
+                : "bg-white/[0.03] border-white/[0.08] text-zinc-500 hover:text-zinc-300"
+            }`}
+            title="Automatically lower Music volume on Stream whenever you talk into your Mic"
+          >
+            {state.auto_duck_enabled
+              ? "Auto-Duck Music: ON"
+              : "Auto-Duck Music: OFF"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,34 @@
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot
+Set-Location $Root
+
+Write-Host "[1/4] Building Frontend (Vite + TypeScript)..." -ForegroundColor Cyan
+npm.cmd run build
+
+Write-Host "[2/4] Building Release Binary (Rust + Tauri)..." -ForegroundColor Cyan
+$env:CARGO_TARGET_DIR = "D:\streamer-kit-target"
+Push-Location "$Root\src-tauri"
+cargo build --release --features custom-protocol
+Pop-Location
+
+Write-Host "[3/4] Updating portable StreamerKit.exe..." -ForegroundColor Cyan
+Get-Process -Name "StreamerKit","streamer-kit" -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Milliseconds 500
+Copy-Item "D:\streamer-kit-target\release\streamer-kit.exe" "$Root\StreamerKit.exe" -Force
+
+$iscc = Get-Command iscc -ErrorAction SilentlyContinue
+if (-not $iscc) {
+    $candidates = @(
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe"
+    )
+    $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if (-not $iscc) {
+    throw "Inno Setup 6 (ISCC.exe) not found! Install via: winget install -e --id JRSoftware.InnoSetup"
+}
+
+Write-Host "[4/4] Compiling Windows Installer..." -ForegroundColor Cyan
+& $iscc "$PSScriptRoot\StreamerKit.iss"
+Write-Host "Done! Installer created in $PSScriptRoot\output\" -ForegroundColor Green

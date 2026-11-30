@@ -1,0 +1,1497 @@
+pub mod cable;
+pub mod loopback;
+pub mod obs;
+
+use crate::mic::MicEngine;
+use cable::OutputCableOption;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::SampleFormat;
+use loopback::ProcessAudioTap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc, Mutex,
+};
+use tokio::sync::broadcast;
+
+pub const STRIP_IDS: [&str; 4] = ["game", "voice", "music", "browser"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StripConfig {
+    pub id: String,
+    pub label: String,
+    pub monitor_volume: f32, // 0.0..1.0 ("You Hear")
+    pub monitor_muted: bool,
+    pub stream_volume: f32, // 0.0..1.0 ("Stream Hears")
+    pub stream_muted: bool,
+    pub vod_enabled: bool, // Included in OBS Track 2 (VOD)?
+    pub auto_duck: bool,   // Lowered automatically when speaking into Mic?
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AvailableAppInfo {
+    pub pid: u32,
+    pub app_key: String, // canonical lowercase key e.g. "spotify.exe", "chrome.exe"
+    pub display_name: String,
+    pub process_name: String,
+    pub assigned_strip: Option<String>, // None = NOT routed (100% private to user!)
+    #[serde(default)]
+    pub has_audio_session: bool,
+}
+
+fn default_stream_label() -> String {
+    "Stream Audio".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterPersistedConfig {
+    #[serde(default)]
+    pub manual_v2: bool,
+    pub strips: Vec<StripConfig>,
+    pub app_assignments: HashMap<String, String>, // ONLY user-selected apps!
+    pub monitor_master_volume: f32,
+    pub stream_master_volume: f32,
+    pub monitor_master_muted: bool,
+    pub stream_privacy_shield: bool,
+    pub auto_duck_enabled: bool,
+    pub obs_ws_port: u16,
+    #[serde(default)]
+    pub stream_output_device: String, // e.g. "Stream Mix (VB-Audio Hi-Fi Cable)"
+    #[serde(default = "default_stream_label")]
+    pub custom_cable_label: String,
+}
+
+impl Default for RouterPersistedConfig {
+    fn default() -> Self {
+        Self {
+            manual_v2: true,
+            strips: default_strips(),
+            app_assignments: HashMap::new(), // Starts EMPTY — user chooses apps manually!
+            monitor_master_volume: 1.0,
+            stream_master_volume: 1.0,
+            monitor_master_muted: false,
+            stream_privacy_shield: false,
+            auto_duck_enabled: true,
+            obs_ws_port: 4455,
+            stream_output_device: String::new(),
+            custom_cable_label: "Stream Audio".into(),
+        }
+    }
+}
+
+fn default_strips() -> Vec<StripConfig> {
+    vec![
+        StripConfig {
+            id: "game".into(),
+            label: "Game".into(),
+            monitor_volume: 0.85,
+            monitor_muted: false,
+            stream_volume: 0.75,
+            stream_muted: false,
+            vod_enabled: true,
+            auto_duck: false,
+        },
+        StripConfig {
+            id: "voice".into(),
+            label: "Voice Chat".into(),
+            monitor_volume: 0.90,
+            monitor_muted: false,
+            stream_volume: 0.80,
+            stream_muted: false,
+            vod_enabled: true,
+            auto_duck: false,
+        },
+        StripConfig {
+            id: "music".into(),
+            label: "Music".into(),
+            monitor_volume: 0.55,
+            monitor_muted: false,
+            stream_volume: 0.35,
+            stream_muted: false,
+            vod_enabled: false, // Off by default so Twitch/YT VODs stay copyright-free!
+            auto_duck: true,    // Smoothly lowers music when you talk!
+        },
+        StripConfig {
+            id: "browser".into(),
+            label: "Apps & Browser".into(),
+            monitor_volume: 0.80,
+            monitor_muted: false,
+            stream_volume: 0.70,
+            stream_muted: false,
+            vod_enabled: true,
+            auto_duck: false,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterState {
+    pub strips: Vec<StripConfig>,
+    pub available_apps: Vec<AvailableAppInfo>,
+    pub monitor_master_volume: f32,
+    pub stream_master_volume: f32,
+    pub monitor_master_muted: bool,
+    pub stream_privacy_shield: bool,
+    pub preview_stream_in_headphones: bool,
+    pub auto_duck_enabled: bool,
+    pub obs_ws_port: u16,
+    pub monitor_device_name: String,
+    pub stream_output_device: String,
+    pub custom_cable_label: String,
+    pub cable_options: Vec<OutputCableOption>,
+    pub stream_cable_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterMeterSnapshot {
+    pub strip_db: HashMap<String, f32>,
+    pub stream_master_db: f32,
+    pub vod_master_db: f32,
+    pub ducking_active: bool,
+    pub obs_live_clients: usize,
+    pub obs_vod_clients: usize,
+    pub active_app_taps: usize,
+    pub stream_cable_active: bool,
+}
+
+fn router_config_path() -> PathBuf {
+    crate::settings::resolve_config_path("streamer_kit_router.json")
+}
+
+pub struct AudioRouter {
+    pub config: Arc<Mutex<RouterPersistedConfig>>,
+    pub discovered_apps: Arc<Mutex<Vec<AvailableAppInfo>>>,
+    pub preview_mode: Arc<AtomicBool>,
+    pub live_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    pub vod_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    pub music_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    preview_ring: Arc<Mutex<VecDeque<(f32, f32)>>>,
+    cable_ring: Arc<Mutex<VecDeque<(f32, f32)>>>,
+    cable_active: Arc<AtomicBool>,
+    cable_version: Arc<AtomicU32>,
+    mic_ref: Arc<MicEngine>,
+    strip_db_bits: [AtomicU32; 4],
+    stream_db_bits: AtomicU32,
+    vod_db_bits: AtomicU32,
+    duck_active: AtomicBool,
+    active_taps_count: AtomicU32,
+}
+
+impl AudioRouter {
+    pub fn new(mic: Arc<MicEngine>) -> Arc<Self> {
+        let mut loaded: RouterPersistedConfig = std::fs::read_to_string(router_config_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        // Migrate cleanly to 4-strip manual-selection v2 schema
+        if !loaded.manual_v2 || loaded.strips.len() != 4 {
+            loaded = RouterPersistedConfig::default();
+        }
+        loaded
+            .app_assignments
+            .retain(|_, strip_id| STRIP_IDS.contains(&strip_id.as_str()));
+
+        // Never open AudioRouter on the exact same virtual cable already assigned to AI Mic!
+        let mic_out_init = mic.get_profile().selected_output;
+        if !mic_out_init.is_empty()
+            && loaded
+                .stream_output_device
+                .eq_ignore_ascii_case(&mic_out_init)
+        {
+            loaded.stream_output_device.clear();
+        }
+
+        let (live_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(32);
+        let (vod_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(32);
+        let (music_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(32);
+
+        let neg90 = (-90.0_f32).to_bits();
+        let router = Arc::new(Self {
+            config: Arc::new(Mutex::new(loaded)),
+            discovered_apps: Arc::new(Mutex::new(Vec::new())),
+            preview_mode: Arc::new(AtomicBool::new(false)),
+            live_tx,
+            vod_tx,
+            music_tx,
+            preview_ring: Arc::new(Mutex::new(VecDeque::with_capacity(9600))),
+            cable_ring: Arc::new(Mutex::new(VecDeque::with_capacity(9600))),
+            cable_active: Arc::new(AtomicBool::new(false)),
+            cable_version: Arc::new(AtomicU32::new(1)),
+            mic_ref: Arc::clone(&mic),
+            strip_db_bits: [
+                AtomicU32::new(neg90),
+                AtomicU32::new(neg90),
+                AtomicU32::new(neg90),
+                AtomicU32::new(neg90),
+            ],
+            stream_db_bits: AtomicU32::new(neg90),
+            vod_db_bits: AtomicU32::new(neg90),
+            duck_active: AtomicBool::new(false),
+            active_taps_count: AtomicU32::new(0),
+        });
+
+        Self::spawn_mixer_engine(Arc::clone(&router), mic);
+        Self::spawn_preview_player(Arc::clone(&router));
+        Self::spawn_stream_cable_player(Arc::clone(&router));
+
+        router
+    }
+
+    pub fn save_config(&self) {
+        if let Ok(cfg) = self.config.lock() {
+            if let Ok(json) = serde_json::to_string_pretty(&*cfg) {
+                let _ = std::fs::write(router_config_path(), json);
+            }
+        }
+    }
+
+    pub fn list_cable_options(&self, mon_dev: &str) -> Vec<OutputCableOption> {
+        let host = cpal::default_host();
+        let mic_out = self.mic_ref.get_profile().selected_output;
+
+        let mut opts = Vec::new();
+        if let Ok(devs) = host.output_devices() {
+            for d in devs {
+                let Ok(name) = d.name() else { continue };
+                let low = name.to_lowercase();
+                // Hide stale 16ch sub-pin of primary VB-CABLE to avoid confusion with AI Mic cable
+                if low.contains("16ch") {
+                    continue;
+                }
+                let is_headset = name == mon_dev;
+                let is_mic_cable = (!mic_out.is_empty() && name == mic_out)
+                    || (mic_out.is_empty() && low.contains("vb-audio virtual cable"));
+
+                let is_rec = !is_headset
+                    && !is_mic_cable
+                    && (low.contains("streamer kit")
+                        || low.contains("stream audio")
+                        || low.contains("stream mix")
+                        || low.contains("hi-fi")
+                        || low.contains("hifi")
+                        || low.contains("cable-a")
+                        || low.contains("cable-b"));
+
+                let display_label = if is_mic_cable {
+                    format!("{name} — [Used by AI Mic]")
+                } else if is_headset {
+                    format!("{name} — [Your Headset]")
+                } else if is_rec {
+                    format!("🟢 {name}")
+                } else {
+                    name.clone()
+                };
+
+                opts.push(OutputCableOption {
+                    cpal_name: name,
+                    display_label,
+                    is_recommended_cable: is_rec,
+                    is_mic_cable,
+                    is_headset,
+                });
+            }
+        }
+        opts.sort_by_key(|o| (!o.is_recommended_cable, o.is_mic_cable, o.is_headset));
+        opts
+    }
+
+    /// Immediately releases `stream_output_device` if it conflicts with the cable selected by AI Mic,
+    /// preventing dual WASAPI writers from colliding on the same virtual cable!
+    pub fn release_if_conflicting_with_mic(&self, mic_output_device: &str) {
+        let trimmed = mic_output_device.trim();
+        if trimmed.is_empty() || trimmed == "None (Metering Only)" {
+            return;
+        }
+        let mut changed = false;
+        if let Ok(mut cfg) = self.config.lock() {
+            if !cfg.stream_output_device.is_empty()
+                && cfg.stream_output_device.eq_ignore_ascii_case(trimmed)
+            {
+                cfg.stream_output_device.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            self.cable_version.fetch_add(1, Ordering::SeqCst);
+            self.save_config();
+            // Wait up to 300ms for spawn_stream_cable_player to drop its WASAPI stream
+            // before MicEngine opens the same virtual cable.
+            for _ in 0..15 {
+                if !self.cable_active.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+
+    pub fn set_stream_cable(&self, device_name: String, custom_label: Option<String>) -> RouterState {
+        {
+            let mut cfg = self.config.lock().unwrap();
+            cfg.stream_output_device = device_name;
+            if let Some(lbl) = custom_label {
+                if !lbl.trim().is_empty() {
+                    cfg.custom_cable_label = lbl.trim().to_string();
+                }
+            }
+        }
+        self.cable_version.fetch_add(1, Ordering::SeqCst);
+        self.save_config();
+        self.get_state()
+    }
+
+    pub fn get_state(&self) -> RouterState {
+        let mut cfg = self.config.lock().unwrap().clone();
+        let available_apps = self.discovered_apps.lock().unwrap().clone();
+        let mon_dev = cpal::default_host()
+            .default_output_device()
+            .and_then(|d| d.name().ok())
+            .unwrap_or_else(|| "Default Headphones / Speakers".into());
+
+        let cable_options = self.list_cable_options(&mon_dev);
+
+        // Auto-select pre-installed "Stream Audio (Streamer Kit)" / Hi-Fi Cable out of the box,
+        // AND release immediately if the currently selected cable is now used by AI Mic or Headset!
+        let current_invalid = cfg.stream_output_device.is_empty()
+            || !cable_options.iter().any(|o| {
+                o.cpal_name == cfg.stream_output_device && !o.is_mic_cable && !o.is_headset
+            });
+
+        if current_invalid {
+            let next_dev = cable_options
+                .iter()
+                .find(|o| o.is_recommended_cable && !o.is_mic_cable && !o.is_headset)
+                .map(|o| o.cpal_name.clone())
+                .unwrap_or_default();
+
+            if next_dev != cfg.stream_output_device {
+                cfg.stream_output_device = next_dev.clone();
+                if let Ok(mut g) = self.config.lock() {
+                    g.stream_output_device = next_dev;
+                }
+                self.cable_version.fetch_add(1, Ordering::SeqCst);
+                self.save_config();
+            }
+        }
+
+        RouterState {
+            strips: cfg.strips,
+            available_apps,
+            monitor_master_volume: cfg.monitor_master_volume,
+            stream_master_volume: cfg.stream_master_volume,
+            monitor_master_muted: cfg.monitor_master_muted,
+            stream_privacy_shield: cfg.stream_privacy_shield,
+            preview_stream_in_headphones: self.preview_mode.load(Ordering::Relaxed),
+            auto_duck_enabled: cfg.auto_duck_enabled,
+            obs_ws_port: cfg.obs_ws_port,
+            monitor_device_name: mon_dev,
+            stream_output_device: cfg.stream_output_device,
+            custom_cable_label: cfg.custom_cable_label,
+            cable_options,
+            stream_cable_active: self.cable_active.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn refresh_sessions(&self) -> RouterState {
+        self.sync_windows_sessions_now();
+        self.get_state()
+    }
+
+    pub fn update_strip(&self, updated: StripConfig) -> RouterState {
+        {
+            let mut cfg = self.config.lock().unwrap();
+            if let Some(st) = cfg.strips.iter_mut().find(|s| s.id == updated.id) {
+                *st = updated;
+            }
+        }
+        self.save_config();
+        self.sync_windows_sessions_now();
+        self.get_state()
+    }
+
+    /// Assigns `app_key` to `Some(strip_id)` or removes it (`None` -> restores 100% Windows volume and stops capture!)
+    pub fn set_app_assignment(&self, app_key: String, strip_id: Option<String>) -> RouterState {
+        let clean_key = app_key.trim().to_lowercase();
+        let valid_strip = strip_id.filter(|s| STRIP_IDS.contains(&s.as_str()));
+
+        let removed = {
+            let mut cfg = self.config.lock().unwrap();
+            if let Some(ref sid) = valid_strip {
+                cfg.app_assignments.insert(clean_key.clone(), sid.clone());
+                false
+            } else {
+                cfg.app_assignments.remove(&clean_key).is_some()
+            }
+        };
+
+        // If user removed an app from the mixer, restore all its PIDs back to normal 100% unmuted Windows volume!
+        if removed {
+            let discovered = discover_windows_apps();
+            let mut restore_targets = HashMap::new();
+            for (pid, key, _, _, has_audio) in discovered {
+                if has_audio && key == clean_key {
+                    restore_targets.insert(pid, (1.0_f32, false));
+                }
+            }
+            if !restore_targets.is_empty() {
+                apply_windows_session_volumes(&restore_targets);
+            }
+        }
+
+        self.save_config();
+        self.sync_windows_sessions_now();
+        self.get_state()
+    }
+
+    pub fn update_master(
+        &self,
+        monitor_master_volume: f32,
+        stream_master_volume: f32,
+        monitor_master_muted: bool,
+        stream_privacy_shield: bool,
+        preview_stream_in_headphones: bool,
+        auto_duck_enabled: bool,
+    ) -> RouterState {
+        {
+            let mut cfg = self.config.lock().unwrap();
+            cfg.monitor_master_volume = monitor_master_volume.clamp(0.0, 1.0);
+            cfg.stream_master_volume = stream_master_volume.clamp(0.0, 1.25);
+            cfg.monitor_master_muted = monitor_master_muted;
+            cfg.stream_privacy_shield = stream_privacy_shield;
+            cfg.auto_duck_enabled = auto_duck_enabled;
+        }
+        self.preview_mode
+            .store(preview_stream_in_headphones, Ordering::SeqCst);
+        self.save_config();
+        self.sync_windows_sessions_now();
+        self.get_state()
+    }
+
+    pub fn get_meters(&self) -> RouterMeterSnapshot {
+        let mut strip_db = HashMap::new();
+        for (idx, &id) in STRIP_IDS.iter().enumerate() {
+            strip_db.insert(
+                id.to_string(),
+                f32::from_bits(self.strip_db_bits[idx].load(Ordering::Relaxed)),
+            );
+        }
+        RouterMeterSnapshot {
+            strip_db,
+            stream_master_db: f32::from_bits(self.stream_db_bits.load(Ordering::Relaxed)),
+            vod_master_db: f32::from_bits(self.vod_db_bits.load(Ordering::Relaxed)),
+            ducking_active: self.duck_active.load(Ordering::Relaxed),
+            obs_live_clients: self.live_tx.receiver_count(),
+            obs_vod_clients: self.vod_tx.receiver_count() + self.music_tx.receiver_count(),
+            active_app_taps: self.active_taps_count.load(Ordering::Relaxed) as usize,
+            stream_cable_active: self.cable_active.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn restore_all_sessions_on_exit(&self) {
+        self.preview_mode.store(false, Ordering::SeqCst);
+        let cfg = self.config.lock().unwrap().clone();
+        let discovered = discover_windows_apps();
+        let mut restore_targets = HashMap::new();
+        for (pid, key, _, _, has_audio) in discovered {
+            if !has_audio {
+                continue;
+            }
+            // ONLY touch apps the user explicitly added!
+            if let Some(strip_id) = cfg.app_assignments.get(&key) {
+                if let Some(st) = cfg.strips.iter().find(|s| &s.id == strip_id) {
+                    let muted = st.monitor_muted || cfg.monitor_master_muted;
+                    let normal_vol = if muted {
+                        0.0
+                    } else {
+                        (st.monitor_volume * cfg.monitor_master_volume).clamp(0.0, 1.0)
+                    };
+                    restore_targets.insert(pid, (normal_vol, muted));
+                }
+            }
+        }
+        if !restore_targets.is_empty() {
+            apply_windows_session_volumes(&restore_targets);
+        }
+    }
+
+    fn sync_windows_sessions_now(&self) {
+        let discovered = discover_windows_apps();
+        let cfg = self.config.lock().unwrap().clone();
+        let preview = self.preview_mode.load(Ordering::Relaxed);
+
+        let mut list = Vec::new();
+        let mut vol_targets: HashMap<u32, (f32, bool)> = HashMap::new();
+
+        for (pid, key, proc_name, display_name, has_audio_session) in discovered {
+            let assigned_strip = cfg.app_assignments.get(&key).cloned();
+
+            // STRICT OPT-IN RULE: NEVER touch or capture apps the user did NOT add!
+            if has_audio_session {
+                if let Some(ref strip_id) = assigned_strip {
+                    if let Some(strip) = cfg.strips.iter().find(|s| &s.id == strip_id) {
+                        let want_stream = !cfg.stream_privacy_shield
+                            && !strip.stream_muted
+                            && strip.stream_volume > 0.005;
+
+                        let mon_muted = strip.monitor_muted
+                            || cfg.monitor_master_muted
+                            || strip.monitor_volume <= 0.005;
+
+                        let (applied_win_vol, applied_mute) = if preview || mon_muted {
+                            if want_stream {
+                                (0.008_f32, false) // Whisper floor keeps Windows Process Loopback alive
+                            } else {
+                                (0.0, true)
+                            }
+                        } else {
+                            let target =
+                                (strip.monitor_volume * cfg.monitor_master_volume).clamp(0.01, 1.0);
+                            (target, false)
+                        };
+
+                        vol_targets.insert(pid, (applied_win_vol, applied_mute));
+                    }
+                }
+            }
+
+            list.push(AvailableAppInfo {
+                pid,
+                app_key: key,
+                display_name,
+                process_name: proc_name,
+                assigned_strip,
+                has_audio_session,
+            });
+        }
+
+        if !vol_targets.is_empty() {
+            apply_windows_session_volumes(&vol_targets);
+        }
+
+        if let Ok(mut g) = self.discovered_apps.lock() {
+            *g = list;
+        }
+    }
+
+    fn spawn_preview_player(router: Arc<Self>) {
+        std::thread::spawn(move || {
+            let host = cpal::default_host();
+            let Some(out_dev) = host.default_output_device() else {
+                return;
+            };
+            let Ok(sup_cfg) = out_dev.default_output_config() else {
+                return;
+            };
+            let out_sr = sup_cfg.sample_rate().0;
+            let out_ch = sup_cfg.channels() as usize;
+            let out_fmt = sup_cfg.sample_format();
+
+            let prev_q = router.preview_ring.clone();
+            let prev_mode = router.preview_mode.clone();
+
+            let ratio = 48000.0_f64 / (out_sr.max(8000) as f64);
+            let mut frac_pos = 0.0_f64;
+            let mut cur_frame = (0.0_f32, 0.0_f32);
+            let mut next_frame = (0.0_f32, 0.0_f32);
+
+            let pull_48k = move || -> (f32, f32) {
+                if prev_mode.load(Ordering::Relaxed) {
+                    if let Ok(mut pq) = prev_q.lock() {
+                        return pq.pop_front().unwrap_or((0.0, 0.0));
+                    }
+                } else if let Ok(mut pq) = prev_q.lock() {
+                    if !pq.is_empty() {
+                        pq.clear();
+                    }
+                }
+                (0.0, 0.0)
+            };
+
+            let mut next_out_pair = move || -> (f32, f32) {
+                if (ratio - 1.0).abs() < 1e-6 {
+                    return pull_48k();
+                }
+                while frac_pos >= 1.0 {
+                    cur_frame = next_frame;
+                    next_frame = pull_48k();
+                    frac_pos -= 1.0;
+                }
+                let f = frac_pos as f32;
+                let l = cur_frame.0 + (next_frame.0 - cur_frame.0) * f;
+                let r = cur_frame.1 + (next_frame.1 - cur_frame.1) * f;
+                frac_pos += ratio;
+                (l, r)
+            };
+
+            let sc: cpal::StreamConfig = sup_cfg.clone().into();
+
+            let stream_res = match out_fmt {
+                SampleFormat::F32 => out_dev.build_output_stream(
+                    &sc,
+                    move |data: &mut [f32], _| {
+                        for frame in data.chunks_mut(out_ch.max(1)) {
+                            let (l, r) = next_out_pair();
+                            frame[0] = l;
+                            if frame.len() >= 2 {
+                                frame[1] = r;
+                            }
+                            for extra in frame.iter_mut().skip(2) {
+                                *extra = 0.0;
+                            }
+                        }
+                    },
+                    |_| {},
+                    None,
+                ),
+                SampleFormat::I16 => out_dev.build_output_stream(
+                    &sc,
+                    move |data: &mut [i16], _| {
+                        for frame in data.chunks_mut(out_ch.max(1)) {
+                            let (l, r) = next_out_pair();
+                            frame[0] = (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                            if frame.len() >= 2 {
+                                frame[1] = (r * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                            }
+                            for extra in frame.iter_mut().skip(2) {
+                                *extra = 0;
+                            }
+                        }
+                    },
+                    |_| {},
+                    None,
+                ),
+                _ => return,
+            };
+
+            if let Ok(stream) = stream_res {
+                let _ = stream.play();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
+            }
+        });
+    }
+
+    fn spawn_stream_cable_player(router: Arc<Self>) {
+        std::thread::spawn(move || {
+            let mut last_ver = u32::MAX;
+            let mut active_stream: Option<cpal::Stream> = None;
+
+            loop {
+                let cur_ver = router.cable_version.load(Ordering::Relaxed);
+                if cur_ver != last_ver {
+                    last_ver = cur_ver;
+                    drop(active_stream.take());
+                    router.cable_active.store(false, Ordering::Relaxed);
+
+                    let target_name = router
+                        .config
+                        .lock()
+                        .map(|c| c.stream_output_device.clone())
+                        .unwrap_or_default();
+
+                    if !target_name.is_empty() {
+                        // Lock Render & Capture endpoints of virtual cable to identical 48 kHz stereo before opening
+                        if let Ok(true) = cable::ensure_virtual_cable_matched_48k(&target_name) {
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                        }
+
+                        // Pre-fill 35ms silence cushion so initial WASAPI callbacks never underrun
+                        if let Ok(mut cq) = router.cable_ring.lock() {
+                            cq.clear();
+                            cq.resize(1680, (0.0, 0.0));
+                        }
+
+                        let host = cpal::default_host();
+                        let dev_opt = host
+                            .output_devices()
+                            .ok()
+                            .and_then(|mut ds| ds.find(|d| d.name().ok().as_deref() == Some(target_name.as_str())));
+
+                        if let Some(out_dev) = dev_opt {
+                            if let Ok(sup_cfg) = out_dev.default_output_config() {
+                                let out_sr = sup_cfg.sample_rate().0;
+                                let out_ch = sup_cfg.channels() as usize;
+                                let out_fmt = sup_cfg.sample_format();
+                                let ring_q = router.cable_ring.clone();
+
+                                let ratio = 48000.0_f64 / (out_sr.max(8000) as f64);
+                                let mut frac_pos = 0.0_f64;
+                                let mut cur_f = (0.0_f32, 0.0_f32);
+                                let mut next_f = (0.0_f32, 0.0_f32);
+                                let mut last_pair = (0.0_f32, 0.0_f32);
+
+                                let mut pull_48k = move || -> (f32, f32) {
+                                    if let Ok(mut cq) = ring_q.lock() {
+                                        match cq.pop_front() {
+                                            Some(v) => {
+                                                last_pair = v;
+                                                v
+                                            }
+                                            None => {
+                                                last_pair.0 *= 0.965;
+                                                last_pair.1 *= 0.965;
+                                                last_pair
+                                            }
+                                        }
+                                    } else {
+                                        (0.0, 0.0)
+                                    }
+                                };
+
+                                let mut next_out_pair = move || -> (f32, f32) {
+                                    if (ratio - 1.0).abs() < 1e-6 {
+                                        return pull_48k();
+                                    }
+                                    while frac_pos >= 1.0 {
+                                        cur_f = next_f;
+                                        next_f = pull_48k();
+                                        frac_pos -= 1.0;
+                                    }
+                                    let f = frac_pos as f32;
+                                    let l = cur_f.0 + (next_f.0 - cur_f.0) * f;
+                                    let r = cur_f.1 + (next_f.1 - cur_f.1) * f;
+                                    frac_pos += ratio;
+                                    (l, r)
+                                };
+
+                                let sc_default: cpal::StreamConfig = sup_cfg.clone().into();
+
+                                let built = match out_fmt {
+                                    SampleFormat::F32 => out_dev.build_output_stream(
+                                        &sc_default,
+                                        move |data: &mut [f32], _| {
+                                            for frame in data.chunks_mut(out_ch.max(1)) {
+                                                let (l, r) = next_out_pair();
+                                                frame[0] = l;
+                                                if frame.len() >= 2 {
+                                                    frame[1] = r;
+                                                }
+                                                for ex in frame.iter_mut().skip(2) {
+                                                    *ex = 0.0;
+                                                }
+                                            }
+                                        },
+                                        |_| {},
+                                        None,
+                                    ),
+                                    SampleFormat::I16 => out_dev.build_output_stream(
+                                        &sc_default,
+                                        move |data: &mut [i16], _| {
+                                            for frame in data.chunks_mut(out_ch.max(1)) {
+                                                let (l, r) = next_out_pair();
+                                                frame[0] =
+                                                    (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                                                if frame.len() >= 2 {
+                                                    frame[1] = (r * 32767.0)
+                                                        .clamp(-32768.0, 32767.0)
+                                                        as i16;
+                                                }
+                                                for ex in frame.iter_mut().skip(2) {
+                                                    *ex = 0;
+                                                }
+                                            }
+                                        },
+                                        |_| {},
+                                        None,
+                                    ),
+                                    SampleFormat::I32 => out_dev.build_output_stream(
+                                        &sc_default,
+                                        move |data: &mut [i32], _| {
+                                            for frame in data.chunks_mut(out_ch.max(1)) {
+                                                let (l, r) = next_out_pair();
+                                                frame[0] = (l as f64 * 2_147_483_647.0)
+                                                    .clamp(-2_147_483_648.0, 2_147_483_647.0)
+                                                    as i32;
+                                                if frame.len() >= 2 {
+                                                    frame[1] = (r as f64 * 2_147_483_647.0)
+                                                        .clamp(-2_147_483_648.0, 2_147_483_647.0)
+                                                        as i32;
+                                                }
+                                                for ex in frame.iter_mut().skip(2) {
+                                                    *ex = 0;
+                                                }
+                                            }
+                                        },
+                                        |_| {},
+                                        None,
+                                    ),
+                                    _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+                                };
+
+                                if let Ok(s) = built {
+                                    if s.play().is_ok() {
+                                        active_stream = Some(s);
+                                        router.cable_active.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+    }
+
+    fn spawn_mixer_engine(router: Arc<Self>, mic: Arc<MicEngine>) {
+        // Dedicated 500ms Windows COM/EnumWindows session discovery thread so the 10ms audio loop never stalls!
+        let router_sync = router.clone();
+        std::thread::spawn(move || loop {
+            router_sync.sync_windows_sessions_now();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        });
+
+        std::thread::spawn(move || {
+            // Request 1 ms Windows multimedia timer resolution so 10 ms mixer sleeps don't stretch to 15.6 ms!
+            #[cfg(windows)]
+            {
+                #[link(name = "winmm")]
+                extern "system" {
+                    fn timeBeginPeriod(uPeriod: u32) -> u32;
+                }
+                unsafe {
+                    let _ = timeBeginPeriod(1);
+                }
+            }
+            const HOP: usize = 480; // 10.0 ms @ 48 kHz
+            let mut taps: HashMap<u32, ProcessAudioTap> = HashMap::new();
+            let mut smooth_inv_comp: HashMap<u32, f32> = HashMap::new();
+            let mut duck_gain = 1.0_f32;
+            let mut next_deadline = std::time::Instant::now();
+
+            loop {
+                let cfg = router
+                    .config
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|e| e.into_inner().clone());
+                let all_apps = router
+                    .discovered_apps
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|e| e.into_inner().clone());
+                let is_preview = router.preview_mode.load(Ordering::Relaxed);
+
+                // Select non-overlapping PIDs ONLY for apps manually assigned by the user:
+                // - Prefer active audio-session PIDs (`has_audio_session == true`) so multi-process apps
+                //   like Chrome/Steam/Overwolf never double-capture via INCLUDE_TARGET_PROCESS_TREE.
+                // - If an assigned app is open on desktop but currently silent (`has_audio_session == false`),
+                //   pre-tap only its single root (lowest) PID so first audio is caught immediately.
+                let mut grouped_assigned: HashMap<&str, Vec<&AvailableAppInfo>> = HashMap::new();
+                for app in &all_apps {
+                    if app.assigned_strip.is_some() {
+                        grouped_assigned
+                            .entry(app.app_key.as_str())
+                            .or_default()
+                            .push(app);
+                    }
+                }
+
+                let mut routed_pids: HashSet<u32> = HashSet::new();
+                for entries in grouped_assigned.values() {
+                    let has_any_audio = entries.iter().any(|e| e.has_audio_session);
+                    if has_any_audio {
+                        for e in entries.iter().filter(|e| e.has_audio_session) {
+                            routed_pids.insert(e.pid);
+                        }
+                    } else if let Some(root) = entries.iter().min_by_key(|e| e.pid) {
+                        routed_pids.insert(root.pid);
+                    }
+                }
+
+                // Immediately stop & drop any tap that was removed or closed!
+                taps.retain(|pid, tap| {
+                    let keep = routed_pids.contains(pid) && tap.alive.load(Ordering::Relaxed);
+                    if !keep {
+                        tap.stop();
+                    }
+                    keep
+                });
+                for &pid in &routed_pids {
+                    taps.entry(pid).or_insert_with(|| ProcessAudioTap::spawn(pid));
+                }
+                router
+                    .active_taps_count
+                    .store(taps.len() as u32, Ordering::Relaxed);
+
+                // Voice Auto-Ducking (-8.5 dB when speaking into Phase 1 AI Mic)
+                let speaking = cfg.auto_duck_enabled && mic.is_voice_active();
+                router.duck_active.store(speaking, Ordering::Relaxed);
+                let target_duck = if speaking { 0.38_f32 } else { 1.0_f32 }; // ~ -8.4 dB
+                let duck_coeff = if target_duck < duck_gain { 0.28 } else { 0.035 };
+                duck_gain += duck_coeff * (target_duck - duck_gain);
+
+                let mut strip_bufs: [[(f32, f32); HOP]; 4] = [[(0.0, 0.0); HOP]; 4];
+
+                for app in &all_apps {
+                    let Some(ref sid) = app.assigned_strip else {
+                        continue;
+                    };
+                    let Some(strip_idx) = STRIP_IDS.iter().position(|&id| id == sid) else {
+                        continue;
+                    };
+                    let strip = &cfg.strips[strip_idx];
+
+                    let want_stream = !cfg.stream_privacy_shield
+                        && !strip.stream_muted
+                        && strip.stream_volume > 0.005;
+
+                    let mon_muted = strip.monitor_muted
+                        || cfg.monitor_master_muted
+                        || strip.monitor_volume <= 0.005;
+
+                    let applied_win_vol = if is_preview || mon_muted {
+                        if want_stream { 0.008 } else { 0.0 }
+                    } else {
+                        (strip.monitor_volume * cfg.monitor_master_volume).clamp(0.01, 1.0)
+                    };
+
+                    let target_inv_comp = if !app.has_audio_session {
+                        1.0
+                    } else if applied_win_vol >= 0.005 {
+                        (1.0 / applied_win_vol).min(130.0)
+                    } else {
+                        0.0
+                    };
+
+                    // Prevent 125x clipping spike on queued 40ms frames when monitor mute toggles:
+                    // drop instantaneously when gain decreases, and ramp smoothly over ~60ms when rising!
+                    let prev_ic = *smooth_inv_comp.get(&app.pid).unwrap_or(&1.0);
+                    let inv_comp = if target_inv_comp < prev_ic {
+                        target_inv_comp
+                    } else {
+                        prev_ic + 0.15 * (target_inv_comp - prev_ic)
+                    };
+                    smooth_inv_comp.insert(app.pid, inv_comp);
+
+                    if let Some(tap) = taps.get(&app.pid) {
+                        if let Ok(mut q) = tap.stereo_ring.lock() {
+                            for f in 0..HOP {
+                                if let Some((l, r)) = q.pop_front() {
+                                    strip_bufs[strip_idx][f].0 += (l * inv_comp).clamp(-1.5, 1.5);
+                                    strip_bufs[strip_idx][f].1 += (r * inv_comp).clamp(-1.5, 1.5);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut live_mix = [(0.0_f32, 0.0_f32); HOP];
+                let mut vod_mix = [(0.0_f32, 0.0_f32); HOP];
+                let mut music_only_mix = [(0.0_f32, 0.0_f32); HOP];
+
+                for s_idx in 0..4 {
+                    let strip = &cfg.strips[s_idx];
+                    let mut raw_peak = 0.0_f32;
+                    let str_gain = if cfg.stream_privacy_shield || strip.stream_muted {
+                        0.0
+                    } else {
+                        let d = if strip.auto_duck { duck_gain } else { 1.0 };
+                        strip.stream_volume * cfg.stream_master_volume * d
+                    };
+
+                    for f in 0..HOP {
+                        let (raw_l, raw_r) = strip_bufs[s_idx][f];
+                        raw_peak = raw_peak.max(raw_l.abs().max(raw_r.abs()));
+                        let out_l = raw_l * str_gain;
+                        let out_r = raw_r * str_gain;
+                        live_mix[f].0 += out_l;
+                        live_mix[f].1 += out_r;
+                        if strip.vod_enabled {
+                            vod_mix[f].0 += out_l;
+                            vod_mix[f].1 += out_r;
+                        } else {
+                            music_only_mix[f].0 += out_l;
+                            music_only_mix[f].1 += out_r;
+                        }
+                    }
+
+                    let db = 20.0 * (raw_peak + 1e-5).log10();
+                    router.strip_db_bits[s_idx].store(db.to_bits(), Ordering::Relaxed);
+                }
+
+                let mut live_bytes = Vec::with_capacity(HOP * 4);
+                let mut vod_bytes = Vec::with_capacity(HOP * 4);
+                let mut music_bytes = Vec::with_capacity(HOP * 4);
+                let mut live_peak = 0.0_f32;
+                let mut vod_peak = 0.0_f32;
+
+                let need_music = router.music_tx.receiver_count() > 0;
+
+                for f in 0..HOP {
+                    let ll = soft_limit(live_mix[f].0);
+                    let lr = soft_limit(live_mix[f].1);
+                    live_peak = live_peak.max(ll.abs().max(lr.abs()));
+                    let li_l = (ll * 32767.0) as i16;
+                    let li_r = (lr * 32767.0) as i16;
+                    live_bytes.extend_from_slice(&li_l.to_le_bytes());
+                    live_bytes.extend_from_slice(&li_r.to_le_bytes());
+
+                    let vl = soft_limit(vod_mix[f].0);
+                    let vr = soft_limit(vod_mix[f].1);
+                    vod_peak = vod_peak.max(vl.abs().max(vr.abs()));
+                    let vi_l = (vl * 32767.0) as i16;
+                    let vi_r = (vr * 32767.0) as i16;
+                    vod_bytes.extend_from_slice(&vi_l.to_le_bytes());
+                    vod_bytes.extend_from_slice(&vi_r.to_le_bytes());
+
+                    if need_music {
+                        let ml = soft_limit(music_only_mix[f].0);
+                        let mr = soft_limit(music_only_mix[f].1);
+                        let mi_l = (ml * 32767.0) as i16;
+                        let mi_r = (mr * 32767.0) as i16;
+                        music_bytes.extend_from_slice(&mi_l.to_le_bytes());
+                        music_bytes.extend_from_slice(&mi_r.to_le_bytes());
+                    }
+                }
+
+                router
+                    .stream_db_bits
+                    .store((20.0 * (live_peak + 1e-5).log10()).to_bits(), Ordering::Relaxed);
+                router
+                    .vod_db_bits
+                    .store((20.0 * (vod_peak + 1e-5).log10()).to_bits(), Ordering::Relaxed);
+
+                if is_preview {
+                    if let Ok(mut pq) = router.preview_ring.lock() {
+                        for f in 0..HOP {
+                            pq.push_back((soft_limit(live_mix[f].0), soft_limit(live_mix[f].1)));
+                        }
+                        if pq.len() > 1920 {
+                            let drop_n = pq.len().saturating_sub(960);
+                            for _ in 0..drop_n {
+                                pq.pop_front();
+                            }
+                        }
+                    }
+                }
+
+                if router.cable_active.load(Ordering::Relaxed) {
+                    if let Ok(mut cq) = router.cable_ring.lock() {
+                        for f in 0..HOP {
+                            cq.push_back((soft_limit(live_mix[f].0), soft_limit(live_mix[f].1)));
+                        }
+                        // Healthy ~60 ms cushion with ~120 ms hard cap (zero jitter drops on Hi-Fi Cable!)
+                        if cq.len() > 5760 {
+                            let drop_n = cq.len().saturating_sub(1920);
+                            for _ in 0..drop_n {
+                                cq.pop_front();
+                            }
+                        }
+                    }
+                }
+
+                if router.live_tx.receiver_count() > 0 {
+                    let _ = router.live_tx.send(Arc::new(live_bytes));
+                }
+                if router.vod_tx.receiver_count() > 0 {
+                    let _ = router.vod_tx.send(Arc::new(vod_bytes));
+                }
+                if need_music {
+                    let _ = router.music_tx.send(Arc::new(music_bytes));
+                }
+
+                next_deadline += std::time::Duration::from_millis(10);
+                let now = std::time::Instant::now();
+                if next_deadline > now {
+                    std::thread::sleep(next_deadline - now);
+                } else {
+                    next_deadline = now;
+                }
+            }
+        });
+    }
+}
+
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    if x.abs() <= 0.85 {
+        x
+    } else {
+        x.signum() * (0.85 + 0.14 * ((x.abs() - 0.85) * 4.0).tanh())
+    }
+}
+
+/// Discovers all running user apps on Windows 11:
+/// 1. Every audio session across ALL active `eRender` playback devices (`has_audio_session = true`),
+///    using `PROCESS_QUERY_LIMITED_INFORMATION` + `QueryFullProcessImageNameW` so Chromium sandboxed
+///    `AudioService` processes, MSIX/UWP apps (`Spotify`, `WhatsApp`), elevated apps, and anti-cheat
+///    games are 100% detected (never blocked by `PROCESS_VM_READ`).
+/// 2. Every open visible desktop app window (`EnumWindows` + `ApplicationFrameHost` UWP child unwrap)
+///    so apps that haven't played audio yet can still be pre-selected in `+ App` immediately.
+#[cfg(windows)]
+fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
+    use windows::core::{Interface, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+    use windows::Win32::Media::Audio::{
+        eRender, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId,
+        IsWindowVisible,
+    };
+
+    unsafe fn resolve_exe_name(pid: u32) -> Option<String> {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = full.rsplit(['\\', '/']).next()?.trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+
+    unsafe extern "system" fn enum_top_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 {
+                let vec = &mut *(lparam.0 as *mut Vec<(HWND, u32)>);
+                vec.push((hwnd, pid));
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe extern "system" fn enum_uwp_children(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            let vec = &mut *(lparam.0 as *mut Vec<u32>);
+            vec.push(pid);
+        }
+        BOOL(1)
+    }
+
+    let mut result: Vec<(u32, String, String, String, bool)> = Vec::new();
+    let mut seen_pids: HashSet<u32> = HashSet::new();
+    let self_pid = std::process::id();
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        // Pass 1: Enumerate audio sessions across ALL active playback endpoints
+        if let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        {
+            if let Ok(endpoints) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+                let dev_count = endpoints.GetCount().unwrap_or(0);
+                for d_idx in 0..dev_count {
+                    let Ok(device) = endpoints.Item(d_idx) else {
+                        continue;
+                    };
+                    let Ok(manager): Result<IAudioSessionManager2, _> =
+                        device.Activate(CLSCTX_ALL, None)
+                    else {
+                        continue;
+                    };
+                    let Ok(session_enum) = manager.GetSessionEnumerator() else {
+                        continue;
+                    };
+                    let count = session_enum.GetCount().unwrap_or(0);
+
+                    for i in 0..count {
+                        let Ok(ctrl) = session_enum.GetSession(i) else {
+                            continue;
+                        };
+                        let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                            continue;
+                        };
+                        if ctrl2.GetState().ok() == Some(AudioSessionStateExpired) {
+                            continue;
+                        }
+                        let pid = ctrl2.GetProcessId().unwrap_or(0);
+                        if pid == 0 || pid == self_pid || !seen_pids.insert(pid) {
+                            continue;
+                        }
+                        let Some(proc_name) = resolve_exe_name(pid) else {
+                            continue;
+                        };
+                        let Some((app_key, display_name)) = canonical_app_info(&proc_name) else {
+                            continue;
+                        };
+                        result.push((pid, app_key, proc_name, display_name, true));
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Enumerate open desktop application windows (catches silent/paused apps too!)
+        let mut top_windows: Vec<(HWND, u32)> = Vec::with_capacity(64);
+        let _ = EnumWindows(
+            Some(enum_top_windows),
+            LPARAM(&mut top_windows as *mut Vec<(HWND, u32)> as isize),
+        );
+
+        for (hwnd, owner_pid) in top_windows {
+            if owner_pid == 0 || owner_pid == self_pid {
+                continue;
+            }
+            let Some(owner_exe) = resolve_exe_name(owner_pid) else {
+                continue;
+            };
+
+            // Unwrap UWP / MSIX apps hosted inside ApplicationFrameHost.exe (e.g., WhatsApp, Apple Music)
+            if owner_exe.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+                let mut child_pids: Vec<u32> = Vec::new();
+                let _ = EnumChildWindows(
+                    hwnd,
+                    Some(enum_uwp_children),
+                    LPARAM(&mut child_pids as *mut Vec<u32> as isize),
+                );
+                for cpid in child_pids {
+                    if cpid == 0 || cpid == owner_pid || cpid == self_pid || !seen_pids.insert(cpid)
+                    {
+                        continue;
+                    }
+                    let Some(cexe) = resolve_exe_name(cpid) else {
+                        continue;
+                    };
+                    if let Some((app_key, display_name)) = canonical_app_info(&cexe) {
+                        result.push((cpid, app_key, cexe, display_name, false));
+                    }
+                }
+                continue;
+            }
+
+            if !seen_pids.insert(owner_pid) {
+                continue;
+            }
+            if let Some((app_key, display_name)) = canonical_app_info(&owner_exe) {
+                result.push((owner_pid, app_key, owner_exe, display_name, false));
+            }
+        }
+    }
+
+    result.sort_by(|a, b| {
+        b.4.cmp(&a.4)
+            .then_with(|| a.3.to_lowercase().cmp(&b.3.to_lowercase()))
+    });
+    result
+}
+
+/// Maps raw process executable names to `(canonical_app_key, friendly_display_name)`,
+/// filtering out OS daemons, shell helpers, and Meld/OBS/StreamerKit (to prevent CUE feedback loops).
+fn canonical_app_info(proc_name: &str) -> Option<(String, String)> {
+    let low = proc_name.trim().to_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+
+    // Exclude Windows OS services, shell hosts, overlays without user audio, OBS, Meld & StreamerKit
+    const IGNORED_EXES: &[&str] = &[
+        "audiodg.exe",
+        "svchost.exe",
+        "conhost.exe",
+        "csrss.exe",
+        "dwm.exe",
+        "explorer.exe",
+        "sihost.exe",
+        "taskhostw.exe",
+        "ctfmon.exe",
+        "fontdrvhost.exe",
+        "runtimebroker.exe",
+        "searchhost.exe",
+        "searchindexer.exe",
+        "startmenuexperiencehost.exe",
+        "shellexperiencehost.exe",
+        "textinputhost.exe",
+        "lockapp.exe",
+        "widgetservice.exe",
+        "widgets.exe",
+        "phoneexperiencehost.exe",
+        "crossdeviceresume.exe",
+        "securityhealthsystray.exe",
+        "securityhealthservice.exe",
+        "smartscreen.exe",
+        "systemsettings.exe",
+        "applicationframehost.exe",
+        "backgroundtaskhost.exe",
+        "dllhost.exe",
+        "rundll32.exe",
+        "nvcontainer.exe",
+        "nvdisplay.container.exe",
+        "nvidia overlay.exe",
+        "nvidia share.exe",
+        "rtkauduservice64.exe",
+        "crashpad_handler.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "windowsterminal.exe",
+        "openconsole.exe",
+        "msedgewebview2.exe",
+        "obs64.exe",
+        "obs32.exe",
+        "meldstudio.exe",
+        "meld.exe",
+        "streamerkit.exe",
+        "streamer-kit.exe",
+    ];
+    if IGNORED_EXES.contains(&low.as_str())
+        || low.contains("meld studio")
+        || low.contains("streamer-kit")
+        || low.contains("streamerkit")
+    {
+        return None;
+    }
+
+    let mapped: (&str, &str) = match low.as_str() {
+        "chrome.exe" => ("chrome.exe", "Google Chrome"),
+        "msedge.exe" => ("msedge.exe", "Microsoft Edge"),
+        "brave.exe" => ("brave.exe", "Brave Browser"),
+        "firefox.exe" => ("firefox.exe", "Mozilla Firefox"),
+        "opera.exe" => ("opera.exe", "Opera Browser"),
+        "vivaldi.exe" => ("vivaldi.exe", "Vivaldi"),
+        "arc.exe" => ("arc.exe", "Arc Browser"),
+        "discord.exe" => ("discord.exe", "Discord"),
+        "discordptb.exe" => ("discordptb.exe", "Discord PTB"),
+        "discordcanary.exe" => ("discordcanary.exe", "Discord Canary"),
+        "whatsapp.exe" | "whatsapp.root.exe" => ("whatsapp.exe", "WhatsApp"),
+        "telegram.exe" => ("telegram.exe", "Telegram"),
+        "teams.exe" | "ms-teams.exe" => ("teams.exe", "Microsoft Teams"),
+        "zoom.exe" => ("zoom.exe", "Zoom"),
+        "spotify.exe" => ("spotify.exe", "Spotify"),
+        "applemusic.exe" => ("applemusic.exe", "Apple Music"),
+        "itunes.exe" => ("itunes.exe", "iTunes"),
+        "vlc.exe" => ("vlc.exe", "VLC Media Player"),
+        "foobar2000.exe" => ("foobar2000.exe", "foobar2000"),
+        "steam.exe" | "steamwebhelper.exe" => ("steam.exe", "Steam"),
+        "overwolf.exe"
+        | "overwolfbrowser.exe"
+        | "overwolfhelper.exe"
+        | "overwolfhelper64.exe" => ("overwolf.exe", "Overwolf"),
+        "awakened poe trade.exe" => ("awakened poe trade.exe", "Awakened PoE Trade"),
+        "pathofexile.exe"
+        | "pathofexilesteam.exe"
+        | "pathofexile_x64.exe"
+        | "pathofexile_x64steam.exe" => (low.as_str(), "Path of Exile"),
+        "pathofexile2.exe" | "pathofexile2steam.exe" => (low.as_str(), "Path of Exile 2"),
+        "valorant-win64-shipping.exe" | "valorant.exe" => {
+            ("valorant-win64-shipping.exe", "VALORANT")
+        }
+        "cs2.exe" => ("cs2.exe", "Counter-Strike 2"),
+        "dota2.exe" => ("dota2.exe", "Dota 2"),
+        "r5apex.exe" | "r5apex_dx12.exe" => (low.as_str(), "Apex Legends"),
+        "overwatch.exe" => ("overwatch.exe", "Overwatch 2"),
+        "league of legends.exe" => ("league of legends.exe", "League of Legends"),
+        "fortniteclient-win64-shipping.exe" => ("fortniteclient-win64-shipping.exe", "Fortnite"),
+        "javaw.exe" => ("javaw.exe", "Minecraft / Java"),
+        "wallpaper64.exe" | "wallpaper32.exe" => (low.as_str(), "Wallpaper Engine"),
+        _ => {
+            let base = proc_name
+                .strip_suffix(".exe")
+                .or_else(|| proc_name.strip_suffix(".EXE"))
+                .unwrap_or(proc_name);
+            let mut chars = base.chars();
+            let pretty = match chars.next() {
+                None => base.to_string(),
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            };
+            return Some((low, pretty));
+        }
+    };
+
+    Some((mapped.0.to_string(), mapped.1.to_string()))
+}
+
+#[cfg(not(windows))]
+fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
+    vec![]
+}
+
+/// Applies per-process Windows session volumes across ALL active `eRender` playback devices in a single pass.
+#[cfg(windows)]
+fn apply_windows_session_volumes(targets: &HashMap<u32, (f32, bool)>) {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{
+        eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+        ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+
+    if targets.is_empty() {
+        return;
+    }
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return;
+        };
+        let Ok(endpoints) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return;
+        };
+        let dev_count = endpoints.GetCount().unwrap_or(0);
+        for d_idx in 0..dev_count {
+            let Ok(device) = endpoints.Item(d_idx) else {
+                continue;
+            };
+            let Ok(manager): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None)
+            else {
+                continue;
+            };
+            let Ok(session_enum) = manager.GetSessionEnumerator() else {
+                continue;
+            };
+            let count = session_enum.GetCount().unwrap_or(0);
+            for i in 0..count {
+                let Ok(ctrl) = session_enum.GetSession(i) else {
+                    continue;
+                };
+                let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                    continue;
+                };
+                let pid = ctrl2.GetProcessId().unwrap_or(0);
+                if let Some(&(volume, muted)) = targets.get(&pid) {
+                    if let Ok(sav) = ctrl.cast::<ISimpleAudioVolume>() {
+                        let cur_v = sav.GetMasterVolume().unwrap_or(-1.0);
+                        let cur_m = sav.GetMute().map(|b| b.as_bool()).unwrap_or(!muted);
+                        let clamped = volume.clamp(0.0, 1.0);
+                        if (cur_v - clamped).abs() > 0.004 {
+                            let _ = sav.SetMasterVolume(clamped, std::ptr::null());
+                        }
+                        if cur_m != muted {
+                            let _ = sav.SetMute(muted, std::ptr::null());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_windows_session_volumes(_targets: &HashMap<u32, (f32, bool)>) {}

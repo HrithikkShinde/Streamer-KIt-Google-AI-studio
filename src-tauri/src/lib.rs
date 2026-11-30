@@ -1,0 +1,1333 @@
+mod chat;
+mod media;
+mod mic;
+mod router;
+mod server;
+mod settings;
+
+use chat::{ChatAggregator, ChatConfig, ChatMessage, ChatOverlayState, ChatStatus};
+use chrono::Utc;
+use media::{MediaConfig, MediaMonitor, NowPlayingInfo};
+use mic::{
+    AudioDeviceInfo, MicDspSettings, MicEngine, MicMeterSnapshot, PersistedMicProfile,
+    SonarMicPreset,
+};
+use router::{
+    cable::{
+        open_url_in_browser, open_windows_sound_panel, rename_virtual_cable_endpoints,
+        repair_virtual_cable_sync, run_bundled_driver_provisioner,
+    },
+    obs::auto_configure_obs,
+    AudioRouter, RouterMeterSnapshot, RouterState, StripConfig,
+};
+use server::{start_overlay_server, OverlayServerState};
+use settings::{
+    get_or_set_physical_mic_volume, AppGlobalSettings, AppSettingsManager, HwMicStatus,
+};
+use std::sync::Arc;
+use tauri::{
+    image::Image,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WindowEvent,
+};
+
+pub struct AppState {
+    pub mic: Arc<MicEngine>,
+    pub router: Arc<AudioRouter>,
+    pub chat: Arc<ChatAggregator>,
+    pub media: Arc<MediaMonitor>,
+    pub app_settings: Arc<AppSettingsManager>,
+    pub server_port: u16,
+}
+
+fn restore_main_window(app: &AppHandle, always_hide_taskbar: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_skip_taskbar(always_hide_taskbar);
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+// --- Global App Settings & Hardware Mic Volume Commands ---
+
+#[tauri::command]
+fn get_app_settings(state: State<'_, AppState>) -> AppGlobalSettings {
+    state.app_settings.get()
+}
+
+#[tauri::command]
+fn update_app_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppGlobalSettings,
+) -> AppGlobalSettings {
+    let saved = state.app_settings.update(settings);
+    state.mic.set_ultra_low_latency(saved.ultra_low_latency);
+
+    if let Some(win) = app.get_webview_window("main") {
+        if win.is_visible().unwrap_or(true) {
+            let _ = win.set_skip_taskbar(saved.always_hide_from_taskbar);
+        }
+    }
+
+    if saved.lock_hw_mic_volume {
+        let pref_input = state.mic.get_profile().selected_input;
+        let pref_ref = if pref_input.is_empty() {
+            None
+        } else {
+            Some(pref_input.as_str())
+        };
+        let _ = get_or_set_physical_mic_volume(pref_ref, Some(saved.hw_mic_target_pct));
+    }
+
+    saved
+}
+
+#[tauri::command]
+fn get_hw_mic_status(state: State<'_, AppState>) -> HwMicStatus {
+    let cfg = state.app_settings.get();
+    let pref_input = state.mic.get_profile().selected_input;
+    let pref_ref = if pref_input.is_empty() {
+        None
+    } else {
+        Some(pref_input.as_str())
+    };
+    if let Some((name, pct, is_def)) = get_or_set_physical_mic_volume(pref_ref, None) {
+        HwMicStatus {
+            device_name: name,
+            volume_pct: pct,
+            is_windows_default: is_def,
+            locked: cfg.lock_hw_mic_volume,
+            target_pct: cfg.hw_mic_target_pct,
+        }
+    } else {
+        HwMicStatus {
+            device_name: "No physical microphone detected".into(),
+            volume_pct: cfg.hw_mic_target_pct,
+            is_windows_default: false,
+            locked: cfg.lock_hw_mic_volume,
+            target_pct: cfg.hw_mic_target_pct,
+        }
+    }
+}
+
+#[tauri::command]
+fn set_hw_mic_volume(
+    state: State<'_, AppState>,
+    volume_pct: u32,
+    lock_volume: Option<bool>,
+) -> HwMicStatus {
+    let clamped = volume_pct.clamp(10, 100);
+    let mut cfg = state.app_settings.get();
+    cfg.hw_mic_target_pct = clamped;
+    if let Some(lock_v) = lock_volume {
+        cfg.lock_hw_mic_volume = lock_v;
+    }
+    let saved = state.app_settings.update(cfg);
+
+    let pref_input = state.mic.get_profile().selected_input;
+    let pref_ref = if pref_input.is_empty() {
+        None
+    } else {
+        Some(pref_input.as_str())
+    };
+
+    if let Some((name, pct, is_def)) = get_or_set_physical_mic_volume(pref_ref, Some(clamped)) {
+        HwMicStatus {
+            device_name: name,
+            volume_pct: pct,
+            is_windows_default: is_def,
+            locked: saved.lock_hw_mic_volume,
+            target_pct: saved.hw_mic_target_pct,
+        }
+    } else {
+        HwMicStatus {
+            device_name: "No physical microphone detected".into(),
+            volume_pct: clamped,
+            is_windows_default: false,
+            locked: saved.lock_hw_mic_volume,
+            target_pct: saved.hw_mic_target_pct,
+        }
+    }
+}
+
+#[tauri::command]
+fn hide_main_to_tray(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_skip_taskbar(true);
+        let _ = win.hide();
+    }
+}
+
+// --- Mic Commands ---
+
+#[tauri::command]
+fn get_mic_presets(state: State<'_, AppState>) -> Vec<SonarMicPreset> {
+    state.mic.all_presets()
+}
+
+#[tauri::command]
+fn get_mic_profile(state: State<'_, AppState>) -> PersistedMicProfile {
+    state.mic.get_profile()
+}
+
+#[tauri::command]
+fn save_mic_profile_prefs(
+    state: State<'_, AppState>,
+    selected_input: String,
+    selected_output: String,
+    auto_start_mic: bool,
+    favorites: Vec<String>,
+) {
+    state.router.release_if_conflicting_with_mic(&selected_output);
+    state.mic.update_profile_prefs(
+        selected_input.clone(),
+        selected_output,
+        auto_start_mic,
+        favorites,
+    );
+    let cfg = state.app_settings.get();
+    if cfg.lock_hw_mic_volume {
+        let pref_ref = if selected_input.is_empty() {
+            None
+        } else {
+            Some(selected_input.as_str())
+        };
+        let _ = get_or_set_physical_mic_volume(pref_ref, Some(cfg.hw_mic_target_pct));
+    }
+}
+
+#[tauri::command]
+fn save_custom_mic_preset(state: State<'_, AppState>, name: String) -> Vec<SonarMicPreset> {
+    state.mic.save_custom_preset(name)
+}
+
+#[tauri::command]
+fn get_mic_settings(state: State<'_, AppState>) -> MicDspSettings {
+    state.mic.settings.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn update_mic_settings(state: State<'_, AppState>, settings: MicDspSettings) -> MicDspSettings {
+    state.mic.update_settings(settings)
+}
+
+#[tauri::command]
+fn apply_mic_preset(state: State<'_, AppState>, preset_id: String) -> Option<MicDspSettings> {
+    state.mic.apply_preset(&preset_id)
+}
+
+#[tauri::command]
+fn start_mic_test_record(state: State<'_, AppState>) -> Result<(), String> {
+    state.mic.start_test_record()
+}
+
+#[tauri::command]
+fn stop_mic_test_record(state: State<'_, AppState>) {
+    state.mic.stop_test_record();
+}
+
+#[tauri::command]
+fn toggle_mic_test_playback(state: State<'_, AppState>) -> Result<bool, String> {
+    state.mic.toggle_test_playback()
+}
+
+#[tauri::command]
+fn list_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
+    (
+        MicEngine::list_input_devices(),
+        MicEngine::list_output_devices(),
+    )
+}
+
+#[tauri::command]
+fn start_mic_engine(
+    state: State<'_, AppState>,
+    input_device: Option<String>,
+    output_device: Option<String>,
+) -> Result<(), String> {
+    if let Some(ref out_dev) = output_device {
+        state.router.release_if_conflicting_with_mic(out_dev);
+    }
+    let cfg = state.app_settings.get();
+    state.mic.set_ultra_low_latency(cfg.ultra_low_latency);
+    if cfg.lock_hw_mic_volume {
+        let _ = get_or_set_physical_mic_volume(input_device.as_deref(), Some(cfg.hw_mic_target_pct));
+    }
+    state.mic.start(input_device, output_device)
+}
+
+#[tauri::command]
+fn stop_mic_engine(state: State<'_, AppState>) {
+    state.mic.stop();
+}
+
+#[derive(serde::Serialize)]
+pub struct FlightCheckStatus {
+    pub mic_running: bool,
+    pub mic_muted: bool,
+    pub hw_mic_locked: bool,
+    pub hw_mic_pct: u32,
+    pub stream_cable_active: bool,
+    pub ghost_hud_capture_hidden: bool,
+    pub connected_chats: u32,
+}
+
+#[tauri::command]
+fn toggle_mic_mute(app: AppHandle, state: State<'_, AppState>) -> bool {
+    let next = !state.mic.is_muted();
+    state.mic.set_muted(next);
+    let _ = app.emit("mic-mute-changed", next);
+    next
+}
+
+#[tauri::command]
+fn set_mic_muted(app: AppHandle, state: State<'_, AppState>, muted: bool) -> bool {
+    state.mic.set_muted(muted);
+    let _ = app.emit("mic-mute-changed", muted);
+    muted
+}
+
+#[tauri::command]
+fn get_flight_check(state: State<'_, AppState>) -> FlightCheckStatus {
+    let app_cfg = state.app_settings.get();
+    let mic_m = state.mic.get_meters();
+    let router_m = state.router.get_meters();
+    let chat_cfg = state.chat.config.lock().map(|g| g.clone()).unwrap_or_default();
+    let chat_st = state.chat.status.lock().map(|g| g.clone()).unwrap_or_default();
+    let connected_chats = u32::from(chat_st.twitch_connected)
+        + u32::from(chat_st.yt_h_connected)
+        + u32::from(chat_st.yt_v_connected)
+        + u32::from(chat_st.kick_connected);
+
+    FlightCheckStatus {
+        mic_running: mic_m.running,
+        mic_muted: mic_m.muted,
+        hw_mic_locked: app_cfg.lock_hw_mic_volume,
+        hw_mic_pct: app_cfg.hw_mic_target_pct,
+        stream_cable_active: router_m.stream_cable_active,
+        ghost_hud_capture_hidden: chat_cfg.hide_from_capture,
+        connected_chats,
+    }
+}
+
+#[tauri::command]
+fn get_mic_meters(state: State<'_, AppState>) -> MicMeterSnapshot {
+    state.mic.get_meters()
+}
+
+// --- Router Commands ---
+
+#[tauri::command]
+fn refresh_audio_router(state: State<'_, AppState>) -> RouterState {
+    state.router.refresh_sessions()
+}
+
+#[tauri::command]
+fn get_router_meters(state: State<'_, AppState>) -> RouterMeterSnapshot {
+    state.router.get_meters()
+}
+
+#[tauri::command]
+fn update_router_strip(state: State<'_, AppState>, strip: StripConfig) -> RouterState {
+    state.router.update_strip(strip)
+}
+
+#[tauri::command]
+fn assign_router_app(
+    state: State<'_, AppState>,
+    app_key: String,
+    strip_id: Option<String>,
+) -> RouterState {
+    state.router.set_app_assignment(app_key, strip_id)
+}
+
+#[tauri::command]
+fn update_router_master(
+    state: State<'_, AppState>,
+    monitor_master_volume: f32,
+    stream_master_volume: f32,
+    monitor_master_muted: bool,
+    stream_privacy_shield: bool,
+    preview_stream_in_headphones: bool,
+    auto_duck_enabled: bool,
+) -> RouterState {
+    state.router.update_master(
+        monitor_master_volume,
+        stream_master_volume,
+        monitor_master_muted,
+        stream_privacy_shield,
+        preview_stream_in_headphones,
+        auto_duck_enabled,
+    )
+}
+
+#[tauri::command]
+async fn auto_setup_obs_audio(
+    state: State<'_, AppState>,
+    obs_port: Option<u16>,
+    password: Option<String>,
+) -> Result<String, String> {
+    let port = obs_port.unwrap_or(4455);
+    auto_configure_obs(port, password, state.server_port).await
+}
+
+#[tauri::command]
+fn get_router_audio_urls(state: State<'_, AppState>) -> (String, String, String) {
+    (
+        format!("http://127.0.0.1:{}/overlay/stream-audio", state.server_port),
+        format!("http://127.0.0.1:{}/overlay/vod-audio", state.server_port),
+        format!("http://127.0.0.1:{}/overlay/music-audio", state.server_port),
+    )
+}
+
+#[tauri::command]
+fn set_router_stream_cable(
+    state: State<'_, AppState>,
+    device_name: String,
+    custom_label: Option<String>,
+) -> RouterState {
+    state.router.set_stream_cable(device_name, custom_label)
+}
+
+#[tauri::command]
+fn rename_stream_cable_windows(
+    state: State<'_, AppState>,
+    selected_device_name: String,
+    new_custom_name: String,
+) -> Result<String, String> {
+    let res = rename_virtual_cable_endpoints(&selected_device_name, &new_custom_name)?;
+    let _ = state
+        .router
+        .set_stream_cable(selected_device_name, Some(new_custom_name));
+    Ok(res)
+}
+
+#[tauri::command]
+async fn install_bundled_stream_driver(
+    state: State<'_, AppState>,
+    custom_name: Option<String>,
+) -> Result<RouterState, String> {
+    let target_label = custom_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Stream Audio".into());
+
+    tokio::task::spawn_blocking(move || run_bundled_driver_provisioner(&target_label))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    Ok(state.router.refresh_sessions())
+}
+
+#[tauri::command]
+async fn repair_virtual_cable_audio(
+    state: State<'_, AppState>,
+    device_name: Option<String>,
+) -> Result<String, String> {
+    let target = device_name
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let msg = tokio::task::spawn_blocking(move || repair_virtual_cable_sync(&target))
+        .await
+        .map_err(|e| e.to_string())??;
+    let _ = state.router.refresh_sessions();
+    Ok(msg)
+}
+
+#[tauri::command]
+fn open_sound_control_panel() {
+    open_windows_sound_panel();
+}
+
+#[tauri::command]
+fn open_external_link(url: String) {
+    open_url_in_browser(&url);
+}
+
+// --- Win32 Ghost HUD Helpers (Capture Exclusion, No-Focus-Steal, Cursor Dodge & OS Hotkeys) ---
+
+#[cfg(windows)]
+fn apply_ghost_hud_win32_flags(
+    win: &tauri::WebviewWindow,
+    hide_from_capture: bool,
+    no_activate: bool,
+) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+        GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_NOACTIVATE,
+        WS_THICKFRAME,
+    };
+
+    let _ = win.set_shadow(false);
+    let _ = win.set_resizable(!no_activate);
+
+    if let Ok(raw) = win.hwnd() {
+        let hwnd = HWND(raw.0 as *mut core::ffi::c_void);
+        unsafe {
+            // 1. Kill Windows 11 DWM 1px border, rounded-corner halo, and non-client frame completely!
+            let border_none: u32 = 0xFFFFFFFE; // DWMWA_COLOR_NONE
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_none as *const u32 as *const core::ffi::c_void,
+                core::mem::size_of::<u32>() as u32,
+            );
+            let corner_square: i32 = 1; // DWMWCP_DONOTROUND (prevents Win11 DWM corner border outline)
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner_square as *const i32 as *const core::ffi::c_void,
+                core::mem::size_of::<i32>() as u32,
+            );
+            let ncrp_disabled: i32 = 1; // DWMNCRP_DISABLED
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &ncrp_disabled as *const i32 as *const core::ffi::c_void,
+                core::mem::size_of::<i32>() as u32,
+            );
+
+            // 2. Capture-exclusion (invisible to Meld Studio, OBS Display Capture & Discord)
+            let affinity = if hide_from_capture {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            };
+            let _ = SetWindowDisplayAffinity(hwnd, affinity);
+
+            // 3. Strip WS_THICKFRAME / WS_BORDER / WS_CAPTION when Locked so ZERO sizing border exists on screen!
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let frame_bits =
+                (WS_BORDER.0 | WS_DLGFRAME.0 | WS_CAPTION.0 | WS_THICKFRAME.0) as isize;
+            let new_win_style = if no_activate {
+                style & !frame_bits
+            } else {
+                (style & !((WS_CAPTION.0 | WS_BORDER.0 | WS_DLGFRAME.0) as isize))
+                    | (WS_THICKFRAME.0 as isize)
+            };
+            if new_win_style != style {
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_win_style);
+            }
+
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex_style = if no_activate {
+                ex_style | (WS_EX_NOACTIVATE.0 as isize)
+            } else {
+                ex_style & !(WS_EX_NOACTIVATE.0 as isize)
+            };
+            if new_ex_style != ex_style {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+            }
+
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn show_ghost_hud_no_focus_steal(win: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SW_SHOWNOACTIVATE,
+    };
+    if let Ok(raw) = win.hwnd() {
+        let hwnd = HWND(raw.0 as *mut core::ffi::c_void);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    } else {
+        let _ = win.show();
+    }
+}
+
+fn sync_and_emit_overlay_state(app: &AppHandle, chat: &Arc<ChatAggregator>) -> ChatOverlayState {
+    let st = chat
+        .overlay_state
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let _ = app.emit("chat-overlay-state", &st);
+    st
+}
+
+fn apply_overlay_visibility_internal(
+    app: &AppHandle,
+    chat: &Arc<ChatAggregator>,
+    visible: bool,
+) -> Result<ChatOverlayState, String> {
+    let (clickthrough, hide_cap) = {
+        let mut ov = chat.overlay_state.lock().map_err(|e| e.to_string())?;
+        ov.visible = visible;
+        if !visible {
+            ov.cursor_hovering = false;
+            ov.peeking = false;
+        }
+        (ov.clickthrough, ov.hide_from_capture)
+    };
+
+    if let Some(win) = app.get_webview_window("chat-overlay") {
+        if visible {
+            #[cfg(windows)]
+            {
+                apply_ghost_hud_win32_flags(&win, hide_cap, clickthrough);
+                if clickthrough {
+                    show_ghost_hud_no_focus_steal(&win);
+                } else {
+                    win.show().map_err(|e| e.to_string())?;
+                    let _ = win.set_always_on_top(true);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                win.show().map_err(|e| e.to_string())?;
+                win.set_always_on_top(true).map_err(|e| e.to_string())?;
+            }
+            let _ = win.set_ignore_cursor_events(clickthrough);
+        } else {
+            win.hide().map_err(|e| e.to_string())?;
+        }
+    }
+
+    Ok(sync_and_emit_overlay_state(app, chat))
+}
+
+fn apply_overlay_clickthrough_internal(
+    app: &AppHandle,
+    chat: &Arc<ChatAggregator>,
+    clickthrough: bool,
+) -> Result<ChatOverlayState, String> {
+    let hide_cap = {
+        let mut ov = chat.overlay_state.lock().map_err(|e| e.to_string())?;
+        ov.clickthrough = clickthrough;
+        if !clickthrough {
+            ov.cursor_hovering = false;
+        }
+        ov.hide_from_capture
+    };
+
+    if let Some(win) = app.get_webview_window("chat-overlay") {
+        // Save new bounds whenever user finishes moving/resizing and locks the HUD!
+        if clickthrough {
+            if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+                let mut cfg = chat.config.lock().map(|g| g.clone()).unwrap_or_default();
+                cfg.overlay_x = Some(pos.x);
+                cfg.overlay_y = Some(pos.y);
+                cfg.overlay_w = Some(size.width.max(220));
+                cfg.overlay_h = Some(size.height.max(180));
+                chat.save_config(cfg);
+            }
+        }
+        win.set_ignore_cursor_events(clickthrough)
+            .map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        apply_ghost_hud_win32_flags(&win, hide_cap, clickthrough);
+        let _ = win.emit("overlay-lock-changed", clickthrough);
+    }
+
+    Ok(sync_and_emit_overlay_state(app, chat))
+}
+
+static PEEK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn trigger_peek_internal(app: &AppHandle, chat: &Arc<ChatAggregator>) -> ChatOverlayState {
+    let gen = PEEK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let need_show = {
+        let mut ov = chat.overlay_state.lock().unwrap_or_else(|e| e.into_inner());
+        let next_peek = !ov.peeking;
+        ov.peeking = next_peek;
+        if next_peek && !ov.visible {
+            ov.visible = true;
+            true
+        } else {
+            false
+        }
+    };
+
+    if need_show {
+        let _ = apply_overlay_visibility_internal(app, chat, true);
+    }
+
+    let st = sync_and_emit_overlay_state(app, chat);
+    if st.peeking {
+        let app_clone = app.clone();
+        let chat_clone = chat.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            if PEEK_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return;
+            }
+            let changed = if let Ok(mut ov) = chat_clone.overlay_state.lock() {
+                if ov.peeking {
+                    ov.peeking = false;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                sync_and_emit_overlay_state(&app_clone, &chat_clone);
+            }
+        });
+    }
+    st
+}
+
+// --- Chat & Overlay Commands ---
+
+#[tauri::command]
+fn get_chat_config(state: State<'_, AppState>) -> ChatConfig {
+    state.chat.config.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn update_chat_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: ChatConfig,
+) -> ChatConfig {
+    state.chat.save_config(config.clone());
+    if let Some(win) = app.get_webview_window("chat-overlay") {
+        let clickthrough = state
+            .chat
+            .overlay_state
+            .lock()
+            .map(|o| o.clickthrough)
+            .unwrap_or(false);
+        #[cfg(windows)]
+        apply_ghost_hud_win32_flags(&win, config.hide_from_capture, clickthrough);
+    }
+    let _ = app.emit("chat-config-updated", &config);
+    sync_and_emit_overlay_state(&app, &state.chat);
+    config
+}
+
+#[tauri::command]
+fn get_chat_status(state: State<'_, AppState>) -> ChatStatus {
+    state.chat.status.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn get_chat_overlay_state(state: State<'_, AppState>) -> ChatOverlayState {
+    state.chat.overlay_state.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn get_recent_chat_messages(state: State<'_, AppState>) -> Vec<ChatMessage> {
+    state.chat.get_recent()
+}
+
+#[tauri::command]
+fn clear_chat_messages(app: AppHandle, state: State<'_, AppState>) {
+    state.chat.clear_recent();
+    let _ = app.emit("chat-cleared", ());
+}
+
+#[tauri::command]
+async fn connect_chats(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: ChatConfig,
+) -> Result<ChatStatus, String> {
+    let st = state.chat.connect(config.clone());
+    let _ = app.emit("chat-config-updated", &config);
+    Ok(st)
+}
+
+#[tauri::command]
+fn disconnect_chats(state: State<'_, AppState>) -> ChatStatus {
+    state.chat.stop_all();
+    state.chat.status.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn send_test_chat_messages(state: State<'_, AppState>) {
+    let streamer_tag = {
+        let name = state.chat.config.lock().unwrap().streamer_name.trim().to_string();
+        if name.is_empty() {
+            "@streamer".to_string()
+        } else {
+            format!("@{}", name.trim_start_matches('@'))
+        }
+    };
+    let samples = vec![
+        ("twitch", "NightOwlTV", "#9146FF", format!("Yo {streamer_tag} that clutch was insane!")),
+        ("yt-h", "TechGamerHD", "#FF4E45", "Watching on horizontal 1440p, audio mix is super clean!".to_string()),
+        ("yt-v", "ShortsViewer99", "#FF8A00", "Found your stream from the YouTube Shorts vertical feed!".to_string()),
+        ("kick", "GreenWave", "#53FC18", "W Ghost HUD — zero screen clutter while gaming!".to_string()),
+    ];
+    for (i, (plat, author, color, text)) in samples.into_iter().enumerate() {
+        state.chat.push_message(ChatMessage {
+            id: format!("test-{}-{}", Utc::now().timestamp_millis(), i),
+            platform: plat.into(),
+            author: author.into(),
+            color: color.into(),
+            text,
+            badges: vec![plat.to_uppercase()],
+            timestamp: Utc::now().to_rfc3339(),
+        });
+    }
+}
+
+#[tauri::command]
+fn set_chat_overlay_visible(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    visible: bool,
+) -> Result<ChatOverlayState, String> {
+    apply_overlay_visibility_internal(&app, &state.chat, visible)
+}
+
+#[tauri::command]
+fn set_chat_overlay_clickthrough(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    clickthrough: bool,
+) -> Result<ChatOverlayState, String> {
+    apply_overlay_clickthrough_internal(&app, &state.chat, clickthrough)
+}
+
+#[tauri::command]
+fn trigger_chat_peek(app: AppHandle, state: State<'_, AppState>) -> ChatOverlayState {
+    trigger_peek_internal(&app, &state.chat)
+}
+
+// --- Media (Spotify / YT Music) Commands ---
+
+#[tauri::command]
+fn get_now_playing(state: State<'_, AppState>) -> NowPlayingInfo {
+    state.media.get_current()
+}
+
+#[tauri::command]
+fn get_media_config(state: State<'_, AppState>) -> MediaConfig {
+    state.media.get_config()
+}
+
+#[tauri::command]
+fn update_media_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: MediaConfig,
+) -> MediaConfig {
+    let saved = state.media.update_config(config);
+    let _ = app.emit("media-config-updated", &saved);
+    saved
+}
+
+#[tauri::command]
+fn set_media_filter(app: AppHandle, state: State<'_, AppState>, mode: String) -> MediaConfig {
+    state.media.set_filter_mode(mode);
+    let saved = state.media.get_config();
+    let _ = app.emit("media-config-updated", &saved);
+    saved
+}
+
+#[tauri::command]
+fn get_overlay_urls(state: State<'_, AppState>) -> (String, String) {
+    (
+        format!("http://127.0.0.1:{}/overlay/chat", state.server_port),
+        format!("http://127.0.0.1:{}/overlay/now-playing", state.server_port),
+    )
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app_settings = Arc::new(AppSettingsManager::new());
+    let init_cfg = app_settings.get();
+
+    let mic = Arc::new(MicEngine::new());
+    mic.set_ultra_low_latency(init_cfg.ultra_low_latency);
+
+    let router = AudioRouter::new(mic.clone());
+    let chat = Arc::new(ChatAggregator::new());
+    let media = Arc::new(MediaMonitor::new());
+    let server_port = 17890_u16;
+
+    media.start_polling();
+
+    let state = AppState {
+        mic: mic.clone(),
+        router: router.clone(),
+        chat: chat.clone(),
+        media: media.clone(),
+        app_settings: app_settings.clone(),
+        server_port,
+    };
+
+    let app_settings_win_evt = app_settings.clone();
+    let app_settings_setup = app_settings.clone();
+    let mic_setup = mic.clone();
+    let router_win_evt = router.clone();
+    let router_setup = router.clone();
+
+    tauri::Builder::default()
+        .manage(state)
+        .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    let cfg = app_settings_win_evt.get();
+                    if cfg.close_to_tray {
+                        api.prevent_close();
+                        let _ = window.set_skip_taskbar(true);
+                        let _ = window.hide();
+                    } else {
+                        router_win_evt.restore_all_sessions_on_exit();
+                        window.app_handle().exit(0);
+                    }
+                }
+                WindowEvent::Resized(_) => {
+                    let cfg = app_settings_win_evt.get();
+                    if cfg.minimize_to_tray && window.is_minimized().unwrap_or(false) {
+                        let _ = window.set_skip_taskbar(true);
+                        let _ = window.hide();
+                    }
+                }
+                _ => {}
+            }
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            // Apply startup tray/taskbar visibility rules
+            let start_cfg = app_settings_setup.get();
+            if let Some(main_win) = app.get_webview_window("main") {
+                if start_cfg.start_minimized_to_tray {
+                    let _ = main_win.set_skip_taskbar(true);
+                    let _ = main_win.hide();
+                } else if start_cfg.always_hide_from_taskbar {
+                    let _ = main_win.set_skip_taskbar(true);
+                }
+            }
+
+            // Apply initial Ghost HUD stream-capture exclusion, saved bounds & DWM borderless flags
+            if let Some(overlay_win) = app.get_webview_window("chat-overlay") {
+                let init_chat_cfg = chat.config.lock().map(|c| c.clone()).unwrap_or_default();
+                if let (Some(w), Some(h)) = (init_chat_cfg.overlay_w, init_chat_cfg.overlay_h) {
+                    let _ = overlay_win
+                        .set_size(tauri::Size::Physical(tauri::PhysicalSize::new(w, h)));
+                }
+                if let (Some(x), Some(y)) = (init_chat_cfg.overlay_x, init_chat_cfg.overlay_y) {
+                    let _ = overlay_win
+                        .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+                }
+                let _ = overlay_win.set_ignore_cursor_events(true);
+                #[cfg(windows)]
+                apply_ghost_hud_win32_flags(&overlay_win, init_chat_cfg.hide_from_capture, true);
+            }
+
+            // Build Windows System Tray Icon + Context Menu
+            let open_item = MenuItem::with_id(app, "open", "Open Streamer Kit", true, None::<&str>)?;
+            let ghost_hud_item = MenuItem::with_id(
+                app,
+                "toggle_ghost_hud",
+                "Toggle Ghost Chat HUD (Alt+G)",
+                true,
+                None::<&str>,
+            )?;
+            let mic80_item = MenuItem::with_id(
+                app,
+                "mic80",
+                "Set Physical Mic Volume to 80%",
+                true,
+                None::<&str>,
+            )?;
+            let bypass_item = MenuItem::with_id(
+                app,
+                "toggle_bypass",
+                "Toggle AI Mic Filter Bypass",
+                true,
+                None::<&str>,
+            )?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Completely", true, None::<&str>)?;
+
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &open_item,
+                    &ghost_hud_item,
+                    &mic80_item,
+                    &bypass_item,
+                    &sep,
+                    &quit_item,
+                ],
+            )?;
+
+            let tray_img = app
+                .default_window_icon()
+                .cloned()
+                .or_else(|| Image::from_bytes(include_bytes!("../icons/icon.png")).ok());
+
+            let cfg_for_menu = app_settings_setup.clone();
+            let mic_for_menu = mic_setup.clone();
+            let router_for_menu = router_setup.clone();
+            let chat_for_menu = chat.clone();
+            let cfg_for_click = app_settings_setup.clone();
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&tray_menu)
+                .tooltip("Streamer Kit — AI Mic, Router & Ghost Chat")
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app_handle, event| match event.id.as_ref() {
+                    "open" => {
+                        let c = cfg_for_menu.get();
+                        restore_main_window(app_handle, c.always_hide_from_taskbar);
+                    }
+                    "toggle_ghost_hud" => {
+                        let cur_vis = chat_for_menu
+                            .overlay_state
+                            .lock()
+                            .map(|o| o.visible)
+                            .unwrap_or(false);
+                        let _ = apply_overlay_visibility_internal(app_handle, &chat_for_menu, !cur_vis);
+                    }
+                    "mic80" => {
+                        let mut c = cfg_for_menu.get();
+                        c.hw_mic_target_pct = 80;
+                        c.lock_hw_mic_volume = true;
+                        let _ = cfg_for_menu.update(c);
+                        let sel_in = mic_for_menu.get_profile().selected_input;
+                        let pref = if sel_in.is_empty() {
+                            None
+                        } else {
+                            Some(sel_in.as_str())
+                        };
+                        let _ = get_or_set_physical_mic_volume(pref, Some(80));
+                        let _ = app_handle.emit("app-settings-updated", ());
+                    }
+                    "toggle_bypass" => {
+                        let mut s = mic_for_menu.settings.lock().unwrap().clone();
+                        s.bypass = !s.bypass;
+                        mic_for_menu.update_settings(s);
+                    }
+                    "quit" => {
+                        router_for_menu.restore_all_sessions_on_exit();
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(move |tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let c = cfg_for_click.get();
+                        restore_main_window(tray.app_handle(), c.always_hide_from_taskbar);
+                    }
+                });
+
+            if let Some(icon) = tray_img {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _tray = tray_builder.build(app)?;
+
+            // 1. Start local OBS HTTP + WebSocket Overlay Server
+            let server_state = OverlayServerState {
+                chat: chat.clone(),
+                media: media.clone(),
+                router: router_setup.clone(),
+            };
+            tauri::async_runtime::spawn(async move {
+                start_overlay_server(server_state, server_port).await;
+            });
+
+            // 2. Bridge Chat broadcast -> spam/blacklist filter -> recent buffer + Tauri events
+            let mut chat_rx = chat.tx.subscribe();
+            let handle_chat = handle.clone();
+            let chat_recent_ref = chat.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(msg) = chat_rx.recv().await {
+                    if chat_recent_ref.is_message_blocked(&msg) {
+                        chat_recent_ref.record_blocked();
+                        continue;
+                    }
+                    chat_recent_ref.record_recent(msg.clone());
+                    let _ = handle_chat.emit("chat-message", &msg);
+                }
+            });
+
+            // 3. Bridge Media broadcast -> Tauri events
+            let mut media_rx = media.tx.subscribe();
+            let handle_media = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(info) = media_rx.recv().await {
+                    let _ = handle_media.emit("media-update", &info);
+                }
+            });
+
+            // 4. Physical PnP Mic Volume Watchdog (runs COM enumeration in spawn_blocking so Tokio worker never stalls!)
+            let cfg_watchdog = app_settings_setup.clone();
+            let mic_watchdog = mic_setup.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let c = cfg_watchdog.get();
+                    if c.lock_hw_mic_volume {
+                        let sel_in = mic_watchdog.get_profile().selected_input;
+                        let target_pct = c.hw_mic_target_pct;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let pref = if sel_in.is_empty() {
+                                None
+                            } else {
+                                Some(sel_in.as_str())
+                            };
+                            let _ = get_or_set_physical_mic_volume(pref, Some(target_pct));
+                        })
+                        .await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            });
+
+            // 5. Ghost HUD Cursor-Proximity Auto-Dodge Monitor (works even while WS_EX_TRANSPARENT click-through is locked!)
+            #[cfg(windows)]
+            {
+                let handle_dodge = handle.clone();
+                let chat_dodge = chat.clone();
+                tauri::async_runtime::spawn(async move {
+                    use windows::Win32::Foundation::{HWND, POINT, RECT};
+                    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+                        let dodge_enabled = chat_dodge
+                            .config
+                            .lock()
+                            .map(|c| c.mouse_dodge_enabled)
+                            .unwrap_or(true);
+                        let (vis, locked, prev_hover) = chat_dodge
+                            .overlay_state
+                            .lock()
+                            .map(|o| (o.visible, o.clickthrough, o.cursor_hovering))
+                            .unwrap_or((false, false, false));
+
+                        if !vis || !locked || !dodge_enabled {
+                            if prev_hover {
+                                if let Ok(mut ov) = chat_dodge.overlay_state.lock() {
+                                    ov.cursor_hovering = false;
+                                }
+                                sync_and_emit_overlay_state(&handle_dodge, &chat_dodge);
+                            }
+                            continue;
+                        }
+
+                        let mut is_inside = false;
+                        if let Some(win) = handle_dodge.get_webview_window("chat-overlay") {
+                            if let Ok(raw) = win.hwnd() {
+                                let hwnd = HWND(raw.0 as *mut core::ffi::c_void);
+                                let mut pt = POINT::default();
+                                let mut rect = RECT::default();
+                                unsafe {
+                                    if GetCursorPos(&mut pt).is_ok()
+                                        && GetWindowRect(hwnd, &mut rect).is_ok()
+                                    {
+                                        is_inside = pt.x >= rect.left
+                                            && pt.x <= rect.right
+                                            && pt.y >= rect.top
+                                            && pt.y <= rect.bottom;
+                                    }
+                                }
+                            }
+                        }
+
+                        if is_inside != prev_hover {
+                            if let Ok(mut ov) = chat_dodge.overlay_state.lock() {
+                                ov.cursor_hovering = is_inside;
+                            }
+                            sync_and_emit_overlay_state(&handle_dodge, &chat_dodge);
+                        }
+                    }
+                });
+            }
+
+            // 6. Anti-Cheat-Safe OS Global Hotkeys (Win32 RegisterHotKey — zero keyboard hooks, 100% Vanguard/VAC/EAC safe)
+            #[cfg(windows)]
+            {
+                let handle_hk = handle.clone();
+                let chat_hk = chat.clone();
+                let mic_hk = mic_setup.clone();
+                std::thread::spawn(move || {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT,
+                    };
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY,
+                    };
+
+                    const HK_PEEK: i32 = 9101; // Alt + C
+                    const HK_LOCK: i32 = 9102; // Alt + L
+                    const HK_SHOW: i32 = 9103; // Alt + G
+                    const HK_MUTE: i32 = 9104; // Alt + M
+
+                    let mut registered = false;
+                    loop {
+                        let want_enabled = chat_hk
+                            .config
+                            .lock()
+                            .map(|c| c.hotkeys_enabled)
+                            .unwrap_or(true);
+
+                        unsafe {
+                            if want_enabled && !registered {
+                                let mods = MOD_ALT | MOD_NOREPEAT;
+                                let _ = RegisterHotKey(None, HK_PEEK, mods, 0x43); // 'C'
+                                let _ = RegisterHotKey(None, HK_LOCK, mods, 0x4C); // 'L'
+                                let _ = RegisterHotKey(None, HK_SHOW, mods, 0x47); // 'G'
+                                let _ = RegisterHotKey(None, HK_MUTE, mods, 0x4D); // 'M'
+                                registered = true;
+                            } else if !want_enabled && registered {
+                                let _ = UnregisterHotKey(None, HK_PEEK);
+                                let _ = UnregisterHotKey(None, HK_LOCK);
+                                let _ = UnregisterHotKey(None, HK_SHOW);
+                                let _ = UnregisterHotKey(None, HK_MUTE);
+                                registered = false;
+                            }
+
+                            let mut msg = MSG::default();
+                            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                                if msg.message == WM_HOTKEY {
+                                    let h = handle_hk.clone();
+                                    let c = chat_hk.clone();
+                                    let m = mic_hk.clone();
+                                    match msg.wParam.0 as i32 {
+                                        HK_PEEK => {
+                                            let _ = handle_hk.run_on_main_thread(move || {
+                                                let _ = trigger_peek_internal(&h, &c);
+                                            });
+                                        }
+                                        HK_LOCK => {
+                                            let _ = handle_hk.run_on_main_thread(move || {
+                                                let cur_lock = c
+                                                    .overlay_state
+                                                    .lock()
+                                                    .map(|o| o.clickthrough)
+                                                    .unwrap_or(false);
+                                                let _ = apply_overlay_clickthrough_internal(
+                                                    &h,
+                                                    &c,
+                                                    !cur_lock,
+                                                );
+                                            });
+                                        }
+                                        HK_SHOW => {
+                                            let _ = handle_hk.run_on_main_thread(move || {
+                                                let cur_vis = c
+                                                    .overlay_state
+                                                    .lock()
+                                                    .map(|o| o.visible)
+                                                    .unwrap_or(false);
+                                                let _ = apply_overlay_visibility_internal(
+                                                    &h,
+                                                    &c,
+                                                    !cur_vis,
+                                                );
+                                            });
+                                        }
+                                        HK_MUTE => {
+                                            let next_muted = !m.is_muted();
+                                            m.set_muted(next_muted);
+                                            let _ = h.emit("mic-mute-changed", next_muted);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+
+                        std::thread::sleep(std::time::Duration::from_millis(55));
+                    }
+                });
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_settings,
+            update_app_settings,
+            get_hw_mic_status,
+            set_hw_mic_volume,
+            hide_main_to_tray,
+            get_mic_presets,
+            get_mic_profile,
+            save_mic_profile_prefs,
+            save_custom_mic_preset,
+            get_mic_settings,
+            update_mic_settings,
+            apply_mic_preset,
+            start_mic_test_record,
+            stop_mic_test_record,
+            toggle_mic_test_playback,
+            list_audio_devices,
+            start_mic_engine,
+            stop_mic_engine,
+            get_mic_meters,
+            toggle_mic_mute,
+            set_mic_muted,
+            get_flight_check,
+            refresh_audio_router,
+            get_router_meters,
+            update_router_strip,
+            assign_router_app,
+            update_router_master,
+            auto_setup_obs_audio,
+            get_router_audio_urls,
+            set_router_stream_cable,
+            rename_stream_cable_windows,
+            install_bundled_stream_driver,
+            repair_virtual_cable_audio,
+            open_sound_control_panel,
+            open_external_link,
+            get_chat_config,
+            update_chat_config,
+            get_chat_status,
+            get_chat_overlay_state,
+            get_recent_chat_messages,
+            clear_chat_messages,
+            connect_chats,
+            disconnect_chats,
+            send_test_chat_messages,
+            set_chat_overlay_visible,
+            set_chat_overlay_clickthrough,
+            trigger_chat_peek,
+            get_now_playing,
+            get_media_config,
+            update_media_config,
+            set_media_filter,
+            get_overlay_urls,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Streamer Kit");
+}
