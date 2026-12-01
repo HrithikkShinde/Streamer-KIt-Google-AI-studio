@@ -289,6 +289,7 @@ async function ensureAudio() {{
 
 let activeWs = null;
 let reconnectTimer = null;
+let lastAudioRetryAt = 0;
 
 async function connectWs() {{
   if (reconnectTimer !== null) {{
@@ -304,7 +305,11 @@ async function connectWs() {{
   ws.binaryType = 'arraybuffer';
   ws.onmessage = (ev) => {{
     if (!node) {{
-      ensureAudio();
+      const now = Date.now();
+      if (now - lastAudioRetryAt >= 2000) {{
+        lastAudioRetryAt = now;
+        ensureAudio();
+      }}
       return;
     }}
     const i16 = new Int16Array(ev.data);
@@ -329,7 +334,12 @@ async function connectWs() {{
 }}
 
 window.addEventListener('click', () => ensureAudio());
-setInterval(() => {{ if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {{}}); }}, 1500);
+const resumeTimer = setInterval(() => {{ if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {{}}); }}, 1500);
+window.addEventListener('beforeunload', () => {{
+  clearInterval(resumeTimer);
+  if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+  if (activeWs) {{ try {{ activeWs.close(); }} catch (_e) {{}} }}
+}});
 connectWs();
 </script>
 </body>
@@ -351,6 +361,18 @@ async fn ws_chat_handler(
 
 async fn handle_chat_ws(mut socket: WebSocket, st: OverlayServerState) {
     let mut rx = st.chat.tx.subscribe();
+    let recent = st.chat.get_recent();
+    let start_idx = recent.len().saturating_sub(25);
+    for msg in &recent[start_idx..] {
+        if st.chat.is_message_blocked(msg) {
+            continue;
+        }
+        if let Ok(json) = serde_json::to_string(msg) {
+            if socket.send(Message::Text(json)).await.is_err() {
+                return;
+            }
+        }
+    }
     loop {
         tokio::select! {
             recv = rx.recv() => match recv {
@@ -498,11 +520,33 @@ async fn chat_overlay_html() -> Html<&'static str> {
     return typeof raw === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(raw.trim()) ? raw.trim() : '#ffffff';
   }
 
+  let activeWs = null;
+  let reconnectTimer = null;
+  let backoffMs = 1000;
+  const seenIds = new Set();
+
   function connect() {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (activeWs && (activeWs.readyState === WebSocket.OPEN || activeWs.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
     const ws = new WebSocket(`ws://${location.host}/ws/chat`);
+    activeWs = ws;
+    ws.onopen = () => { backoffMs = 1000; };
     ws.onmessage = (ev) => {
       let m;
       try { m = JSON.parse(ev.data); } catch { return; }
+      if (m && m.id) {
+        if (seenIds.has(m.id)) return;
+        seenIds.add(m.id);
+        if (seenIds.size > 200) {
+          const first = seenIds.values().next().value;
+          seenIds.delete(first);
+        }
+      }
       const plat = safePlatform(m.platform);
       const el = document.createElement('div');
       el.className = `msg ${plat}`;
@@ -519,8 +563,20 @@ async fn chat_overlay_html() -> Html<&'static str> {
       chat.appendChild(el);
       while (chat.children.length > 35) chat.removeChild(chat.firstChild);
     };
-    ws.onclose = () => setTimeout(connect, 2000);
+    ws.onerror = () => { try { ws.close(); } catch (_e) {} };
+    ws.onclose = () => {
+      if (activeWs === ws) activeWs = null;
+      if (reconnectTimer === null) {
+        const delay = backoffMs;
+        backoffMs = Math.min(8000, backoffMs * 2);
+        reconnectTimer = setTimeout(connect, delay);
+      }
+    };
   }
+  window.addEventListener('beforeunload', () => {
+    if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+    if (activeWs) { try { activeWs.close(); } catch (_e) {} }
+  });
   connect();
 </script>
 </body>
@@ -634,8 +690,21 @@ async fn now_playing_overlay_html() -> Html<&'static str> {
     return '';
   }
 
+  let activeWs = null;
+  let reconnectTimer = null;
+  let backoffMs = 1000;
+
   function connect() {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (activeWs && (activeWs.readyState === WebSocket.OPEN || activeWs.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
     const ws = new WebSocket(`ws://${location.host}/ws/media`);
+    activeWs = ws;
+    ws.onopen = () => { backoffMs = 1000; };
     ws.onmessage = (ev) => {
       let data;
       try { data = JSON.parse(ev.data); } catch { return; }
@@ -670,8 +739,20 @@ async fn now_playing_overlay_html() -> Html<&'static str> {
       lastTick = Date.now();
       renderProgress();
     };
-    ws.onclose = () => setTimeout(connect, 2000);
+    ws.onerror = () => { try { ws.close(); } catch (_e) {} };
+    ws.onclose = () => {
+      if (activeWs === ws) activeWs = null;
+      if (reconnectTimer === null) {
+        const delay = backoffMs;
+        backoffMs = Math.min(8000, backoffMs * 2);
+        reconnectTimer = setTimeout(connect, delay);
+      }
+    };
   }
+  window.addEventListener('beforeunload', () => {
+    if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+    if (activeWs) { try { activeWs.close(); } catch (_e) {} }
+  });
   connect();
 </script>
 </body>

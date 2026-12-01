@@ -89,13 +89,18 @@ describe("Twitch IRC & moderation utilities", () => {
   });
 
   it("enforces bot, command, link, caps, blocked word, and blocked user filters", () => {
-    const cfg = makeChatCfg();
+    const cfg = makeChatCfg({
+      filter_blocked_users: "@TrollUser\nSecondTroll, third_troll",
+      filter_blocked_words: "badword\nspamphrase, forbidden",
+    });
     expect(isChatMessageBlocked(makeMsg({ author: "Nightbot" }), cfg)).toBe(true);
     expect(isChatMessageBlocked(makeMsg({ text: "!uptime" }), cfg)).toBe(true);
     expect(isChatMessageBlocked(makeMsg({ text: "visit https://evil.example" }), cfg)).toBe(true);
     expect(isChatMessageBlocked(makeMsg({ text: "THIS IS ALL CAPS SPAM" }), cfg)).toBe(true);
     expect(isChatMessageBlocked(makeMsg({ text: "contains badword here" }), cfg)).toBe(true);
+    expect(isChatMessageBlocked(makeMsg({ text: "contains spamphrase here" }), cfg)).toBe(true);
     expect(isChatMessageBlocked(makeMsg({ author: "TrollUser" }), cfg)).toBe(true);
+    expect(isChatMessageBlocked(makeMsg({ author: "secondtroll" }), cfg)).toBe(true);
     expect(isChatMessageBlocked(makeMsg({ text: "Nice clutch!" }), cfg)).toBe(false);
   });
 });

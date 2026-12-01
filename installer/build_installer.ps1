@@ -3,16 +3,16 @@ $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
 Write-Host "[1/4] Building Frontend (Vite + TypeScript)..." -ForegroundColor Cyan
-npm.cmd run build
+if (Get-Command bun -ErrorAction SilentlyContinue) {
+    bun run build
+} else {
+    npm.cmd run build
+}
 if ($LASTEXITCODE -ne 0) { throw "Frontend Vite build failed (exit code $LASTEXITCODE)." }
 
 Write-Host "[2/4] Building Release Binary (Rust + Tauri)..." -ForegroundColor Cyan
 if (-not $env:CARGO_TARGET_DIR) {
-    if (Test-Path "D:\") {
-        $env:CARGO_TARGET_DIR = "D:\streamer-kit-target"
-    } else {
-        $env:CARGO_TARGET_DIR = "$Root\src-tauri\target"
-    }
+    $env:CARGO_TARGET_DIR = "$Root\src-tauri\target"
 }
 $targetDir = $env:CARGO_TARGET_DIR
 Push-Location "$Root\src-tauri"
@@ -22,8 +22,15 @@ Pop-Location
 if ($cargoExit -ne 0) { throw "Rust/Tauri release build failed (exit code $cargoExit)." }
 
 Write-Host "[3/4] Updating portable StreamerKit.exe..." -ForegroundColor Cyan
-Get-Process -Name "StreamerKit","streamer-kit" -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 500
+$running = Get-Process -Name "StreamerKit","streamer-kit" -ErrorAction SilentlyContinue
+if ($running) {
+    foreach ($p in $running) {
+        try { [void]$p.CloseMainWindow() } catch {}
+    }
+    Start-Sleep -Milliseconds 700
+    Get-Process -Name "StreamerKit","streamer-kit" -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Milliseconds 300
+}
 Copy-Item "$targetDir\release\streamer-kit.exe" "$Root\StreamerKit.exe" -Force
 
 $iscc = Get-Command iscc -ErrorAction SilentlyContinue

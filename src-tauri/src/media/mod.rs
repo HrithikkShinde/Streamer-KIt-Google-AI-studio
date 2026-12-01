@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use tokio::sync::broadcast;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -79,11 +82,21 @@ fn media_config_path() -> PathBuf {
     crate::settings::resolve_config_path("streamer_kit_media.json")
 }
 
+fn matches_filter_mode(platform: &str, filter_mode: &str) -> bool {
+    match filter_mode {
+        "spotify" => platform == "spotify",
+        "ytmusic" => platform == "ytmusic",
+        "music_only" => platform == "spotify" || platform == "ytmusic",
+        _ => true,
+    }
+}
+
 pub struct MediaMonitor {
     pub current: Arc<Mutex<NowPlayingInfo>>,
     pub tx: broadcast::Sender<NowPlayingInfo>,
     pub overlay_tx: broadcast::Sender<MediaOverlayPayload>,
     pub config: Arc<Mutex<MediaConfig>>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl MediaMonitor {
@@ -100,6 +113,7 @@ impl MediaMonitor {
             tx,
             overlay_tx,
             config: Arc::new(Mutex::new(loaded_cfg)),
+            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -114,8 +128,16 @@ impl MediaMonitor {
         if let Err(e) = crate::settings::atomic_write_json(&media_config_path(), &next) {
             eprintln!("[StreamerKit] {e}");
         }
+        let info = {
+            let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches_filter_mode(&cur.platform, &next.filter_mode) {
+                *cur = NowPlayingInfo::default();
+            }
+            cur.clone()
+        };
+        let _ = self.tx.send(info.clone());
         let _ = self.overlay_tx.send(MediaOverlayPayload {
-            info: self.get_current(),
+            info,
             config: next.clone(),
         });
         next
@@ -139,14 +161,20 @@ impl MediaMonitor {
     }
 
     pub fn start_polling(&self) {
+        self.shutdown.store(false, Ordering::SeqCst);
         let current = self.current.clone();
         let tx = self.tx.clone();
         let overlay_tx = self.overlay_tx.clone();
         let config = self.config.clone();
+        let shutdown = self.shutdown.clone();
 
         std::thread::spawn(move || {
-            run_media_poll_loop(current, tx, overlay_tx, config);
+            run_media_poll_loop(current, tx, overlay_tx, config, shutdown);
         });
+    }
+
+    pub fn stop_polling(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
     }
 }
 
@@ -182,14 +210,24 @@ fn classify_platform(app_id: &str, title: &str, artist: &str, album: &str) -> St
             || lower_artist.contains("disney+")
             || lower_artist.contains("prime video")
             || lower_artist.contains("crunchyroll")
-            || lower_artist.contains("tiktok");
+            || lower_artist.contains("tiktok")
+            || lower_artist.contains("vimeo")
+            || lower_album.contains("podcast")
+            || lower_album.contains("youtube.com");
 
-        if !non_music_video
-            && (!lower_album.trim().is_empty()
-                || lower_artist.contains("youtube music")
-                || lower_title.contains("youtube music")
-                || lower_artist.ends_with(" - topic"))
-        {
+        let explicit_yt_music = lower_artist.contains("youtube music")
+            || lower_title.contains("youtube music")
+            || lower_album.contains("youtube music")
+            || lower_artist.ends_with(" - topic");
+
+        // YouTube Music sets a real album title alongside an artist name (without raw URLs/domain names)
+        let likely_music_album = !lower_album.trim().is_empty()
+            && !lower_artist.trim().is_empty()
+            && !lower_album.contains("http://")
+            && !lower_album.contains("https://")
+            && !lower_album.contains(".com");
+
+        if !non_music_video && (explicit_yt_music || likely_music_album) {
             return "ytmusic".into();
         }
     }
@@ -203,6 +241,7 @@ fn run_media_poll_loop(
     tx: broadcast::Sender<NowPlayingInfo>,
     overlay_tx: broadcast::Sender<MediaOverlayPayload>,
     config: Arc<Mutex<MediaConfig>>,
+    shutdown: Arc<AtomicBool>,
 ) {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -226,7 +265,7 @@ fn run_media_poll_loop(
     let mut last_broadcast_pos_secs: f64 = 0.0;
     let mut last_broadcast_at = std::time::Instant::now();
 
-    loop {
+    while !shutdown.load(Ordering::Relaxed) {
         let cfg = config
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -438,5 +477,6 @@ fn run_media_poll_loop(
     _tx: broadcast::Sender<NowPlayingInfo>,
     _overlay_tx: broadcast::Sender<MediaOverlayPayload>,
     _config: Arc<Mutex<MediaConfig>>,
+    _shutdown: Arc<AtomicBool>,
 ) {
 }

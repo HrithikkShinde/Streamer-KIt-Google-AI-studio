@@ -23,14 +23,14 @@ if ($CustomAdapter -notmatch '^[A-Za-z0-9 _\-\(\)\./&\+]{1,64}$') {
 # 1. Ensure Administrator privileges (standard Windows driver installation UAC prompt)
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    $safeScript = $PSCommandPath.Replace('"', '')
+    $env:STREAMER_KIT_DRIVER_SCRIPT = $PSCommandPath
+    $env:STREAMER_KIT_CUSTOM_DESC = $CustomDesc
+    $env:STREAMER_KIT_CUSTOM_ADAPTER = $CustomAdapter
     $elevArgs = @(
         "-NoProfile",
         "-ExecutionPolicy", "Bypass",
         "-WindowStyle", "Hidden",
-        "-File", "`"$safeScript`"",
-        "-CustomDesc", "`"$CustomDesc`"",
-        "-CustomAdapter", "`"$CustomAdapter`""
+        "-Command", "& `$env:STREAMER_KIT_DRIVER_SCRIPT -CustomDesc `$env:STREAMER_KIT_CUSTOM_DESC -CustomAdapter `$env:STREAMER_KIT_CUSTOM_ADAPTER"
     )
     $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $elevArgs -Verb RunAs -Wait -PassThru
     exit $proc.ExitCode
@@ -359,7 +359,7 @@ function Find-HiFiCableEndpoints {
                 $p = Get-ItemProperty $propPath -ErrorAction SilentlyContinue
                 $drv = "$($p.'{b3f8fa53-0004-438e-9003-51a46e139bfc},6')"
                 $dsc = "$($p.'{a45c254e-df1c-4efd-8020-67d146a850e0},2')"
-                if ($drv -match "Hi-Fi Cable|Streamer Kit" -or $dsc -match "Hi-Fi Cable|Stream Audio") {
+                if ($drv -match "VB-Audio Hi-Fi|Hi-Fi Cable|Streamer Kit" -or $dsc -match "Hi-Fi Cable") {
                     $found.Add("{$prefix}.$guidName")
                 }
             }

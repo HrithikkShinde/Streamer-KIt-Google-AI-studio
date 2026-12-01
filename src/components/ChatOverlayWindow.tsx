@@ -133,10 +133,6 @@ export default function ChatOverlayWindow({ embedded = false }: { embedded?: boo
       if (!cancelled) setOverlayState((prev) => ({ ...prev, clickthrough: ev.payload }));
     });
 
-    const fadeTimer = setInterval(() => {
-      if (!cancelled) setNowTick(Date.now());
-    }, 500);
-
     return () => {
       cancelled = true;
       unlistenMsg.then((f) => f()).catch(() => {});
@@ -144,9 +140,27 @@ export default function ChatOverlayWindow({ embedded = false }: { embedded?: boo
       unlistenCfg.then((f) => f()).catch(() => {});
       unlistenOv.then((f) => f()).catch(() => {});
       unlistenLegacyLock.then((f) => f()).catch(() => {});
-      clearInterval(fadeTimer);
     };
   }, [inDesktopRuntime]);
+
+  const locked = overlayState.clickthrough;
+  const isPeeking = overlayState.peeking;
+  const isDodging = locked && config.mouse_dodge_enabled && overlayState.cursor_hovering;
+  const autoFadeActive =
+    inDesktopRuntime &&
+    locked &&
+    !isPeeking &&
+    (config.auto_fade_secs ?? 0) > 0 &&
+    messages.length > 0;
+
+  useEffect(() => {
+    if (!autoFadeActive) return;
+    setNowTick(Date.now());
+    const fadeTimer = setInterval(() => {
+      setNowTick(Date.now());
+    }, 500);
+    return () => clearInterval(fadeTimer);
+  }, [autoFadeActive]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -154,10 +168,6 @@ export default function ChatOverlayWindow({ embedded = false }: { embedded?: boo
       el.scrollTop = el.scrollHeight;
     }
   }, [messages, overlayState.peeking]);
-
-  const locked = overlayState.clickthrough;
-  const isPeeking = overlayState.peeking;
-  const isDodging = locked && config.mouse_dodge_enabled && overlayState.cursor_hovering;
 
   const visibleMessages = useMemo(() => {
     const maxCount = isPeeking || !locked ? 24 : Math.max(3, config.max_messages || 6);

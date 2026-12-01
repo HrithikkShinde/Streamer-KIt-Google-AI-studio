@@ -114,6 +114,8 @@ export default function SettingsPanel() {
   const [discordHelperMsg, setDiscordHelperMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const savedTimerRef = useRef<number | null>(null);
   const countdownIntervalRef = useRef<number | null>(null);
+  const hwVolTimerRef = useRef<number | null>(null);
+  const pendingHwVolRef = useRef<number | null>(null);
 
   const checkForUpdates = async () => {
     setCheckingUpdates(true);
@@ -217,7 +219,9 @@ export default function SettingsPanel() {
         if (sm) setStreamerStatus(sm);
       }
     };
-    loadAll().catch(() => {});
+    loadAll().catch((e) => {
+      if (!cancelled) setErrorBanner(`Failed to load settings: ${String(e)}`);
+    });
     setCheckingUpdates(true);
     invoke<UpdateCheckResult>("check_for_updates")
       .then((res) => {
@@ -258,6 +262,7 @@ export default function SettingsPanel() {
       clearInterval(id);
       if (savedTimerRef.current !== null) clearTimeout(savedTimerRef.current);
       if (countdownIntervalRef.current !== null) clearInterval(countdownIntervalRef.current);
+      if (hwVolTimerRef.current !== null) clearTimeout(hwVolTimerRef.current);
       unlistenPromise.then((fn) => fn()).catch(() => {});
       unlistenStreamer.then((fn) => fn()).catch(() => {});
     };
@@ -288,6 +293,11 @@ export default function SettingsPanel() {
 
   const applyHwVolume = async (pct: number, lock?: boolean) => {
     setErrorBanner(null);
+    pendingHwVolRef.current = null;
+    if (hwVolTimerRef.current !== null) {
+      clearTimeout(hwVolTimerRef.current);
+      hwVolTimerRef.current = null;
+    }
     try {
       const status = await invoke<HwMicStatus>("set_hw_mic_volume", {
         volumePct: pct,
@@ -305,6 +315,27 @@ export default function SettingsPanel() {
       );
     } catch (e) {
       setErrorBanner(String(e));
+    }
+  };
+
+  const scheduleHwVolume = (pct: number) => {
+    setCfg((prev) => (prev ? { ...prev, hw_mic_target_pct: pct } : prev));
+    pendingHwVolRef.current = pct;
+    if (hwVolTimerRef.current !== null) {
+      clearTimeout(hwVolTimerRef.current);
+    }
+    hwVolTimerRef.current = window.setTimeout(() => {
+      hwVolTimerRef.current = null;
+      const target = pendingHwVolRef.current;
+      if (target !== null) {
+        void applyHwVolume(target);
+      }
+    }, 150);
+  };
+
+  const flushHwVolume = () => {
+    if (pendingHwVolRef.current !== null) {
+      void applyHwVolume(pendingHwVolRef.current);
     }
   };
 
@@ -662,7 +693,9 @@ export default function SettingsPanel() {
               max={100}
               step={1}
               value={cfg.hw_mic_target_pct}
-              onChange={(e) => applyHwVolume(parseInt(e.target.value, 10))}
+              onChange={(e) => scheduleHwVolume(parseInt(e.target.value, 10))}
+              onPointerUp={flushHwVolume}
+              onKeyUp={flushHwVolume}
               className="flex-1 accent-[#5b6ef5]"
             />
             <span className="text-xs font-mono font-bold text-zinc-100 w-12 text-right">

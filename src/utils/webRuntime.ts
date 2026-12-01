@@ -240,7 +240,7 @@ function defaultChatConfig(): ChatConfig {
 function defaultAppSettings(): AppGlobalSettings {
   return {
     close_to_tray: true,
-    minimize_to_tray: false,
+    minimize_to_tray: true,
     always_hide_from_taskbar: false,
     start_minimized_to_tray: false,
     launch_at_startup: false,
@@ -394,7 +394,7 @@ export function isChatMessageBlocked(msg: ChatMessage, cfg: ChatConfig): boolean
   if (cfg.filter_blocked_users) {
     const users = cfg.filter_blocked_users
       .split(/[,\n]/)
-      .map((u) => u.trim().toLowerCase())
+      .map((u) => u.trim().replace(/^@+/, "").toLowerCase())
       .filter(Boolean);
     if (users.includes(authorLow)) return true;
   }

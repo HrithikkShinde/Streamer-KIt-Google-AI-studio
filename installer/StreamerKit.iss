@@ -29,7 +29,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "installstreamcable"; Description: "Install & configure 48 kHz Stream Audio virtual cable (recommended for Meld / OBS)"; GroupDescription: "Audio Drivers:"
+Name: "installstreamcable"; Description: "Install legacy bundled Hi-Fi Cable driver (optional — VB-Audio Virtual Cable is recommended instead)"; GroupDescription: "Audio Drivers:"; Flags: unchecked
 
 [Files]
 Source: "..\StreamerKit.exe"; DestDir: "{app}"; Flags: ignoreversion

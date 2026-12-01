@@ -298,7 +298,11 @@ export default function App() {
 
         <div className="mt-auto pt-3 border-t border-white/10 space-y-2.5">
           <button
-            onClick={() => invoke("hide_main_to_tray").catch(() => {})}
+            onClick={() =>
+              invoke("hide_main_to_tray").catch((e) =>
+                console.error("[StreamerKit] hide_main_to_tray failed:", e)
+              )
+            }
             disabled={!inDesktopRuntime}
             className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-surface-700/80 hover:bg-surface-700 border border-white/10 text-xs font-semibold text-zinc-200 transition disabled:opacity-50 disabled:cursor-not-allowed"
             title="Hide window from Taskbar into the System Tray"
@@ -443,7 +447,11 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() => invoke("toggle_mic_mute").catch(() => {})}
+                onClick={() =>
+                  invoke("toggle_mic_mute").catch((e) =>
+                    console.error("[StreamerKit] toggle_mic_mute failed:", e)
+                  )
+                }
                 className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg font-bold transition ${
                   flight.mic_muted
                     ? "bg-red-600 hover:bg-red-500 text-white animate-pulse"

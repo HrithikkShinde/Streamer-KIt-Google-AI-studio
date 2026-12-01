@@ -728,22 +728,40 @@ pub fn open_windows_sound_panel() {}
 
 pub fn open_url_in_browser(url: &str) {
     let trimmed = url.trim();
-    if trimmed.len() > 2048
-        || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '"' | '\'' | '<' | '>' | '&' | '%' | '|' | '^')
+        })
     {
         return;
     }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return;
+    };
+    let Some(host) = parsed.host_str() else {
+        return;
+    };
+    let is_local_http =
+        parsed.scheme() == "http" && (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"));
+    if parsed.scheme() != "https" && !is_local_http {
+        return;
+    }
+    let normalized = parsed.as_str();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let _ = std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", trimmed])
+            .args(["url.dll,FileProtocolHandler", normalized])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = normalized;
     }
 }
 

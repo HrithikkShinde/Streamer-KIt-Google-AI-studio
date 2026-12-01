@@ -4,6 +4,7 @@ mod mic;
 mod router;
 mod server;
 mod settings;
+mod sha256;
 mod updater;
 
 use chat::{ChatAggregator, ChatConfig, ChatMessage, ChatOverlayState, ChatStatus};
@@ -186,8 +187,8 @@ fn update_app_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     settings: AppGlobalSettings,
-) -> AppGlobalSettings {
-    let saved = state.app_settings.update(settings);
+) -> Result<AppGlobalSettings, String> {
+    let saved = state.app_settings.try_update(settings)?;
     state.mic.set_ultra_low_latency(saved.ultra_low_latency);
 
     if let Some(win) = app.get_webview_window("main") {
@@ -206,7 +207,7 @@ fn update_app_settings(
         let _ = get_or_set_physical_mic_volume(pref_ref, Some(saved.hw_mic_target_pct), false);
     }
 
-    saved
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -235,7 +236,8 @@ async fn install_release_version(
         expected_sha256.as_deref(),
     )
     .await?;
-    // Cleanly stop chat/mic and restore Windows per-app session volumes before Inno Setup replaces StreamerKit.exe
+    // Cleanly stop chat/mic/media and restore Windows per-app session volumes before Inno Setup replaces StreamerKit.exe
+    state.media.stop_polling();
     state.chat.stop_all();
     state.mic.set_user_stopped();
     let router_exit = state.router.clone();
@@ -1470,6 +1472,7 @@ pub fn run() {
     let app_settings_setup = app_settings.clone();
     let mic_win_evt = mic.clone();
     let chat_win_evt = chat.clone();
+    let media_win_evt = media.clone();
     let mic_setup = mic.clone();
     let router_win_evt = router.clone();
     let router_setup = router.clone();
@@ -1492,6 +1495,7 @@ pub fn run() {
                         let _ = window.set_skip_taskbar(true);
                         let _ = window.hide();
                     } else {
+                        media_win_evt.stop_polling();
                         chat_win_evt.stop_all();
                         mic_win_evt.set_user_stopped();
                         router_win_evt.restore_all_sessions_on_exit();

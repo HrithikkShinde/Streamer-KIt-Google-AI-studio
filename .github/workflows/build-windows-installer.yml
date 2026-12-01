@@ -20,13 +20,19 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
 
       - name: Install frontend dependencies
-        run: npm install
+        run: bun install --frozen-lockfile
 
-      - name: Verify TypeScript
-        run: npx tsc --noEmit
+      - name: Verify TypeScript, Lint & Unit Tests
+        run: |
+          bun x tsc --noEmit
+          bun run lint
+          bun run test
 
       - name: Ensure MinGW-w64 and Rust GNU toolchain
         shell: pwsh
@@ -74,6 +80,7 @@ jobs:
         env:
           STREAMER_KIT_BUILD_TAG: v0.1.0-build.${{ github.run_number }}
           STREAMER_KIT_BUILD_NUM: ${{ github.run_number }}
+          STREAMER_KIT_REPO_SLUG: ${{ github.repository }}
         run: .\installer\build_installer.ps1
 
       - name: Upload Installer Artifact

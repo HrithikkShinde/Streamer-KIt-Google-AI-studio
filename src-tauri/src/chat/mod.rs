@@ -321,7 +321,7 @@ impl ChatAggregator {
         }
 
         if !cfg.filter_blocked_users.trim().is_empty() {
-            for u in cfg.filter_blocked_users.split(',') {
+            for u in cfg.filter_blocked_users.split([',', '\n']) {
                 let u_clean = u.trim().trim_start_matches('@').to_lowercase();
                 if !u_clean.is_empty() && author_low == u_clean {
                     return true;
@@ -354,13 +354,13 @@ impl ChatAggregator {
                     }
                 }
             }
-            if alpha >= 12 && (upper * 100 / alpha) >= 75 {
+            if alpha >= 8 && (upper * 100 / alpha) >= 80 {
                 return true;
             }
         }
 
         if !cfg.filter_blocked_words.trim().is_empty() {
-            for w in cfg.filter_blocked_words.split(',') {
+            for w in cfg.filter_blocked_words.split([',', '\n']) {
                 let w_clean = w.trim().to_lowercase();
                 if !w_clean.is_empty() && text_low.contains(&w_clean) {
                     return true;
@@ -498,6 +498,13 @@ async fn run_twitch_irc(
 
         match connect_res {
             Ok(Ok((mut ws, _))) => {
+                let anon_suffix = 10000
+                    + ((std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.subsec_nanos() as u64)
+                        .unwrap_or(0)
+                        ^ (std::process::id() as u64))
+                        % 89999);
                 let init_ok = ws
                     .send(Message::Text(
                         "CAP REQ :twitch.tv/tags twitch.tv/commands".into(),
@@ -506,7 +513,7 @@ async fn run_twitch_irc(
                     .is_ok()
                     && ws.send(Message::Text("PASS SCHMOOPIIE".into())).await.is_ok()
                     && ws
-                        .send(Message::Text("NICK justinfan73921".into()))
+                        .send(Message::Text(format!("NICK justinfan{anon_suffix}")))
                         .await
                         .is_ok()
                     && ws
@@ -769,7 +776,32 @@ async fn run_youtube_chat(
         return;
     }
 
+    let yt_redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while loading YouTube live stream");
+        }
+        let u = attempt.url();
+        let trusted_host = u
+            .host_str()
+            .map(|h| {
+                let low = h.to_ascii_lowercase();
+                low == "youtube.com"
+                    || low.ends_with(".youtube.com")
+                    || low == "youtu.be"
+                    || low == "consent.youtube.com"
+                    || low == "google.com"
+                    || low.ends_with(".google.com")
+            })
+            .unwrap_or(false);
+        if u.scheme() == "https" && trusted_host {
+            attempt.follow()
+        } else {
+            attempt.error("Blocked redirect outside YouTube")
+        }
+    });
+
     let client = reqwest::Client::builder()
+        .redirect(yt_redirect_policy)
         .timeout(std::time::Duration::from_secs(10))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()
@@ -799,7 +831,8 @@ async fn run_youtube_chat(
                         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
             })
             .unwrap_or_default();
-        // Anchor continuation lookup inside `liveChatRenderer` so we never grab comment/recommendation tokens
+        // Anchor continuation lookup strictly inside liveChatRenderer / liveChatContinuation
+        // so non-live pages never pick up comment or recommendation continuation tokens.
         let mut continuation = html
             .find("\"liveChatRenderer\"")
             .and_then(|pos| extract_between(&html[pos..], "\"continuation\":\"", "\""))
@@ -807,7 +840,6 @@ async fn run_youtube_chat(
                 html.find("\"liveChatContinuation\"")
                     .and_then(|pos| extract_between(&html[pos..], "\"continuation\":\"", "\""))
             })
-            .or_else(|| extract_between(&html, "\"continuation\":\"", "\""))
             .unwrap_or_default();
 
         if api_key.is_empty() || continuation.is_empty() {
@@ -1050,22 +1082,40 @@ async fn run_kick_chat(
                 return;
             }
             let url = format!("https://kick.com/api/v2/channels/{channel}");
+            let mut resolve_err: Option<String> = None;
             match client.get(&url).send().await {
                 Ok(resp) => {
-                    if let Ok(v) = resp.json::<serde_json::Value>().await {
-                        if let Some(id) = v["chatroom"]["id"].as_u64() {
-                            resolved_chatroom_id = id.to_string();
+                    let status_code = resp.status();
+                    if !status_code.is_success() {
+                        resolve_err = Some(format!("HTTP {status_code}"));
+                    } else {
+                        match resp.json::<serde_json::Value>().await {
+                            Ok(v) => {
+                                if let Some(id) = v["chatroom"]["id"].as_u64() {
+                                    resolved_chatroom_id = id.to_string();
+                                } else {
+                                    resolve_err = Some("missing chatroom ID in API response".into());
+                                }
+                            }
+                            Err(e) => {
+                                resolve_err = Some(format!("invalid API JSON ({e})"));
+                            }
                         }
                     }
                 }
-                Err(_) => {}
+                Err(e) => {
+                    resolve_err = Some(e.to_string());
+                }
             }
 
             if resolved_chatroom_id.is_empty() {
+                let detail = resolve_err
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
                 if let Ok(mut st) = status.lock() {
                     st.kick_connected = false;
                     st.last_error = Some(format!(
-                        "Kick: could not auto-resolve chatroom ID for '{channel}' (retrying). Enter Kick Chatroom ID directly if blocked."
+                        "Kick: could not auto-resolve chatroom ID for '{channel}'{detail} — retrying. Enter Kick Chatroom ID directly if blocked."
                     ));
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(retry_delay_secs)).await;

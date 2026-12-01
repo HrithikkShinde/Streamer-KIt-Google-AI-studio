@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn default_true() -> bool {
     true
@@ -107,12 +110,14 @@ pub fn atomic_write_json<T: Serialize>(path: &std::path::Path, value: &T) -> Res
     }
     let json = serde_json::to_string_pretty(value)
         .map_err(|e| format!("Failed to serialize config {}: {e}", path.display()))?;
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        "{}.tmp.{}",
+        "{}.tmp.{}.{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config.json"),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let tmp_path = path.with_file_name(tmp_name);
     {
@@ -155,7 +160,9 @@ impl AppSettingsManager {
 
         // Only populate startup registry on boot if missing (or remove if disabled) so running
         // a portable StreamerKit.exe from Downloads never overwrites an installed Program Files path.
-        sync_windows_startup_registry(loaded.launch_at_startup, true);
+        if let Err(e) = sync_windows_startup_registry(loaded.launch_at_startup, true) {
+            eprintln!("[StreamerKit] Startup registry sync failed on boot: {e}");
+        }
 
         Self {
             inner: Arc::new(Mutex::new(loaded)),
@@ -166,7 +173,7 @@ impl AppSettingsManager {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn update(&self, mut next: AppGlobalSettings) -> AppGlobalSettings {
+    pub fn try_update(&self, mut next: AppGlobalSettings) -> Result<AppGlobalSettings, String> {
         next.hw_mic_target_pct = next.hw_mic_target_pct.clamp(10, 100);
         if parse_discord_hotkey_vks(&next.streamer_mode_discord_hotkey).is_none() {
             next.streamer_mode_discord_hotkey = default_discord_hotkey();
@@ -177,15 +184,23 @@ impl AppSettingsManager {
             .map(|g| g.launch_at_startup)
             .unwrap_or(next.launch_at_startup);
         if next.launch_at_startup != prev_launch {
-            sync_windows_startup_registry(next.launch_at_startup, false);
+            sync_windows_startup_registry(next.launch_at_startup, false)?;
         }
         if let Ok(mut g) = self.inner.lock() {
             *g = next.clone();
         }
-        if let Err(e) = atomic_write_json(&app_settings_path(), &next) {
-            eprintln!("[StreamerKit] {e}");
+        atomic_write_json(&app_settings_path(), &next)?;
+        Ok(next)
+    }
+
+    pub fn update(&self, next: AppGlobalSettings) -> AppGlobalSettings {
+        match self.try_update(next.clone()) {
+            Ok(saved) => saved,
+            Err(e) => {
+                eprintln!("[StreamerKit] Settings update error: {e}");
+                self.get()
+            }
         }
-        next
     }
 }
 
@@ -356,8 +371,12 @@ pub fn get_or_set_physical_mic_volume(
 }
 
 #[cfg(windows)]
-pub fn sync_windows_startup_registry(enable: bool, preserve_existing_valid_path: bool) {
+pub fn sync_windows_startup_registry(
+    enable: bool,
+    preserve_existing_valid_path: bool,
+) -> Result<(), String> {
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
         HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
@@ -371,73 +390,105 @@ pub fn sync_windows_startup_registry(enable: bool, preserve_existing_valid_path:
         let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
         let val_name = to_wide_null("StreamerKit");
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
+        let open_res = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
             0,
             KEY_QUERY_VALUE | KEY_SET_VALUE,
             &mut hkey,
-        )
-        .is_ok()
-        {
-            if enable {
-                let mut skip_write = false;
-                if preserve_existing_valid_path {
-                    let mut buf = vec![0u8; 1024];
-                    let mut len = buf.len() as u32;
-                    if RegQueryValueExW(
-                        hkey,
-                        PCWSTR(val_name.as_ptr()),
-                        None,
-                        None,
-                        Some(buf.as_mut_ptr()),
-                        Some(&mut len),
-                    )
-                    .is_ok()
-                        && len >= 2
-                    {
-                        let u16_len = (len as usize) / 2;
-                        let wide: Vec<u16> = buf[..u16_len * 2]
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        let existing = String::from_utf16_lossy(&wide)
-                            .trim_end_matches('\0')
-                            .trim()
-                            .trim_matches('"')
-                            .to_string();
-                        if !existing.is_empty() && std::path::Path::new(&existing).exists() {
-                            skip_write = true;
-                        }
+        );
+        if open_res.is_err() {
+            return Err(format!(
+                "Could not open Windows Startup registry key (code {}).",
+                open_res.0
+            ));
+        }
+
+        let op_result: Result<(), String> = if enable {
+            let mut skip_write = false;
+            if preserve_existing_valid_path {
+                let mut buf = vec![0u8; 1024];
+                let mut len = buf.len() as u32;
+                if RegQueryValueExW(
+                    hkey,
+                    PCWSTR(val_name.as_ptr()),
+                    None,
+                    None,
+                    Some(buf.as_mut_ptr()),
+                    Some(&mut len),
+                )
+                .is_ok()
+                    && len >= 2
+                {
+                    let u16_len = (len as usize) / 2;
+                    let wide: Vec<u16> = buf[..u16_len * 2]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let existing = String::from_utf16_lossy(&wide)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .trim_matches('"')
+                        .to_string();
+                    if !existing.is_empty() && std::path::Path::new(&existing).exists() {
+                        skip_write = true;
                     }
                 }
-                if !skip_write {
-                    if let Ok(exe_path) = std::env::current_exe() {
+            }
+            if !skip_write {
+                match std::env::current_exe() {
+                    Ok(exe_path) => {
                         let cmd = format!("\"{}\"", exe_path.display());
                         let wide_val = to_wide_null(&cmd);
                         let byte_slice = std::slice::from_raw_parts(
                             wide_val.as_ptr() as *const u8,
                             wide_val.len() * 2,
                         );
-                        let _ = RegSetValueExW(
+                        let set_res = RegSetValueExW(
                             hkey,
                             PCWSTR(val_name.as_ptr()),
                             0,
                             REG_SZ,
                             Some(byte_slice),
                         );
+                        if set_res.is_err() {
+                            Err(format!(
+                                "Windows blocked writing the Startup registry entry (code {}).",
+                                set_res.0
+                            ))
+                        } else {
+                            Ok(())
+                        }
                     }
+                    Err(e) => Err(format!("Could not locate StreamerKit executable path: {e}")),
                 }
             } else {
-                let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+                Ok(())
             }
-            let _ = RegCloseKey(hkey);
-        }
+        } else {
+            let del_res = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            if del_res.is_err() && del_res != ERROR_FILE_NOT_FOUND {
+                Err(format!(
+                    "Windows blocked removing the Startup registry entry (code {}).",
+                    del_res.0
+                ))
+            } else {
+                Ok(())
+            }
+        };
+
+        let _ = RegCloseKey(hkey);
+        op_result
     }
 }
 
 #[cfg(not(windows))]
-pub fn sync_windows_startup_registry(_enable: bool, _preserve_existing_valid_path: bool) {}
+pub fn sync_windows_startup_registry(
+    _enable: bool,
+    _preserve_existing_valid_path: bool,
+) -> Result<(), String> {
+    Ok(())
+}
 
 /// Strictly validates and parses a Discord global keybind string (e.g. `"Ctrl+Shift+Alt+F9"`)
 /// into `(modifier_vks, main_key_vk)` using an explicit allowlist.
