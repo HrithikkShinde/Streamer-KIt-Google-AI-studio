@@ -16,11 +16,10 @@ fn compute_obs_auth(password: &str, salt: &str, challenge: &str) -> String {
     b64.encode(sha256_bytes(resp_raw.as_bytes()))
 }
 
-pub async fn auto_configure_obs(
-    obs_port: u16,
-    password: Option<String>,
-    overlay_port: u16,
-) -> Result<String, String> {
+type ObsWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_obs_ws(obs_port: u16, password: Option<String>) -> Result<ObsWsStream, String> {
     let url = format!("ws://127.0.0.1:{obs_port}");
     let (mut ws, _) = tokio::time::timeout(std::time::Duration::from_secs(3), connect_async(&url))
         .await
@@ -37,7 +36,6 @@ pub async fn auto_configure_obs(
 
     const OBS_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
-    // 1. Receive Hello (Op 0)
     let hello_txt = tokio::time::timeout(OBS_IO_TIMEOUT, ws.next())
         .await
         .map_err(|_| "Timed out waiting for OBS WebSocket Hello handshake.".to_string())?
@@ -65,7 +63,6 @@ pub async fn auto_configure_obs(
         None
     };
 
-    // 2. Send Identify (Op 1)
     let mut identify_d = json!({ "rpcVersion": 1 });
     if let Some(a) = auth_field {
         identify_d["authentication"] = Value::String(a);
@@ -80,7 +77,6 @@ pub async fn auto_configure_obs(
     .map_err(|_| "Timed out sending OBS Identify message.".to_string())?
     .map_err(|e| e.to_string())?;
 
-    // 3. Wait for Identified (Op 2)
     let ident_resp = tokio::time::timeout(OBS_IO_TIMEOUT, ws.next())
         .await
         .map_err(|_| "Timed out waiting for OBS authentication response.".to_string())?
@@ -93,47 +89,97 @@ pub async fn auto_configure_obs(
         return Err("OBS WebSocket authentication failed — double-check your password.".into());
     }
 
-    // Helper to send a request (Op 6) and wait for matching response (Op 7) with a strict deadline
-    async fn obs_req(
-        ws: &mut tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        req_id: &str,
-        req_type: &str,
-        req_data: Value,
-    ) -> Result<Value, String> {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
-        let payload = json!({
-            "op": 6,
-            "d": {
-                "requestType": req_type,
-                "requestId": req_id,
-                "requestData": req_data
-            }
-        });
-        tokio::time::timeout_at(deadline, ws.send(Message::Text(payload.to_string())))
-            .await
-            .map_err(|_| format!("Timed out sending OBS request '{req_type}'."))?
-            .map_err(|e| e.to_string())?;
+    Ok(ws)
+}
 
-        loop {
-            let next_msg = tokio::time::timeout_at(deadline, ws.next())
-                .await
-                .map_err(|_| format!("Timed out waiting for OBS reply to '{req_type}'."))?;
-            let Some(Ok(msg)) = next_msg else {
-                return Err("Lost connection to OBS".into());
-            };
-            if let Ok(txt) = msg.into_text() {
-                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    if v.get("op").and_then(|o| o.as_u64()) == Some(7)
-                        && v.pointer("/d/requestId").and_then(|r| r.as_str()) == Some(req_id)
-                    {
-                        return Ok(v);
-                    }
+async fn obs_req(
+    ws: &mut ObsWsStream,
+    req_id: &str,
+    req_type: &str,
+    req_data: Value,
+) -> Result<Value, String> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    let payload = json!({
+        "op": 6,
+        "d": {
+            "requestType": req_type,
+            "requestId": req_id,
+            "requestData": req_data
+        }
+    });
+    tokio::time::timeout_at(deadline, ws.send(Message::Text(payload.to_string())))
+        .await
+        .map_err(|_| format!("Timed out sending OBS request '{req_type}'."))?
+        .map_err(|e| e.to_string())?;
+
+    loop {
+        let next_msg = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .map_err(|_| format!("Timed out waiting for OBS reply to '{req_type}'."))?;
+        let Some(Ok(msg)) = next_msg else {
+            return Err("Lost connection to OBS".into());
+        };
+        if let Ok(txt) = msg.into_text() {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if v.get("op").and_then(|o| o.as_u64()) == Some(7)
+                    && v.pointer("/d/requestId").and_then(|r| r.as_str()) == Some(req_id)
+                {
+                    return Ok(v);
                 }
             }
         }
     }
+}
+
+/// Switches the active OBS program scene and returns the previously active scene name
+/// (so timed rewards/commands can restore it cleanly).
+pub async fn switch_obs_scene(
+    obs_port: u16,
+    password: Option<String>,
+    target_scene: &str,
+) -> Result<String, String> {
+    let clean_target = target_scene.trim();
+    if clean_target.is_empty() {
+        return Err("Target OBS scene name is empty.".into());
+    }
+    let mut ws = connect_obs_ws(obs_port, password).await?;
+    let cur_resp = obs_req(&mut ws, "bot-get-scene", "GetCurrentProgramScene", json!({})).await?;
+    let prev_scene = cur_resp
+        .pointer("/d/responseData/currentProgramSceneName")
+        .or_else(|| cur_resp.pointer("/d/responseData/sceneName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let set_resp = obs_req(
+        &mut ws,
+        "bot-set-scene",
+        "SetCurrentProgramScene",
+        json!({ "sceneName": clean_target }),
+    )
+    .await?;
+    let _ = ws.close(None).await;
+
+    if set_resp
+        .pointer("/d/requestStatus/result")
+        .and_then(|b| b.as_bool())
+        == Some(false)
+    {
+        let reason = set_resp
+            .pointer("/d/requestStatus/comment")
+            .and_then(|v| v.as_str())
+            .unwrap_or("OBS could not find or switch to that scene");
+        return Err(format!("Failed to switch OBS scene to '{clean_target}': {reason}"));
+    }
+    Ok(prev_scene)
+}
+
+pub async fn auto_configure_obs(
+    obs_port: u16,
+    password: Option<String>,
+    overlay_port: u16,
+) -> Result<String, String> {
+    let mut ws = connect_obs_ws(obs_port, password).await?;
 
     // 4. Get current active scene
     let scene_resp = obs_req(&mut ws, "get-scene", "GetCurrentProgramScene", json!({})).await?;

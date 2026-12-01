@@ -268,20 +268,41 @@ function SonarToggle({
   );
 }
 
+interface MicInitCache {
+  presets: SonarMicPreset[];
+  settings: MicDspSettings;
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
+  selectedInput: string;
+  selectedOutput: string;
+  autoStartMic: boolean;
+  favorites: string[];
+}
+
+let micInitCache: MicInitCache | null = null;
+
 export default function MicPanel() {
-  const [presets, setPresets] = useState<SonarMicPreset[]>([]);
-  const [settings, setSettings] = useState<MicDspSettings | null>(null);
-  const [inputs, setInputs] = useState<AudioDeviceInfo[]>([]);
-  const [outputs, setOutputs] = useState<AudioDeviceInfo[]>([]);
-  const [selectedInput, setSelectedInput] = useState("");
-  const [selectedOutput, setSelectedOutput] = useState("None (Metering Only)");
-  const [autoStartMic, setAutoStartMic] = useState(false);
-  const [favorites, setFavorites] = useState<string[]>([
-    "Clarity High Pitch",
-    "Flat",
-    "Alias Pro - Boom Arm",
-    "Broadcast Low Pitch",
-  ]);
+  const [presets, setPresets] = useState<SonarMicPreset[]>(() => micInitCache?.presets ?? []);
+  const [settings, setSettings] = useState<MicDspSettings | null>(
+    () => micInitCache?.settings ?? null
+  );
+  const [inputs, setInputs] = useState<AudioDeviceInfo[]>(() => micInitCache?.inputs ?? []);
+  const [outputs, setOutputs] = useState<AudioDeviceInfo[]>(() => micInitCache?.outputs ?? []);
+  const [selectedInput, setSelectedInput] = useState(() => micInitCache?.selectedInput ?? "");
+  const [selectedOutput, setSelectedOutput] = useState(
+    () => micInitCache?.selectedOutput ?? "None (Metering Only)"
+  );
+  const [autoStartMic, setAutoStartMic] = useState(() => micInitCache?.autoStartMic ?? false);
+  const [favorites, setFavorites] = useState<string[]>(
+    () =>
+      micInitCache?.favorites ?? [
+        "Clarity High Pitch",
+        "Flat",
+        "Alias Pro - Boom Arm",
+        "Broadcast Low Pitch",
+      ]
+  );
+  const [initRetrySeq, setInitRetrySeq] = useState(0);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState("");
   const [saveModalOpen, setSaveModalOpen] = useState(false);
@@ -347,40 +368,82 @@ export default function MicPanel() {
   useEffect(() => {
     if (!inDesktopRuntime) return;
     let cancelled = false;
+    let loadedProfile: PersistedMicProfile | null = null;
+
+    // 1. Instant in-memory load so the 11-Stage DSP console renders in <1ms
     Promise.all([
       invoke<SonarMicPreset[]>("get_mic_presets"),
       invoke<PersistedMicProfile>("get_mic_profile"),
-      invoke<[AudioDeviceInfo[], AudioDeviceInfo[]]>("list_audio_devices"),
     ])
-      .then(([pr, prof, [ins, outs]]) => {
+      .then(([pr, prof]) => {
         if (cancelled) return;
+        loadedProfile = prof;
+        setError(null);
         setPresets(pr);
         setSettings(prof.settings);
-        setInputs(ins);
-        setOutputs(outs);
         setAutoStartMic(prof.auto_start_mic);
         if (prof.favorites?.length) setFavorites(prof.favorites);
-
-        const defIn =
-          prof.selected_input && ins.some((d) => d.name === prof.selected_input)
-            ? prof.selected_input
-            : ins.find((d) => d.is_default)?.name ?? ins[0]?.name ?? "";
-        setSelectedInput(defIn);
-
-        if (prof.selected_output && outs.some((d) => d.name === prof.selected_output)) {
-          setSelectedOutput(prof.selected_output);
-        } else {
-          const vb = outs.find((d) => d.name.toLowerCase().includes("cable input"));
-          if (vb) setSelectedOutput(vb.name);
-        }
+        if (prof.selected_input) setSelectedInput(prof.selected_input);
+        if (prof.selected_output) setSelectedOutput(prof.selected_output);
+        micInitCache = {
+          presets: pr,
+          settings: prof.settings,
+          inputs: micInitCache?.inputs ?? [],
+          outputs: micInitCache?.outputs ?? [],
+          selectedInput: prof.selected_input || micInitCache?.selectedInput || "",
+          selectedOutput:
+            prof.selected_output || micInitCache?.selectedOutput || "None (Metering Only)",
+          autoStartMic: prof.auto_start_mic,
+          favorites: prof.favorites?.length ? prof.favorites : micInitCache?.favorites ?? [],
+        };
       })
       .catch((e) => {
         if (!cancelled) setError(String(e));
       });
+
+    // 2. Non-blocking background Windows WASAPI device scan (never blocks UI mount!)
+    invoke<[AudioDeviceInfo[], AudioDeviceInfo[]]>("list_audio_devices")
+      .then(([ins, outs]) => {
+        if (cancelled) return;
+        setInputs(ins);
+        setOutputs(outs);
+
+        const profIn = loadedProfile?.selected_input ?? micInitCache?.selectedInput ?? "";
+        const profOut = loadedProfile?.selected_output ?? micInitCache?.selectedOutput ?? "";
+
+        const defIn =
+          profIn && ins.some((d) => d.name === profIn)
+            ? profIn
+            : ins.find((d) => d.is_default)?.name ?? ins[0]?.name ?? "";
+        if (defIn) setSelectedInput(defIn);
+
+        let resolvedOut = profOut || "None (Metering Only)";
+        if (profOut && outs.some((d) => d.name === profOut)) {
+          resolvedOut = profOut;
+        } else {
+          const vb = outs.find((d) => d.name.toLowerCase().includes("cable input"));
+          if (vb) resolvedOut = vb.name;
+        }
+        setSelectedOutput(resolvedOut);
+
+        if (micInitCache) {
+          micInitCache = {
+            ...micInitCache,
+            inputs: ins,
+            outputs: outs,
+            selectedInput: defIn || micInitCache.selectedInput,
+            selectedOutput: resolvedOut,
+          };
+        }
+      })
+      .catch(() => {
+        // Keep UI interactive even if Windows audio enumeration is temporarily busy
+      });
+
     return () => {
       cancelled = true;
     };
-  }, [inDesktopRuntime]);
+  }, [inDesktopRuntime, initRetrySeq]);
 
   useEffect(() => {
     if (!inDesktopRuntime) return;
@@ -743,7 +806,26 @@ export default function MicPanel() {
   }
 
   if (!settings) {
-    return <div className="p-8 text-zinc-400">Loading 11-Stage Broadcast Mic DSP...</div>;
+    return (
+      <div className="p-8 space-y-3 text-zinc-400">
+        <div>Loading 11-Stage Broadcast Mic DSP...</div>
+        {error && (
+          <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200 flex items-center justify-between gap-3">
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setError(null);
+                setInitRetrySeq((n) => n + 1);
+              }}
+              className="px-3 py-1 rounded bg-rose-500/25 hover:bg-rose-500/35 font-semibold text-white"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+      </div>
+    );
   }
 
   const aiOn = settings.ai_noise_canceling.enabled;

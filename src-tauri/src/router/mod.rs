@@ -418,17 +418,9 @@ impl AudioRouter {
         }
     }
 
-    /// Lightweight state snapshot reusing cached audio device enumeration so continuous fader drags
-    /// never block on `cpal::output_devices()` or `EnumWindows`.
-    fn get_state_fast(&self) -> RouterState {
-        let has_cache = self
-            .cached_cable_options
-            .lock()
-            .map(|c| !c.is_empty())
-            .unwrap_or(false);
-        if !has_cache {
-            return self.get_state();
-        }
+    /// Zero-blocking instant state snapshot strictly from in-memory caches.
+    /// Guarantees the Audio Router UI renders immediately in <1ms without waiting on Windows COM/WASAPI scans.
+    pub fn get_state_instant(&self) -> RouterState {
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let available_apps = self
             .discovered_apps
@@ -462,6 +454,36 @@ impl AudioRouter {
             cable_options,
             stream_cable_active: self.cable_active.load(Ordering::Relaxed),
         }
+    }
+
+    pub fn import_persisted_config(&self, mut next: RouterPersistedConfig) -> RouterState {
+        if !next.manual_v2 || next.strips.len() != 4 {
+            next.strips = default_strips();
+            next.manual_v2 = true;
+        }
+        next.app_assignments
+            .retain(|_, strip_id| STRIP_IDS.contains(&strip_id.as_str()));
+        {
+            let mut g = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            *g = next;
+        }
+        self.cable_version.fetch_add(1, Ordering::SeqCst);
+        self.save_config();
+        self.get_state_instant()
+    }
+
+    /// Lightweight state snapshot reusing cached audio device enumeration so continuous fader drags
+    /// never block on `cpal::output_devices()` or `EnumWindows`.
+    fn get_state_fast(&self) -> RouterState {
+        let has_cache = self
+            .cached_cable_options
+            .lock()
+            .map(|c| !c.is_empty())
+            .unwrap_or(false);
+        if !has_cache {
+            return self.get_state();
+        }
+        self.get_state_instant()
     }
 
     /// Applies updated Windows session volumes immediately using the cached `discovered_apps` PID list,
@@ -1045,11 +1067,19 @@ impl AudioRouter {
     }
 
     fn spawn_mixer_engine(router: Arc<Self>, mic: Arc<MicEngine>) {
-        // Dedicated 500ms Windows COM/EnumWindows session discovery thread so the 10ms audio loop never stalls!
+        // Dedicated 500ms Windows COM/EnumWindows session discovery & cable cache warming thread
+        // so neither the 10ms audio loop nor the UI thread ever stalls on WASAPI/COM enumeration!
         let router_sync = router.clone();
-        std::thread::spawn(move || loop {
-            router_sync.sync_windows_sessions_now();
-            std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::spawn(move || {
+            let mut ticks: u64 = 0;
+            loop {
+                router_sync.sync_windows_sessions_now();
+                if ticks % 10 == 0 {
+                    let _ = router_sync.get_state();
+                }
+                ticks = ticks.wrapping_add(1);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         });
 
         std::thread::spawn(move || {

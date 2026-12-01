@@ -21,15 +21,19 @@ import {
   Shield,
   ShieldCheck,
   X,
+  Bot,
 } from "lucide-react";
 import MicPanel from "./components/MicPanel";
 import RouterPanel from "./components/RouterPanel";
 import ChatPanel from "./components/ChatPanel";
+import BotPanel from "./components/BotPanel";
 import MusicPanel from "./components/MusicPanel";
 import SettingsPanel from "./components/SettingsPanel";
 import ChatOverlayWindow from "./components/ChatOverlayWindow";
 import type {
   AudioRecoveryEvent,
+  BotSoundEvent,
+  BotTtsEvent,
   ChatConfig,
   ChatMessage,
   ChatOverlayState,
@@ -39,17 +43,19 @@ import type {
 } from "./types";
 import {
   isDirectMentionOrSuperChat,
+  playBotSoundAlert,
   playHeadphoneChime,
   playMuteBeep,
   speakPrivateWhisperTts,
 } from "./utils/chatAudio";
 
-type Tab = "mic" | "router" | "chat" | "music" | "settings";
+type Tab = "mic" | "router" | "chat" | "bot" | "music" | "settings";
 
 const TABS: { id: Tab; label: string; sub: string; icon: typeof Mic }[] = [
   { id: "mic", label: "AI Mic Filter", sub: "Sonar Presets & Gate", icon: Mic },
   { id: "router", label: "Audio Router", sub: "Wave Link Dual-Mix", icon: SlidersHorizontal },
   { id: "chat", label: "Stream Chat", sub: "Ghost HUD & Whisper TTS", icon: MessageSquare },
+  { id: "bot", label: "Bot & Rewards", sub: "Commands, Points & Twitch", icon: Bot },
   { id: "music", label: "Now Playing", sub: "Spotify & YT Music", icon: Music },
   { id: "settings", label: "App Settings", sub: "Tray, 80% Mic & Latency", icon: Settings },
 ];
@@ -241,10 +247,33 @@ export default function App() {
       }
     });
 
+    const unlistenBotTts = listen<BotTtsEvent>("bot-tts-event", (ev) => {
+      if (cancelled || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+      const raw = (ev.payload.text || "").trim();
+      if (!raw) return;
+      const clamped = raw.slice(0, 220);
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(clamped);
+        utter.volume = Math.min(1, Math.max(0.1, chatCfgRef.current?.tts_volume ?? 0.75));
+        utter.rate = Math.min(1.8, Math.max(0.7, chatCfgRef.current?.tts_rate ?? 1.05));
+        window.speechSynthesis.speak(utter);
+      } catch {
+        // Ignore browser speechSynthesis restrictions
+      }
+    });
+
+    const unlistenBotSound = listen<BotSoundEvent>("bot-sound-event", (ev) => {
+      if (cancelled) return;
+      playBotSoundAlert(ev.payload.sound || "chime", chatCfgRef.current?.sound_volume ?? 0.55);
+    });
+
     return () => {
       cancelled = true;
       unlistenCfg.then((f) => f()).catch(() => {});
       unlistenMsg.then((f) => f()).catch(() => {});
+      unlistenBotTts.then((f) => f()).catch(() => {});
+      unlistenBotSound.then((f) => f()).catch(() => {});
     };
   }, [canRunRuntime]);
 
@@ -536,6 +565,7 @@ export default function App() {
         {activeTab === "mic" && <MicPanel />}
         {activeTab === "router" && <RouterPanel />}
         {activeTab === "chat" && <ChatPanel />}
+        {activeTab === "bot" && <BotPanel />}
         {activeTab === "music" && <MusicPanel />}
         {activeTab === "settings" && <SettingsPanel />}
       </main>

@@ -1656,6 +1656,17 @@ impl MicEngine {
             .clone()
     }
 
+    pub fn import_profile(&self, next: PersistedMicProfile) {
+        if let Ok(mut s) = self.settings.lock() {
+            *s = next.settings.clone();
+        }
+        if let Ok(mut p) = self.profile.lock() {
+            *p = next;
+        }
+        self.settings_version.fetch_add(1, Ordering::SeqCst);
+        self.save_to_disk();
+    }
+
     pub fn update_settings(&self, next: MicDspSettings) -> MicDspSettings {
         self.update_settings_with_persist(next, true)
     }

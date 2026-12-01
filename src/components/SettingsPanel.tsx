@@ -18,9 +18,15 @@ import {
   Keyboard,
   ChevronDown,
   ChevronRight,
+  HardDrive,
+  Upload,
+  FolderSync,
+  Save,
 } from "lucide-react";
 import type {
   AppGlobalSettings,
+  BotConfig,
+  BotSnapshot,
   HwMicStatus,
   ReleaseEntry,
   StreamerModeStatus,
@@ -29,6 +35,9 @@ import type {
 
 const MAX_ROLLBACK_VERSIONS = 2;
 const DEFAULT_REPO_SLUG = "HrithikkShinde/streamer-kit-plus";
+
+let settingsCache: AppGlobalSettings | null = null;
+let hwMicCache: HwMicStatus | null = null;
 
 function formatVersionLabel(tag: string, rawName?: string, buildNumber?: number | null): string {
   const trimmedTag = tag.trim();
@@ -96,8 +105,8 @@ function Toggle({
 }
 
 export default function SettingsPanel() {
-  const [cfg, setCfg] = useState<AppGlobalSettings | null>(null);
-  const [hwMic, setHwMic] = useState<HwMicStatus | null>(null);
+  const [cfg, setCfg] = useState<AppGlobalSettings | null>(settingsCache);
+  const [hwMic, setHwMic] = useState<HwMicStatus | null>(hwMicCache);
   const [savedBanner, setSavedBanner] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
@@ -112,6 +121,11 @@ export default function SettingsPanel() {
   const [streamerStatus, setStreamerStatus] = useState<StreamerModeStatus | null>(null);
   const [autoFillCountdown, setAutoFillCountdown] = useState<number | null>(null);
   const [discordHelperMsg, setDiscordHelperMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [botCfg, setBotCfg] = useState<BotConfig | null>(null);
+  const [backupFolderInput, setBackupFolderInput] = useState("");
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMsg, setBackupMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
   const savedTimerRef = useRef<number | null>(null);
   const countdownIntervalRef = useRef<number | null>(null);
   const hwVolTimerRef = useRef<number | null>(null);
@@ -207,21 +221,36 @@ export default function SettingsPanel() {
     if (!inDesktopRuntime) return;
     let cancelled = false;
     let hwInFlight = false;
-    const loadAll = async () => {
-      const [s, m, sm] = await Promise.all([
+    const loadFast = async () => {
+      const [s, sm, botSnap] = await Promise.all([
         invoke<AppGlobalSettings>("get_app_settings"),
-        invoke<HwMicStatus>("get_hw_mic_status"),
         invoke<StreamerModeStatus>("get_streamer_mode_status").catch(() => null),
+        invoke<BotSnapshot>("get_bot_snapshot").catch(() => null),
       ]);
       if (!cancelled) {
+        settingsCache = s;
         setCfg(s);
-        setHwMic(m);
         if (sm) setStreamerStatus(sm);
+        if (botSnap) {
+          setBotCfg(botSnap.config);
+          setBackupFolderInput(botSnap.config.auto_backup_folder || "");
+        }
       }
     };
-    loadAll().catch((e) => {
+    const loadHw = () => {
+      invoke<HwMicStatus>("get_hw_mic_status")
+        .then((m) => {
+          if (!cancelled) {
+            hwMicCache = m;
+            setHwMic(m);
+          }
+        })
+        .catch(() => {});
+    };
+    loadFast().catch((e) => {
       if (!cancelled) setErrorBanner(`Failed to load settings: ${String(e)}`);
     });
+    loadHw();
     setCheckingUpdates(true);
     invoke<UpdateCheckResult>("check_for_updates")
       .then((res) => {
@@ -242,6 +271,7 @@ export default function SettingsPanel() {
       ])
         .then(([m, sm]) => {
           if (!cancelled) {
+            hwMicCache = m;
             setHwMic(m);
             if (sm) setStreamerStatus(sm);
           }
@@ -252,7 +282,10 @@ export default function SettingsPanel() {
         });
     }, 2000);
     const unlistenPromise = listen("app-settings-updated", () => {
-      if (!cancelled) loadAll().catch(() => {});
+      if (!cancelled) {
+        loadFast().catch(() => {});
+        loadHw();
+      }
     });
     const unlistenStreamer = listen<StreamerModeStatus>("streamer-mode-changed", (ev) => {
       if (!cancelled) setStreamerStatus(ev.payload);
@@ -271,14 +304,20 @@ export default function SettingsPanel() {
   const pushCfg = async (next: AppGlobalSettings) => {
     const prev = cfg;
     setErrorBanner(null);
+    settingsCache = next;
     setCfg(next);
     try {
       const saved = await invoke<AppGlobalSettings>("update_app_settings", {
         settings: next,
       });
+      settingsCache = saved;
       setCfg(saved);
-      const m = await invoke<HwMicStatus>("get_hw_mic_status");
-      setHwMic(m);
+      invoke<HwMicStatus>("get_hw_mic_status")
+        .then((m) => {
+          hwMicCache = m;
+          setHwMic(m);
+        })
+        .catch(() => {});
       setSavedBanner(true);
       if (savedTimerRef.current !== null) clearTimeout(savedTimerRef.current);
       savedTimerRef.current = window.setTimeout(() => {
@@ -286,8 +325,98 @@ export default function SettingsPanel() {
         setSavedBanner(false);
       }, 1400);
     } catch (e) {
-      if (prev) setCfg(prev);
+      if (prev) {
+        settingsCache = prev;
+        setCfg(prev);
+      }
       setErrorBanner(String(e));
+    }
+  };
+
+  const handleDownloadBackup = async () => {
+    if (backupBusy) return;
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const jsonText = await invoke<string>("export_full_backup");
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const blob = new Blob([jsonText], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `streamer-kit-backup-${dateStamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setBackupMsg({
+        ok: true,
+        text: `Exported streamer-kit-backup-${dateStamp}.json (move into Google Drive / OneDrive to keep it safe across PC formats).`,
+      });
+    } catch (e) {
+      setBackupMsg({ ok: false, text: `Export failed: ${String(e)}` });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreBackupFile = async (file: File | null) => {
+    if (!file || backupBusy) return;
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const text = await file.text();
+      const msg = await invoke<string>("import_full_backup", { backupJson: text });
+      const fresh = await invoke<AppGlobalSettings>("get_app_settings");
+      settingsCache = fresh;
+      setCfg(fresh);
+      const freshBot = await invoke<BotSnapshot>("get_bot_snapshot").catch(() => null);
+      if (freshBot) {
+        setBotCfg(freshBot.config);
+        setBackupFolderInput(freshBot.config.auto_backup_folder || "");
+      }
+      setBackupMsg({ ok: true, text: msg });
+    } catch (e) {
+      setBackupMsg({ ok: false, text: `Restore failed: ${String(e)}` });
+    } finally {
+      setBackupBusy(false);
+      if (restoreInputRef.current) restoreInputRef.current.value = "";
+    }
+  };
+
+  const handleSaveBackupFolder = async (alsoWriteNow: boolean) => {
+    if (backupBusy) return;
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const cleaned = backupFolderInput.trim();
+      const currentBot =
+        botCfg ?? (await invoke<BotSnapshot>("get_bot_snapshot")).config;
+      const nextBot: BotConfig = {
+        ...currentBot,
+        auto_backup_folder: cleaned,
+      };
+      const updatedSnap = await invoke<BotSnapshot>("update_bot_config", {
+        config: nextBot,
+      });
+      setBotCfg(updatedSnap.config);
+      if (alsoWriteNow) {
+        const writtenPath = await invoke<string>("save_backup_to_folder", {
+          folderPath: cleaned,
+        });
+        setBackupMsg({ ok: true, text: `Saved backup to ${writtenPath}` });
+      } else {
+        setBackupMsg({
+          ok: true,
+          text: cleaned
+            ? `Auto-backup folder saved (${cleaned}).`
+            : "Auto-backup folder cleared.",
+        });
+      }
+    } catch (e) {
+      setBackupMsg({ ok: false, text: String(e) });
+    } finally {
+      setBackupBusy(false);
     }
   };
 
@@ -789,6 +918,110 @@ export default function SettingsPanel() {
           </span>
           <ExternalLink className="w-3.5 h-3.5 text-zinc-500 flex-shrink-0" />
         </div>
+      </div>
+
+      {/* SECTION 3.5: FULL BACKUP & GOOGLE DRIVE / ONEDRIVE FOLDER SYNC */}
+      <div className="bg-[#1e222b] border border-emerald-500/25 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-300">
+            <HardDrive className="w-4 h-4" />
+            Backup &amp; Google Drive / OneDrive Folder Sync (.json)
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={backupBusy}
+              onClick={handleDownloadBackup}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white shadow disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export Full Backup (.json)
+            </button>
+            <button
+              type="button"
+              disabled={backupBusy}
+              onClick={() => restoreInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#252a34] hover:bg-[#303643] border border-white/10 text-xs font-semibold text-zinc-200 disabled:opacity-50"
+            >
+              <Upload className="w-3.5 h-3.5 text-indigo-400" />
+              Restore from .json
+            </button>
+            <input
+              ref={restoreInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => void handleRestoreBackupFile(e.target.files?.[0] ?? null)}
+            />
+          </div>
+        </div>
+
+        <p className="text-xs text-zinc-400 leading-relaxed">
+          Exports all of your Streamer Kit settings, AI Mic presets, Audio Router strips, Stream Chat config, Bot commands,
+          Timers, Rewards, and Viewer Loyalty Points into a single portable{" "}
+          <span className="font-mono text-zinc-200">streamer-kit-backup.json</span> file on your PC. Point the folder below to
+          your synced <strong className="text-zinc-200">Google Drive for Desktop</strong> or{" "}
+          <strong className="text-zinc-200">OneDrive</strong> folder so a clean Windows format never wipes your setup.
+        </p>
+
+        <div className="bg-[#151820] border border-white/10 rounded-lg p-3.5 space-y-3">
+          <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+            <FolderSync className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+            Google Drive / OneDrive Auto-Backup Folder Path
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={backupFolderInput}
+              onChange={(e) => setBackupFolderInput(e.target.value)}
+              placeholder="e.g. G:\My Drive\StreamerKit  or  C:\Users\You\OneDrive\StreamerKit"
+              className="flex-1 min-w-[260px] bg-[#1e222b] border border-white/10 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400"
+            />
+            <button
+              type="button"
+              disabled={backupBusy}
+              onClick={() => void handleSaveBackupFolder(false)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#252a34] hover:bg-[#303643] border border-white/10 text-xs font-semibold text-zinc-200 disabled:opacity-50"
+            >
+              <Save className="w-3.5 h-3.5 text-indigo-400" />
+              Save Folder
+            </button>
+            <button
+              type="button"
+              disabled={backupBusy || !backupFolderInput.trim()}
+              onClick={() => void handleSaveBackupFolder(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-bold text-white disabled:opacity-50"
+            >
+              <FolderSync className="w-3.5 h-3.5" />
+              Write Backup to Folder Now
+            </button>
+          </div>
+          <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
+            <Lock className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+            <span>
+              <strong className="text-zinc-200">Zero-Secret Security:</strong> Your Twitch OAuth tokens and OBS WebSocket
+              password stay hardware-encrypted via Windows DPAPI on this PC and are{" "}
+              <strong className="text-emerald-300">never</strong> written into any <span className="font-mono">.json</span> backup.
+            </span>
+          </div>
+        </div>
+
+        {backupMsg && (
+          <div
+            className={`px-3.5 py-2.5 rounded-lg border text-xs flex items-center gap-2 ${
+              backupMsg.ok
+                ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-200"
+                : "bg-rose-500/10 border-rose-500/25 text-rose-200"
+            }`}
+          >
+            {backupMsg.ok ? (
+              <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+            )}
+            <span className="break-all">{backupMsg.text}</span>
+          </div>
+        )}
       </div>
 
       {/* SECTION 4: SOFTWARE UPDATES & ROLLBACK (MAX 2 VERSIONS + GITHUB ARCHIVE LINK) */}

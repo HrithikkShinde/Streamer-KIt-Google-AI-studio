@@ -254,8 +254,12 @@ function StudioPrecisionFader({
   );
 }
 
+let routerStateCache: RouterState | null = null;
+
 export default function RouterPanel() {
-  const [state, setState] = useState<RouterState | null>(null);
+  const [state, setState] = useState<RouterState | null>(() => routerStateCache);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [initRetrySeq, setInitRetrySeq] = useState(0);
   const [meters, setMeters] = useState<RouterMeterSnapshot>({
     strip_db: {},
     stream_master_db: -90,
@@ -299,13 +303,19 @@ export default function RouterPanel() {
   const masterPersistTimerRef = useRef<number | null>(null);
   const pendingMasterRef = useRef<RouterState | null>(null);
 
-  const refreshRouter = async () => {
-    const st = await invoke<RouterState>("refresh_audio_router");
+  const applyRouterState = (st: RouterState) => {
+    routerStateCache = st;
     setState(st);
+    setInitError(null);
     setObsPort(st.obs_ws_port || 4455);
     if (st.custom_cable_label) {
       setCustomLabelInput(st.custom_cable_label);
     }
+  };
+
+  const refreshRouter = async () => {
+    const st = await invoke<RouterState>("refresh_audio_router");
+    applyRouterState(st);
   };
 
   const inDesktopRuntime = isInteractiveRuntime();
@@ -316,16 +326,25 @@ export default function RouterPanel() {
     let meterInFlight = false;
     let sessionInFlight = false;
 
+    // 1. Instant <1ms in-memory snapshot so the Mixer Console renders immediately on tab switch
+    invoke<RouterState>("get_router_state_instant")
+      .then((st) => {
+        if (!cancelled) applyRouterState(st);
+      })
+      .catch(() => {
+        // Older backend fallback handled by refresh_audio_router below
+      });
+
+    // 2. Non-blocking background Windows session & cable refresh
     invoke<RouterState>("refresh_audio_router")
       .then((st) => {
-        if (cancelled) return;
-        setState(st);
-        setObsPort(st.obs_ws_port || 4455);
-        if (st.custom_cable_label) {
-          setCustomLabelInput(st.custom_cable_label);
-        }
+        if (!cancelled) applyRouterState(st);
       })
-      .catch(() => {});
+      .catch((e) => {
+        if (!cancelled && !routerStateCache) {
+          setInitError(String(e));
+        }
+      });
 
     invoke<[string, string, string]>("get_router_audio_urls")
       .then((urls) => {
@@ -364,6 +383,7 @@ export default function RouterPanel() {
             activeMutationsRef.current === 0 &&
             mutationSeqRef.current === seqBefore
           ) {
+            routerStateCache = st;
             setState(st);
           }
         })
@@ -382,7 +402,7 @@ export default function RouterPanel() {
         copyTimerRef.current = null;
       }
     };
-  }, [inDesktopRuntime]);
+  }, [inDesktopRuntime, initRetrySeq]);
 
   useEffect(() => {
     const stripTimers = stripPersistTimersRef.current;
@@ -656,7 +676,26 @@ export default function RouterPanel() {
   }
 
   if (!state) {
-    return <div className="p-6 text-sm text-zinc-400">Loading Mixer Console...</div>;
+    return (
+      <div className="p-6 space-y-3 text-sm text-zinc-400">
+        <div>Loading Mixer Console...</div>
+        {initError && (
+          <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200 flex items-center justify-between gap-3">
+            <span>{initError}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setInitError(null);
+                setInitRetrySeq((n) => n + 1);
+              }}
+              className="px-3 py-1 rounded bg-rose-500/25 hover:bg-rose-500/35 font-semibold text-white"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+      </div>
+    );
   }
 
   const dedupMap = new Map<string, AvailableAppInfo>();
