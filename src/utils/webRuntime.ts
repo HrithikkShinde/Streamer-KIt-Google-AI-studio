@@ -23,6 +23,7 @@ import type {
   RouterMeterSnapshot,
   RouterState,
   SonarMicPreset,
+  StreamerModeStatus,
   StripConfig,
   UpdateCheckResult,
 } from "../types";
@@ -247,6 +248,10 @@ function defaultAppSettings(): AppGlobalSettings {
     hw_mic_target_pct: 80,
     ultra_low_latency: true,
     auto_recover_audio: true,
+    streamer_mode_discord_sync: true,
+    streamer_mode_discord_hotkey: "Ctrl+Shift+Alt+F9",
+    streamer_mode_auto_detect_obs_meld: false,
+    streamer_mode_ensure_mic: true,
   };
 }
 
@@ -731,6 +736,7 @@ class WebSandboxRuntime {
   private kickWs: WebSocket | null = null;
   private peekTimer: number | null = null;
   private hotkeysBound = false;
+  private streamerModeActive = false;
 
   private trackIdx = 0;
   private nowPlaying: NowPlayingInfo = { ...DEMO_TRACKS[0] };
@@ -787,6 +793,9 @@ class WebSandboxRuntime {
       if (key === "m") {
         e.preventDefault();
         void this.invoke("toggle_mic_mute");
+      } else if (key === "s") {
+        e.preventDefault();
+        void this.invoke("toggle_streamer_mode");
       } else if (this.chatConfig.hotkeys_enabled && key === "g") {
         e.preventDefault();
         void this.invoke("set_chat_overlay_visible", { visible: !this.chatOverlay.visible });
@@ -1631,8 +1640,67 @@ class WebSandboxRuntime {
           latency_health: lat.health,
           mic_recovering: false,
           recovery_count: this.micRecoveryCount,
+          streamer_mode_active: this.streamerModeActive,
+          discord_running: true,
+          broadcast_app_running: false,
         };
         return res as T;
+      }
+
+      case "get_streamer_mode_status": {
+        const hotkey = this.appSettings.streamer_mode_discord_hotkey || "Ctrl+Shift+Alt+F9";
+        const syncEnabled = this.appSettings.streamer_mode_discord_sync !== false;
+        const st: StreamerModeStatus = {
+          active: this.streamerModeActive,
+          discord_running: true,
+          broadcast_app_running: false,
+          discord_sync_enabled: syncEnabled,
+          discord_synced: this.streamerModeActive && syncEnabled,
+          discord_hotkey: hotkey,
+          message: this.streamerModeActive ? "Streamer Mode active" : "Streamer Mode inactive",
+        };
+        return st as T;
+      }
+
+      case "set_streamer_mode":
+      case "toggle_streamer_mode": {
+        const next = cmd === "set_streamer_mode" ? Boolean(a.enabled) : !this.streamerModeActive;
+        this.streamerModeActive = next;
+        const hotkey = this.appSettings.streamer_mode_discord_hotkey || "Ctrl+Shift+Alt+F9";
+        const syncEnabled = this.appSettings.streamer_mode_discord_sync !== false;
+        if (next && !this.chatConfig.hide_from_capture) {
+          this.chatConfig = { ...this.chatConfig, hide_from_capture: true };
+          this.chatOverlay = { ...this.chatOverlay, hide_from_capture: true };
+          saveStorage(STORAGE_KEY_CHAT, this.chatConfig);
+          this.emit("chat-config-updated", this.chatConfig);
+          this.emit("chat-overlay-state", this.chatOverlay);
+        }
+        const st: StreamerModeStatus = {
+          active: next,
+          discord_running: true,
+          broadcast_app_running: false,
+          discord_sync_enabled: syncEnabled,
+          discord_synced: next && syncEnabled,
+          discord_hotkey: hotkey,
+          message: next
+            ? syncEnabled
+              ? `Streamer Mode ON — Discord Streamer Mode triggered (${hotkey})`
+              : "Streamer Mode ON"
+            : syncEnabled
+            ? `Streamer Mode OFF — Discord Streamer Mode turned off (${hotkey})`
+            : "Streamer Mode OFF",
+        };
+        this.emit("streamer-mode-changed", st);
+        return st as T;
+      }
+
+      case "send_discord_keybind_after_delay": {
+        const hotkey = this.appSettings.streamer_mode_discord_hotkey || "Ctrl+Shift+Alt+F9";
+        const delaySecs = Math.max(0, Math.min(5, Number(a.delaySecs ?? a.delay_secs ?? 0)));
+        if (delaySecs > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, delaySecs * 1000));
+        }
+        return `Sent ${hotkey} (Web Sandbox preview — on Windows this injects directly into Discord).` as T;
       }
 
       case "toggle_mic_mute": {

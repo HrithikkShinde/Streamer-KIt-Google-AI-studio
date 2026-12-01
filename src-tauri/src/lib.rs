@@ -23,9 +23,13 @@ use router::{
 };
 use server::{start_overlay_server, OverlayServerState};
 use settings::{
-    get_or_set_physical_mic_volume, AppGlobalSettings, AppSettingsManager, HwMicStatus,
+    detect_streaming_processes, get_or_set_physical_mic_volume, send_discord_streamer_keybind,
+    AppGlobalSettings, AppSettingsManager, HwMicStatus,
 };
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use updater::{
     check_github_releases, current_version_info, download_and_launch_installer, AppVersionInfo,
     UpdateCheckResult,
@@ -43,6 +47,10 @@ pub struct AppState {
     pub chat: Arc<ChatAggregator>,
     pub media: Arc<MediaMonitor>,
     pub app_settings: Arc<AppSettingsManager>,
+    pub streamer_mode_active: Arc<AtomicBool>,
+    pub discord_toggled_by_us: Arc<AtomicBool>,
+    pub discord_running_cached: Arc<AtomicBool>,
+    pub broadcast_app_running_cached: Arc<AtomicBool>,
     pub server_port: u16,
 }
 
@@ -379,6 +387,271 @@ pub struct FlightCheckStatus {
     pub latency_health: String,
     pub mic_recovering: bool,
     pub recovery_count: u32,
+    pub streamer_mode_active: bool,
+    pub discord_running: bool,
+    pub broadcast_app_running: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StreamerModeStatus {
+    pub active: bool,
+    pub discord_running: bool,
+    pub broadcast_app_running: bool,
+    pub discord_sync_enabled: bool,
+    pub discord_synced: bool,
+    pub discord_hotkey: String,
+    pub message: String,
+}
+
+async fn apply_streamer_mode_internal(
+    app: AppHandle,
+    mic: Arc<MicEngine>,
+    router: Arc<AudioRouter>,
+    chat: Arc<ChatAggregator>,
+    app_settings: Arc<AppSettingsManager>,
+    streamer_mode_active: Arc<AtomicBool>,
+    discord_toggled_by_us: Arc<AtomicBool>,
+    discord_running_cached: Arc<AtomicBool>,
+    broadcast_app_running_cached: Arc<AtomicBool>,
+    enabled: bool,
+    reason: &str,
+) -> StreamerModeStatus {
+    let cfg = app_settings.get();
+    streamer_mode_active.store(enabled, Ordering::SeqCst);
+
+    // 1. When enabling Streamer Mode, guarantee Ghost HUD is hidden from OBS/Meld capture
+    if enabled {
+        let mut updated_cfg: Option<ChatConfig> = None;
+        if let Ok(mut c) = chat.config.lock() {
+            if !c.hide_from_capture {
+                c.hide_from_capture = true;
+                updated_cfg = Some(c.clone());
+            }
+        }
+        if let Some(saved_chat_cfg) = updated_cfg {
+            chat.save_config(saved_chat_cfg.clone());
+            let _ = app.emit("chat-config-updated", &saved_chat_cfg);
+        }
+        let clickthrough = if let Ok(mut ov) = chat.overlay_state.lock() {
+            ov.hide_from_capture = true;
+            ov.clickthrough
+        } else {
+            true
+        };
+        let app_hud = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            #[cfg(windows)]
+            if let Some(win) = app_hud.get_webview_window("chat-overlay") {
+                apply_ghost_hud_win32_flags(&win, true, clickthrough);
+            }
+            #[cfg(not(windows))]
+            let _ = (&app_hud, clickthrough);
+        });
+        let _ = sync_and_emit_overlay_state(&app, &chat);
+    }
+
+    // 2. Detect Discord / OBS / Meld, optionally ensure AI Mic is live, and sync Discord keybind off the UI thread
+    let reason_owned = reason.to_string();
+    let cfg_bg = cfg.clone();
+    let mic_bg = mic.clone();
+    let router_bg = router.clone();
+    let toggled_bg = discord_toggled_by_us.clone();
+    let disc_cache_bg = discord_running_cached.clone();
+    let bcast_cache_bg = broadcast_app_running_cached.clone();
+
+    let (discord_running, broadcast_running, discord_synced, message) =
+        tokio::task::spawn_blocking(move || {
+            let (disc_run, bcast_run) = detect_streaming_processes();
+            disc_cache_bg.store(disc_run, Ordering::Relaxed);
+            bcast_cache_bg.store(bcast_run, Ordering::Relaxed);
+
+            let mut notes: Vec<String> = Vec::new();
+
+            if enabled && cfg_bg.streamer_mode_ensure_mic && !mic_bg.is_running() {
+                let prof = mic_bg.get_profile();
+                let in_dev = if prof.selected_input.is_empty() {
+                    None
+                } else {
+                    Some(prof.selected_input)
+                };
+                let out_dev = if prof.selected_output.is_empty() {
+                    None
+                } else {
+                    Some(prof.selected_output)
+                };
+                if let Some(ref od) = out_dev {
+                    router_bg.release_if_conflicting_with_mic(od);
+                }
+                if mic_bg.start(in_dev, out_dev).is_ok() {
+                    notes.push("AI Mic started".into());
+                }
+            }
+
+            if cfg_bg.streamer_mode_discord_sync {
+                if enabled {
+                    if disc_run {
+                        if !toggled_bg.load(Ordering::SeqCst) {
+                            match send_discord_streamer_keybind(&cfg_bg.streamer_mode_discord_hotkey) {
+                                Ok(()) => {
+                                    toggled_bg.store(true, Ordering::SeqCst);
+                                    notes.push(format!(
+                                        "Discord Streamer Mode triggered ({})",
+                                        cfg_bg.streamer_mode_discord_hotkey
+                                    ));
+                                }
+                                Err(e) => notes.push(format!("Discord keybind failed: {e}")),
+                            }
+                        } else {
+                            notes.push("Discord already synced".into());
+                        }
+                    } else {
+                        toggled_bg.store(false, Ordering::SeqCst);
+                        notes.push("Discord not running yet (will auto-sync if opened)".into());
+                    }
+                } else {
+                    let was_toggled = toggled_bg.swap(false, Ordering::SeqCst);
+                    if disc_run && was_toggled {
+                        match send_discord_streamer_keybind(&cfg_bg.streamer_mode_discord_hotkey) {
+                            Ok(()) => notes.push(format!(
+                                "Discord Streamer Mode turned off ({})",
+                                cfg_bg.streamer_mode_discord_hotkey
+                            )),
+                            Err(e) => notes.push(format!("Discord keybind failed: {e}")),
+                        }
+                    }
+                }
+            }
+
+            let prefix = if enabled {
+                format!("Streamer Mode ON ({reason_owned})")
+            } else {
+                format!("Streamer Mode OFF ({reason_owned})")
+            };
+            let msg = if notes.is_empty() {
+                prefix
+            } else {
+                format!("{prefix} — {}", notes.join(" • "))
+            };
+            (disc_run, bcast_run, toggled_bg.load(Ordering::SeqCst), msg)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                discord_running_cached.load(Ordering::Relaxed),
+                broadcast_app_running_cached.load(Ordering::Relaxed),
+                discord_toggled_by_us.load(Ordering::SeqCst),
+                if enabled {
+                    "Streamer Mode ON".into()
+                } else {
+                    "Streamer Mode OFF".into()
+                },
+            )
+        });
+
+    let status = StreamerModeStatus {
+        active: enabled,
+        discord_running,
+        broadcast_app_running: broadcast_running,
+        discord_sync_enabled: cfg.streamer_mode_discord_sync,
+        discord_synced,
+        discord_hotkey: cfg.streamer_mode_discord_hotkey,
+        message,
+    };
+    let _ = app.emit("streamer-mode-changed", &status);
+    status
+}
+
+#[tauri::command]
+async fn get_streamer_mode_status(state: State<'_, AppState>) -> Result<StreamerModeStatus, String> {
+    let cfg = state.app_settings.get();
+    let active = state.streamer_mode_active.load(Ordering::SeqCst);
+    let synced = state.discord_toggled_by_us.load(Ordering::SeqCst);
+    let disc_cache = state.discord_running_cached.clone();
+    let bcast_cache = state.broadcast_app_running_cached.clone();
+    let (discord_running, broadcast_app_running) =
+        tokio::task::spawn_blocking(move || {
+            let res = detect_streaming_processes();
+            disc_cache.store(res.0, Ordering::Relaxed);
+            bcast_cache.store(res.1, Ordering::Relaxed);
+            res
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(StreamerModeStatus {
+        active,
+        discord_running,
+        broadcast_app_running,
+        discord_sync_enabled: cfg.streamer_mode_discord_sync,
+        discord_synced: synced,
+        discord_hotkey: cfg.streamer_mode_discord_hotkey,
+        message: if active {
+            "Streamer Mode active".into()
+        } else {
+            "Streamer Mode inactive".into()
+        },
+    })
+}
+
+#[tauri::command]
+async fn set_streamer_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<StreamerModeStatus, String> {
+    Ok(apply_streamer_mode_internal(
+        app,
+        state.mic.clone(),
+        state.router.clone(),
+        state.chat.clone(),
+        state.app_settings.clone(),
+        state.streamer_mode_active.clone(),
+        state.discord_toggled_by_us.clone(),
+        state.discord_running_cached.clone(),
+        state.broadcast_app_running_cached.clone(),
+        enabled,
+        "manual",
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn toggle_streamer_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<StreamerModeStatus, String> {
+    let next = !state.streamer_mode_active.load(Ordering::SeqCst);
+    Ok(apply_streamer_mode_internal(
+        app,
+        state.mic.clone(),
+        state.router.clone(),
+        state.chat.clone(),
+        state.app_settings.clone(),
+        state.streamer_mode_active.clone(),
+        state.discord_toggled_by_us.clone(),
+        state.discord_running_cached.clone(),
+        state.broadcast_app_running_cached.clone(),
+        next,
+        "manual",
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn send_discord_keybind_after_delay(
+    state: State<'_, AppState>,
+    delay_secs: u64,
+) -> Result<String, String> {
+    let combo = state.app_settings.get().streamer_mode_discord_hotkey;
+    let wait = delay_secs.clamp(0, 5);
+    if wait > 0 {
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+    }
+    let combo_bg = combo.clone();
+    tokio::task::spawn_blocking(move || send_discord_streamer_keybind(&combo_bg))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(format!("Sent {combo} successfully."))
 }
 
 #[tauri::command]
@@ -420,6 +693,9 @@ fn get_flight_check(state: State<'_, AppState>) -> FlightCheckStatus {
         latency_health: mic_m.latency_health,
         mic_recovering: mic_m.recovering,
         recovery_count: mic_m.recovery_count,
+        streamer_mode_active: state.streamer_mode_active.load(Ordering::Relaxed),
+        discord_running: state.discord_running_cached.load(Ordering::Relaxed),
+        broadcast_app_running: state.broadcast_app_running_cached.load(Ordering::Relaxed),
     }
 }
 
@@ -1020,12 +1296,21 @@ pub fn run() {
 
     media.start_polling();
 
+    let streamer_mode_active = Arc::new(AtomicBool::new(false));
+    let discord_toggled_by_us = Arc::new(AtomicBool::new(false));
+    let discord_running_cached = Arc::new(AtomicBool::new(false));
+    let broadcast_app_running_cached = Arc::new(AtomicBool::new(false));
+
     let state = AppState {
         mic: mic.clone(),
         router: router.clone(),
         chat: chat.clone(),
         media: media.clone(),
         app_settings: app_settings.clone(),
+        streamer_mode_active: streamer_mode_active.clone(),
+        discord_toggled_by_us: discord_toggled_by_us.clone(),
+        discord_running_cached: discord_running_cached.clone(),
+        broadcast_app_running_cached: broadcast_app_running_cached.clone(),
         server_port,
     };
 
@@ -1036,6 +1321,10 @@ pub fn run() {
     let mic_setup = mic.clone();
     let router_win_evt = router.clone();
     let router_setup = router.clone();
+    let sm_active_setup = streamer_mode_active.clone();
+    let disc_toggled_setup = discord_toggled_by_us.clone();
+    let disc_running_setup = discord_running_cached.clone();
+    let bcast_running_setup = broadcast_app_running_cached.clone();
 
     tauri::Builder::default()
         .manage(state)
@@ -1099,6 +1388,13 @@ pub fn run() {
 
             // Build Windows System Tray Icon + Context Menu
             let open_item = MenuItem::with_id(app, "open", "Open Streamer Kit", true, None::<&str>)?;
+            let streamer_mode_item = MenuItem::with_id(
+                app,
+                "toggle_streamer_mode",
+                "Toggle Streamer Mode + Discord (Alt+S)",
+                true,
+                None::<&str>,
+            )?;
             let ghost_hud_item = MenuItem::with_id(
                 app,
                 "toggle_ghost_hud",
@@ -1127,6 +1423,7 @@ pub fn run() {
                 app,
                 &[
                     &open_item,
+                    &streamer_mode_item,
                     &ghost_hud_item,
                     &mic80_item,
                     &bypass_item,
@@ -1144,6 +1441,10 @@ pub fn run() {
             let mic_for_menu = mic_setup.clone();
             let router_for_menu = router_setup.clone();
             let chat_for_menu = chat.clone();
+            let sm_for_menu = sm_active_setup.clone();
+            let dt_for_menu = disc_toggled_setup.clone();
+            let dr_for_menu = disc_running_setup.clone();
+            let br_for_menu = bcast_running_setup.clone();
             let cfg_for_click = app_settings_setup.clone();
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
@@ -1154,6 +1455,24 @@ pub fn run() {
                     "open" => {
                         let c = cfg_for_menu.get();
                         restore_main_window(app_handle, c.always_hide_from_taskbar);
+                    }
+                    "toggle_streamer_mode" => {
+                        let h = app_handle.clone();
+                        let m = mic_for_menu.clone();
+                        let r = router_for_menu.clone();
+                        let c = chat_for_menu.clone();
+                        let s = cfg_for_menu.clone();
+                        let sm = sm_for_menu.clone();
+                        let dt = dt_for_menu.clone();
+                        let dr = dr_for_menu.clone();
+                        let br = br_for_menu.clone();
+                        let next = !sm.load(Ordering::SeqCst);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = apply_streamer_mode_internal(
+                                h, m, r, c, s, sm, dt, dr, br, next, "tray",
+                            )
+                            .await;
+                        });
                     }
                     "toggle_ghost_hud" => {
                         let cur_vis = chat_for_menu
@@ -1354,6 +1673,12 @@ pub fn run() {
                 let handle_hk = handle.clone();
                 let chat_hk = chat.clone();
                 let mic_hk = mic_setup.clone();
+                let router_hk = router_setup.clone();
+                let cfg_hk = app_settings_setup.clone();
+                let sm_hk = sm_active_setup.clone();
+                let dt_hk = disc_toggled_setup.clone();
+                let dr_hk = disc_running_setup.clone();
+                let br_hk = bcast_running_setup.clone();
                 std::thread::spawn(move || {
                     use windows::Win32::UI::Input::KeyboardAndMouse::{
                         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT,
@@ -1366,14 +1691,16 @@ pub fn run() {
                     const HK_LOCK: i32 = 9102; // Alt + L
                     const HK_SHOW: i32 = 9103; // Alt + G
                     const HK_MUTE: i32 = 9104; // Alt + M
+                    const HK_STREAMER: i32 = 9105; // Alt + S
 
                     let mut registered_ids: Vec<i32> = Vec::new();
                     let mut was_enabled = false;
-                    let hotkey_defs: [(i32, u32, &str); 4] = [
+                    let hotkey_defs: [(i32, u32, &str); 5] = [
                         (HK_PEEK, 0x43, "Alt+C (Peek Chat)"),
                         (HK_LOCK, 0x4C, "Alt+L (Lock HUD)"),
                         (HK_SHOW, 0x47, "Alt+G (Toggle HUD)"),
                         (HK_MUTE, 0x4D, "Alt+M (Mute Mic)"),
+                        (HK_STREAMER, 0x53, "Alt+S (Streamer Mode)"),
                     ];
                     loop {
                         let want_enabled = chat_hk
@@ -1447,6 +1774,23 @@ pub fn run() {
                                             m.set_muted(next_muted);
                                             let _ = h.emit("mic-mute-changed", next_muted);
                                         }
+                                        HK_STREAMER => {
+                                            let r = router_hk.clone();
+                                            let s = cfg_hk.clone();
+                                            let sm = sm_hk.clone();
+                                            let dt = dt_hk.clone();
+                                            let dr = dr_hk.clone();
+                                            let br = br_hk.clone();
+                                            let next = !sm.load(Ordering::SeqCst);
+                                            tauri::async_runtime::spawn(async move {
+                                                // Brief pause so physical Alt+S is released before SendInput sends Discord combo
+                                                tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+                                                let _ = apply_streamer_mode_internal(
+                                                    h, m, r, c, s, sm, dt, dr, br, next, "Alt+S",
+                                                )
+                                                .await;
+                                            });
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -1458,12 +1802,17 @@ pub fn run() {
                 });
             }
 
-            // 7. Sleep/Wake, USB Hot-Plug & Stalled-WASAPI Auto-Recovery Watchdog
+            // 7. Sleep/Wake, USB Hot-Plug, Stalled-WASAPI & Discord/OBS/Meld Auto-Recovery Watchdog
             {
                 let handle_rec = handle.clone();
                 let mic_rec = mic_setup.clone();
                 let router_rec = router_setup.clone();
+                let chat_rec = chat.clone();
                 let cfg_rec = app_settings_setup.clone();
+                let sm_rec = sm_active_setup.clone();
+                let dt_rec = disc_toggled_setup.clone();
+                let dr_rec = disc_running_setup.clone();
+                let br_rec = bcast_running_setup.clone();
 
                 tauri::async_runtime::spawn(async move {
                     const POLL_MS: i64 = 500;
@@ -1478,6 +1827,9 @@ pub fn run() {
                     let mut pending_reason = String::new();
                     let mut last_emitted_wait = String::new();
                     let mut last_device_fingerprint: Option<Vec<String>> = None;
+                    let mut prev_broadcast_running = false;
+                    let mut auto_enabled_by_broadcast = false;
+                    let mut late_discord_ticks: u32 = 0;
 
                     loop {
                         tokio::time::sleep(std::time::Duration::from_millis(POLL_MS as u64)).await;
@@ -1793,6 +2145,104 @@ pub fn run() {
                                 last_device_fingerprint = Some(fp);
                             }
                         }
+                        // F. Periodic Discord / OBS / Meld Studio detection (every 2s)
+                        if tick_counter % 4 == 0 {
+                            if let Ok((disc_run, bcast_run)) =
+                                tokio::task::spawn_blocking(detect_streaming_processes).await
+                            {
+                                dr_rec.store(disc_run, Ordering::Relaxed);
+                                br_rec.store(bcast_run, Ordering::Relaxed);
+
+                                let app_c = cfg_rec.get();
+                                let sm_on = sm_rec.load(Ordering::SeqCst);
+
+                                // If Discord closes while Streamer Mode is active, clear sync flag so reopening re-syncs
+                                if !disc_run {
+                                    dt_rec.store(false, Ordering::SeqCst);
+                                    late_discord_ticks = 0;
+                                } else if sm_on
+                                    && app_c.streamer_mode_discord_sync
+                                    && !dt_rec.load(Ordering::SeqCst)
+                                {
+                                    // Discord opened while Streamer Mode was already ON: wait 1 poll (~2s) for Discord UI to initialize, then trigger keybind once
+                                    late_discord_ticks = late_discord_ticks.saturating_add(1);
+                                    if late_discord_ticks >= 2 {
+                                        late_discord_ticks = 0;
+                                        let hk = app_c.streamer_mode_discord_hotkey.clone();
+                                        let ok = tokio::task::spawn_blocking(move || {
+                                            send_discord_streamer_keybind(&hk)
+                                        })
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                        .is_some();
+                                        if ok {
+                                            dt_rec.store(true, Ordering::SeqCst);
+                                            let _ = handle_rec.emit(
+                                                "streamer-mode-changed",
+                                                StreamerModeStatus {
+                                                    active: true,
+                                                    discord_running: true,
+                                                    broadcast_app_running: bcast_run,
+                                                    discord_sync_enabled: true,
+                                                    discord_synced: true,
+                                                    discord_hotkey: app_c
+                                                        .streamer_mode_discord_hotkey
+                                                        .clone(),
+                                                    message: "Discord opened — Streamer Mode synced automatically".into(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    late_discord_ticks = 0;
+                                }
+
+                                // Optional: auto-enable Streamer Mode when OBS / Meld Studio launches (only on state transitions)
+                                if app_c.streamer_mode_auto_detect_obs_meld {
+                                    if bcast_run && !prev_broadcast_running && !sm_on {
+                                        auto_enabled_by_broadcast = true;
+                                        let _ = apply_streamer_mode_internal(
+                                            handle_rec.clone(),
+                                            mic_rec.clone(),
+                                            router_rec.clone(),
+                                            chat_rec.clone(),
+                                            cfg_rec.clone(),
+                                            sm_rec.clone(),
+                                            dt_rec.clone(),
+                                            dr_rec.clone(),
+                                            br_rec.clone(),
+                                            true,
+                                            "OBS/Meld detected",
+                                        )
+                                        .await;
+                                    } else if !bcast_run
+                                        && prev_broadcast_running
+                                        && sm_on
+                                        && auto_enabled_by_broadcast
+                                    {
+                                        auto_enabled_by_broadcast = false;
+                                        let _ = apply_streamer_mode_internal(
+                                            handle_rec.clone(),
+                                            mic_rec.clone(),
+                                            router_rec.clone(),
+                                            chat_rec.clone(),
+                                            cfg_rec.clone(),
+                                            sm_rec.clone(),
+                                            dt_rec.clone(),
+                                            dr_rec.clone(),
+                                            br_rec.clone(),
+                                            false,
+                                            "OBS/Meld closed",
+                                        )
+                                        .await;
+                                    }
+                                } else {
+                                    auto_enabled_by_broadcast = false;
+                                }
+                                prev_broadcast_running = bcast_run;
+                            }
+                        }
                     }
                 });
             }
@@ -1827,6 +2277,10 @@ pub fn run() {
             toggle_mic_mute,
             set_mic_muted,
             get_flight_check,
+            get_streamer_mode_status,
+            set_streamer_mode,
+            toggle_streamer_mode,
+            send_discord_keybind_after_delay,
             refresh_audio_router,
             get_router_meters,
             update_router_strip,

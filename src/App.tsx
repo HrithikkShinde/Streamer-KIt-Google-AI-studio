@@ -18,6 +18,8 @@ import {
   AlertCircle,
   Radio,
   Activity,
+  Shield,
+  ShieldCheck,
   X,
 } from "lucide-react";
 import MicPanel from "./components/MicPanel";
@@ -32,6 +34,7 @@ import type {
   ChatMessage,
   ChatOverlayState,
   FlightCheckStatus,
+  StreamerModeStatus,
   UpdateCheckResult,
 } from "./types";
 import {
@@ -57,7 +60,10 @@ export default function App() {
   const [webOverlay, setWebOverlay] = useState<ChatOverlayState | null>(null);
   const [updateAvailableTag, setUpdateAvailableTag] = useState<string | null>(null);
   const [recoveryToast, setRecoveryToast] = useState<AudioRecoveryEvent | null>(null);
+  const [streamerToast, setStreamerToast] = useState<StreamerModeStatus | null>(null);
+  const [togglingStreamerMode, setTogglingStreamerMode] = useState(false);
   const recoveryTimerRef = useRef<number | null>(null);
+  const streamerTimerRef = useRef<number | null>(null);
   const chatCfgRef = useRef<ChatConfig | null>(null);
   const lastChimeRef = useRef<number>(0);
   const lastAnyChatMsgRef = useRef<number>(0);
@@ -115,6 +121,29 @@ export default function App() {
         }, 7000);
       }
     });
+    const unlistenStreamer = listen<StreamerModeStatus>("streamer-mode-changed", (ev) => {
+      if (cancelled) return;
+      const st = ev.payload;
+      setFlight((prev) =>
+        prev
+          ? {
+              ...prev,
+              streamer_mode_active: st.active,
+              discord_running: st.discord_running,
+              broadcast_app_running: st.broadcast_app_running,
+            }
+          : prev
+      );
+      setStreamerToast(st);
+      if (streamerTimerRef.current !== null) {
+        clearTimeout(streamerTimerRef.current);
+        streamerTimerRef.current = null;
+      }
+      streamerTimerRef.current = window.setTimeout(() => {
+        streamerTimerRef.current = null;
+        setStreamerToast(null);
+      }, 5000);
+    });
     invoke<UpdateCheckResult>("check_for_updates")
       .then((res) => {
         if (!cancelled && res.update_available && res.latest) {
@@ -129,11 +158,38 @@ export default function App() {
         clearTimeout(recoveryTimerRef.current);
         recoveryTimerRef.current = null;
       }
+      if (streamerTimerRef.current !== null) {
+        clearTimeout(streamerTimerRef.current);
+        streamerTimerRef.current = null;
+      }
       unlistenMute.then((f) => f()).catch(() => {});
       unlistenOv.then((f) => f()).catch(() => {});
       unlistenRec.then((f) => f()).catch(() => {});
+      unlistenStreamer.then((f) => f()).catch(() => {});
     };
   }, [canRunRuntime, inDesktopRuntime]);
+
+  const handleToggleStreamerMode = async () => {
+    if (togglingStreamerMode) return;
+    setTogglingStreamerMode(true);
+    try {
+      const st = await invoke<StreamerModeStatus>("toggle_streamer_mode");
+      setFlight((prev) =>
+        prev
+          ? {
+              ...prev,
+              streamer_mode_active: st.active,
+              discord_running: st.discord_running,
+              broadcast_app_running: st.broadcast_app_running,
+            }
+          : prev
+      );
+    } catch {
+      // Event listener / next poll will keep state accurate
+    } finally {
+      setTogglingStreamerMode(false);
+    }
+  };
 
   // Persistent Private Headphone Audio Cues & Whisper TTS listener (works across all tabs & when minimized to Tray!)
   useEffect(() => {
@@ -356,26 +412,96 @@ export default function App() {
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={() => invoke("toggle_mic_mute").catch(() => {})}
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg font-bold transition ${
-                flight.mic_muted
-                  ? "bg-red-600 hover:bg-red-500 text-white animate-pulse"
-                  : "bg-surface-700 hover:bg-surface-600 text-zinc-200 border border-white/10"
-              }`}
-              title="Instant Global Panic / Cough Mute (Alt+M)"
-            >
-              {flight.mic_muted ? (
-                <>
-                  <MicOff className="w-3.5 h-3.5" /> MIC MUTED (Alt+M)
-                </>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={togglingStreamerMode}
+                onClick={handleToggleStreamerMode}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg font-bold transition disabled:opacity-60 ${
+                  flight.streamer_mode_active
+                    ? "bg-indigo-600 hover:bg-indigo-500 text-white shadow-md shadow-indigo-500/25 border border-indigo-400/50"
+                    : "bg-surface-700 hover:bg-surface-600 text-zinc-200 border border-white/10"
+                }`}
+                title={
+                  flight.streamer_mode_active
+                    ? "Streamer Mode Active — click or press Alt+S to exit & turn off Discord Streamer Mode"
+                    : flight.discord_running
+                    ? "Enable Streamer Mode & auto-enable Discord Streamer Mode (Alt+S)"
+                    : "Enable Streamer Mode — hides Ghost HUD from capture & syncs Discord when open (Alt+S)"
+                }
+              >
+                {flight.streamer_mode_active ? (
+                  <>
+                    <ShieldCheck className="w-3.5 h-3.5 text-cyan-200" /> Streamer Mode ON (Alt+S)
+                  </>
+                ) : (
+                  <>
+                    <Shield className="w-3.5 h-3.5 text-indigo-400" /> Streamer Mode (Alt+S)
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => invoke("toggle_mic_mute").catch(() => {})}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg font-bold transition ${
+                  flight.mic_muted
+                    ? "bg-red-600 hover:bg-red-500 text-white animate-pulse"
+                    : "bg-surface-700 hover:bg-surface-600 text-zinc-200 border border-white/10"
+                }`}
+                title="Instant Global Panic / Cough Mute (Alt+M)"
+              >
+                {flight.mic_muted ? (
+                  <>
+                    <MicOff className="w-3.5 h-3.5" /> MIC MUTED (Alt+M)
+                  </>
+                ) : (
+                  <>
+                    <Mic className="w-3.5 h-3.5 text-emerald-400" /> Mic Live (Alt+M)
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+        {streamerToast && (
+          <div
+            className={`flex items-center justify-between gap-2 px-4 py-2 rounded-xl border text-xs ${
+              streamerToast.active
+                ? "bg-indigo-500/15 border-indigo-400/35 text-indigo-100"
+                : "bg-surface-800/90 border-white/15 text-zinc-200"
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {streamerToast.active ? (
+                <ShieldCheck className="w-4 h-4 text-indigo-300 flex-shrink-0" />
               ) : (
-                <>
-                  <Mic className="w-3.5 h-3.5 text-emerald-400" /> Mic Live (Alt+M)
-                </>
+                <Shield className="w-4 h-4 text-zinc-400 flex-shrink-0" />
               )}
-            </button>
+              <span>{streamerToast.message}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {activeTab !== "settings" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab("settings");
+                    setStreamerToast(null);
+                  }}
+                  className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/15 text-[11px] font-semibold text-indigo-200"
+                >
+                  Discord Sync Setup
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setStreamerToast(null)}
+                className="opacity-70 hover:opacity-100"
+                aria-label="Dismiss streamer mode toast"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
         {recoveryToast && activeTab !== "mic" && (

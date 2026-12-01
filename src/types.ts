@@ -260,6 +260,19 @@ export interface FlightCheckStatus {
   latency_health?: "healthy" | "warn" | "critical" | "recovering" | "stopped" | string;
   mic_recovering?: boolean;
   recovery_count?: number;
+  streamer_mode_active?: boolean;
+  discord_running?: boolean;
+  broadcast_app_running?: boolean;
+}
+
+export interface StreamerModeStatus {
+  active: boolean;
+  discord_running: boolean;
+  broadcast_app_running: boolean;
+  discord_sync_enabled: boolean;
+  discord_synced: boolean;
+  discord_hotkey: string;
+  message: string;
 }
 
 export interface NowPlayingInfo {
@@ -292,6 +305,10 @@ export interface AppGlobalSettings {
   hw_mic_target_pct: number;
   ultra_low_latency: boolean;
   auto_recover_audio: boolean;
+  streamer_mode_discord_sync?: boolean;
+  streamer_mode_discord_hotkey?: string;
+  streamer_mode_auto_detect_obs_meld?: boolean;
+  streamer_mode_ensure_mic?: boolean;
 }
 
 export interface HwMicStatus {

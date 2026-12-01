@@ -13,8 +13,25 @@ import {
   RefreshCw,
   RotateCcw,
   AlertTriangle,
+  Shield,
+  ShieldCheck,
+  Keyboard,
 } from "lucide-react";
-import type { AppGlobalSettings, HwMicStatus, ReleaseEntry, UpdateCheckResult } from "../types";
+import type {
+  AppGlobalSettings,
+  HwMicStatus,
+  ReleaseEntry,
+  StreamerModeStatus,
+  UpdateCheckResult,
+} from "../types";
+
+const DISCORD_HOTKEY_OPTIONS = [
+  "Ctrl+Shift+Alt+F9",
+  "Ctrl+Shift+Alt+F10",
+  "Ctrl+Shift+Alt+F11",
+  "Ctrl+Shift+Alt+F12",
+  "Ctrl+Shift+Alt+S",
+];
 
 function Toggle({
   checked,
@@ -52,7 +69,11 @@ export default function SettingsPanel() {
   const [updateStatusMsg, setUpdateStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [resyncingAudio, setResyncingAudio] = useState(false);
   const [resyncMsg, setResyncMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [streamerStatus, setStreamerStatus] = useState<StreamerModeStatus | null>(null);
+  const [autoFillCountdown, setAutoFillCountdown] = useState<number | null>(null);
+  const [discordHelperMsg, setDiscordHelperMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const savedTimerRef = useRef<number | null>(null);
+  const countdownIntervalRef = useRef<number | null>(null);
 
   const checkForUpdates = async () => {
     setCheckingUpdates(true);
@@ -99,6 +120,44 @@ export default function SettingsPanel() {
     }
   };
 
+  const handleSendDiscordKeybind = async (delaySecs: number) => {
+    if (autoFillCountdown !== null) return;
+    setDiscordHelperMsg(null);
+    if (delaySecs > 0) {
+      let remaining = delaySecs;
+      setAutoFillCountdown(remaining);
+      if (countdownIntervalRef.current !== null) clearInterval(countdownIntervalRef.current);
+      countdownIntervalRef.current = window.setInterval(() => {
+        remaining -= 1;
+        if (remaining <= 0) {
+          if (countdownIntervalRef.current !== null) {
+            clearInterval(countdownIntervalRef.current);
+            countdownIntervalRef.current = null;
+          }
+          setAutoFillCountdown(0);
+        } else {
+          setAutoFillCountdown(remaining);
+        }
+      }, 1000);
+    } else {
+      setAutoFillCountdown(0);
+    }
+    try {
+      const msg = await invoke<string>("send_discord_keybind_after_delay", {
+        delaySecs,
+      });
+      setDiscordHelperMsg({ ok: true, text: msg });
+    } catch (e) {
+      setDiscordHelperMsg({ ok: false, text: String(e) });
+    } finally {
+      if (countdownIntervalRef.current !== null) {
+        clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
+      }
+      setAutoFillCountdown(null);
+    }
+  };
+
   const inDesktopRuntime = isInteractiveRuntime();
 
   useEffect(() => {
@@ -106,13 +165,15 @@ export default function SettingsPanel() {
     let cancelled = false;
     let hwInFlight = false;
     const loadAll = async () => {
-      const [s, m] = await Promise.all([
+      const [s, m, sm] = await Promise.all([
         invoke<AppGlobalSettings>("get_app_settings"),
         invoke<HwMicStatus>("get_hw_mic_status"),
+        invoke<StreamerModeStatus>("get_streamer_mode_status").catch(() => null),
       ]);
       if (!cancelled) {
         setCfg(s);
         setHwMic(m);
+        if (sm) setStreamerStatus(sm);
       }
     };
     loadAll().catch(() => {});
@@ -130,9 +191,15 @@ export default function SettingsPanel() {
     const id = setInterval(() => {
       if (hwInFlight || cancelled) return;
       hwInFlight = true;
-      invoke<HwMicStatus>("get_hw_mic_status")
-        .then((m) => {
-          if (!cancelled) setHwMic(m);
+      Promise.all([
+        invoke<HwMicStatus>("get_hw_mic_status"),
+        invoke<StreamerModeStatus>("get_streamer_mode_status").catch(() => null),
+      ])
+        .then(([m, sm]) => {
+          if (!cancelled) {
+            setHwMic(m);
+            if (sm) setStreamerStatus(sm);
+          }
         })
         .catch(() => {})
         .finally(() => {
@@ -142,11 +209,16 @@ export default function SettingsPanel() {
     const unlistenPromise = listen("app-settings-updated", () => {
       if (!cancelled) loadAll().catch(() => {});
     });
+    const unlistenStreamer = listen<StreamerModeStatus>("streamer-mode-changed", (ev) => {
+      if (!cancelled) setStreamerStatus(ev.payload);
+    });
     return () => {
       cancelled = true;
       clearInterval(id);
       if (savedTimerRef.current !== null) clearTimeout(savedTimerRef.current);
+      if (countdownIntervalRef.current !== null) clearInterval(countdownIntervalRef.current);
       unlistenPromise.then((fn) => fn()).catch(() => {});
+      unlistenStreamer.then((fn) => fn()).catch(() => {});
     };
   }, [inDesktopRuntime]);
 
@@ -247,7 +319,166 @@ export default function SettingsPanel() {
         </div>
       </div>
 
-      {/* SECTION 1: SYSTEM TRAY & TASKBAR */}
+      {/* SECTION 1: STREAMER MODE & DISCORD AUTO-SYNC */}
+      <div className="bg-[#1e222b] border border-indigo-500/30 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-indigo-300">
+            {streamerStatus?.active ? (
+              <ShieldCheck className="w-4 h-4 text-cyan-300" />
+            ) : (
+              <Shield className="w-4 h-4" />
+            )}
+            Streamer Mode &amp; Discord Auto-Sync (Alt+S)
+          </div>
+          <div className="flex items-center gap-2">
+            <span
+              className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${
+                streamerStatus?.discord_running
+                  ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-300"
+                  : "bg-zinc-800 border-white/10 text-zinc-400"
+              }`}
+            >
+              {streamerStatus?.discord_running ? "Discord Running" : "Discord Not Detected"}
+            </span>
+            {streamerStatus?.broadcast_app_running && (
+              <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-cyan-500/15 border border-cyan-400/35 text-cyan-300">
+                OBS / Meld Active
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="divide-y divide-white/5 space-y-3">
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <div>
+              <div className="text-sm font-semibold text-zinc-100">
+                Automatically enable/disable Discord Streamer Mode
+              </div>
+              <div className="text-xs text-zinc-400">
+                When you click <strong>Streamer Mode</strong> in the top bar (or press{" "}
+                <span className="font-mono text-zinc-300">Alt+S</span>), Streamer Kit triggers Discord&apos;s
+                built-in Streamer Mode automatically via your linked Discord keybind—even if you stream with Meld Studio.
+              </div>
+            </div>
+            <Toggle
+              checked={cfg.streamer_mode_discord_sync ?? true}
+              onChange={(v) => pushCfg({ ...cfg, streamer_mode_discord_sync: v })}
+            />
+          </div>
+
+          <div className="pt-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Keyboard className="w-4 h-4 text-indigo-400 flex-shrink-0" />
+                <div>
+                  <div className="text-xs font-semibold text-zinc-200">
+                    Linked Discord Keybind
+                  </div>
+                  <div className="text-[11px] text-zinc-500">
+                    Matches the shortcut bound to &ldquo;Toggle Streamer Mode&rdquo; inside Discord Settings → Keybinds.
+                  </div>
+                </div>
+              </div>
+              <select
+                value={cfg.streamer_mode_discord_hotkey || "Ctrl+Shift+Alt+F9"}
+                onChange={(e) =>
+                  pushCfg({ ...cfg, streamer_mode_discord_hotkey: e.target.value })
+                }
+                className="bg-[#151820] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs font-mono font-semibold text-zinc-100 focus:outline-none focus:border-indigo-400"
+              >
+                {DISCORD_HOTKEY_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="bg-[#151820] border border-white/10 rounded-lg p-3.5 space-y-2.5">
+              <div className="text-[11px] text-zinc-300 leading-relaxed">
+                <strong className="text-indigo-300">One-Time 10-Second Discord Link:</strong> Open{" "}
+                <span className="font-semibold text-zinc-100">
+                  Discord → User Settings → Keybinds → Add a Keybind
+                </span>
+                , set Action to{" "}
+                <span className="font-semibold text-emerald-300">Toggle Streamer Mode</span>, click{" "}
+                <span className="font-semibold text-zinc-100">Record Keybind</span>, then click{" "}
+                <strong>Auto-Fill into Discord (3s)</strong> below (or press{" "}
+                <span className="font-mono text-zinc-200">
+                  {cfg.streamer_mode_discord_hotkey || "Ctrl+Shift+Alt+F9"}
+                </span>{" "}
+                manually).
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={autoFillCountdown !== null}
+                    onClick={() => handleSendDiscordKeybind(3)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-bold text-white shadow disabled:opacity-60"
+                  >
+                    <Keyboard className="w-3.5 h-3.5" />
+                    {autoFillCountdown !== null
+                      ? autoFillCountdown > 0
+                        ? `Click Discord Box Now (${autoFillCountdown}s)...`
+                        : "Sending Keybind..."
+                      : "Auto-Fill into Discord (3s)"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={autoFillCountdown !== null}
+                    onClick={() => handleSendDiscordKeybind(0)}
+                    className="px-3 py-1.5 rounded-lg bg-[#252a34] hover:bg-[#303643] border border-white/10 text-xs font-semibold text-zinc-200 disabled:opacity-50"
+                  >
+                    Test / Resync Discord Now
+                  </button>
+                </div>
+                {discordHelperMsg && (
+                  <span
+                    className={`text-xs font-medium ${
+                      discordHelperMsg.ok ? "text-emerald-300" : "text-rose-300"
+                    }`}
+                  >
+                    {discordHelperMsg.text}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 pt-3">
+            <div>
+              <div className="text-sm font-semibold text-zinc-100">
+                Auto-enable Streamer Mode when Meld Studio or OBS opens
+              </div>
+              <div className="text-xs text-zinc-400">
+                Automatically turns Streamer Mode (and Discord Streamer Mode) ON when Meld Studio or OBS starts, and turns it back OFF when you close them.
+              </div>
+            </div>
+            <Toggle
+              checked={cfg.streamer_mode_auto_detect_obs_meld ?? false}
+              onChange={(v) => pushCfg({ ...cfg, streamer_mode_auto_detect_obs_meld: v })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 pt-3">
+            <div>
+              <div className="text-sm font-semibold text-zinc-100">
+                Ensure AI Mic Filter is active when entering Streamer Mode
+              </div>
+              <div className="text-xs text-zinc-400">
+                Automatically starts your AI Mic Filter and enforces Ghost HUD capture-hiding whenever Streamer Mode is turned ON.
+              </div>
+            </div>
+            <Toggle
+              checked={cfg.streamer_mode_ensure_mic ?? true}
+              onChange={(v) => pushCfg({ ...cfg, streamer_mode_ensure_mic: v })}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* SECTION 2: SYSTEM TRAY & TASKBAR */}
       <div className="bg-[#1e222b] border border-white/10 rounded-xl p-5 space-y-4">
         <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-indigo-300">
           <Minimize2 className="w-4 h-4" />
@@ -425,7 +656,7 @@ export default function SettingsPanel() {
                 Ultra-Low Latency WASAPI Buffer &amp; Anti-Drift Engine
               </div>
               <div className="text-xs text-zinc-400 mt-0.5">
-                Caps internal USB-to-Virtual-Cable clock drift at ~25 ms so voice delay never builds up over long streams. (Restart Mic Engine after toggling.)
+                Locks the output ring to ~14 ms with Silence-Snap zero-artifact drift resetting and proportional resampling so voice delay stays green and never creeps up over long streams.
               </div>
             </div>
           </div>

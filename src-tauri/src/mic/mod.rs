@@ -1154,41 +1154,62 @@ impl LinearResampler {
 }
 
 /// Smooth bidirectional clock-drift compensation for the decoupled WASAPI output ring buffer.
-/// Keeps latency tightly bounded (~25ms low-lat / ~40ms safe) and prevents BOTH latency drift
-/// buildup AND periodic rhythmic underrun clicks. Returns `true` if the hard ceiling trimmed excess audio.
+/// Keeps steady-state output cushion tightly locked (~14ms low-lat / ~24ms safe) using:
+/// 1. Silence-Snap: during quiet/gated pauses (<-55 dBFS), instantly snaps any drift back to target_len
+///    with zero audible artifact and zero drift-trim penalty.
+/// 2. Proportional Resampling: smoothly shrinks (-5/-12 smp) or stretches (+5 smp) active speech frames.
+/// 3. Click-Free Hard Ceiling: crossfades over 32 samples if an extreme OS stall ever exceeds hard_cap_len.
+/// Returns `true` only if the emergency hard ceiling trimmed excess active speech audio.
 fn push_with_drift_compensation(
     q: &mut VecDeque<f32>,
     out_final: &[f32],
     out_sr: usize,
     low_lat: bool,
+    frame_peak: f32,
 ) -> bool {
     let target_len = if low_lat {
-        (out_sr / 40).max(1200) // ~25 ms steady cushion @ 48 kHz
+        (out_sr * 14 / 1000).max(672) // ~14 ms steady cushion @ 48 kHz
     } else {
-        (out_sr / 25).max(1920) // ~40 ms steady cushion @ 48 kHz
+        (out_sr * 24 / 1000).max(1152) // ~24 ms steady cushion @ 48 kHz
     };
     let low_water_len = if low_lat {
-        (out_sr * 15 / 1000).max(720) // ~15 ms safety floor
+        (out_sr * 8 / 1000).max(384) // ~8 ms safety floor
     } else {
-        (out_sr * 22 / 1000).max(1056) // ~22 ms safety floor
+        (out_sr * 14 / 1000).max(672) // ~14 ms safety floor
     };
-    let soft_drift_len = target_len + (out_sr / 100).max(480); // +10 ms above target
-    let hard_cap_len = target_len + (out_sr * 35 / 1000).max(1680); // ~60 ms / ~75 ms strict ceiling
+    let silence_snap_len = target_len + (out_sr * 2 / 1000).max(96); // +2 ms above target
+    let soft_drift_len = target_len + (out_sr * 5 / 1000).max(240); // +5 ms above target (~19ms / ~29ms)
+    let fast_drift_len = target_len + (out_sr * 12 / 1000).max(576); // +12 ms above target (~26ms / ~36ms)
+    let hard_cap_len = target_len + (out_sr * 20 / 1000).max(960); // ~34 ms / ~44 ms strict ceiling
 
-    if q.len() > soft_drift_len && out_final.len() >= 120 {
-        // Output ring drifting high: smoothly shrink frame by 4 samples (~0.8%, inaudible pitch shift)
-        let target_n = out_final.len().saturating_sub(4).max(1);
-        let last_idx = out_final.len() - 1;
-        for k in 0..target_n {
-            let pos = (k as f64) * (last_idx as f64) / ((target_n - 1).max(1) as f64);
-            let i0 = pos.floor() as usize;
-            let i1 = (i0 + 1).min(last_idx);
-            let frac = (pos - i0 as f64) as f32;
-            q.push_back(out_final[i0] + (out_final[i1] - out_final[i0]) * frac);
+    // 1. Silence-Snap: on natural speech pauses or gated silence (<-55 dBFS), immediately shed any
+    //    accumulated clock drift back to target_len with zero clicks and zero pitch shift.
+    if frame_peak < 0.0018 && q.len() > silence_snap_len {
+        q.extend(out_final.iter().copied());
+        let drop_n = q.len().saturating_sub(target_len);
+        for _ in 0..drop_n {
+            q.pop_front();
         }
-    } else if q.len() < low_water_len && out_final.len() >= 120 {
-        // Output ring drifting low (cable clock faster than mic): smoothly stretch +4 samples
-        let target_n = out_final.len() + 4;
+        return false;
+    }
+
+    // 2. Proportional bidirectional resampling during active speech
+    let resample_delta: isize = if out_final.len() >= 120 {
+        if q.len() > fast_drift_len {
+            -12 // Fast catch-up (~2.5% rate trim, pulls 10ms drift down in ~400ms)
+        } else if q.len() > soft_drift_len {
+            -5 // Gentle catch-up (~1.0% rate trim, completely transparent)
+        } else if q.len() < low_water_len {
+            5 // Gentle stretch (+1.0%, prevents underruns when cable clock runs faster than USB mic)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    if resample_delta != 0 {
+        let target_n = (out_final.len() as isize + resample_delta).max(1) as usize;
         let last_idx = out_final.len() - 1;
         for k in 0..target_n {
             let pos = (k as f64) * (last_idx as f64) / ((target_n - 1).max(1) as f64);
@@ -1201,10 +1222,17 @@ fn push_with_drift_compensation(
         q.extend(out_final.iter().copied());
     }
 
+    // 3. Emergency hard ceiling with 32-sample linear crossfade at the splice point (zero click!)
     if q.len() > hard_cap_len {
+        let anchor = q.front().copied().unwrap_or(0.0);
         let drop_n = q.len().saturating_sub(target_len);
         for _ in 0..drop_n {
             q.pop_front();
+        }
+        let fade_len = 32.min(q.len());
+        for i in 0..fade_len {
+            let t = (i + 1) as f32 / (fade_len as f32 + 1.0);
+            q[i] = anchor * (1.0 - t) + q[i] * t;
         }
         return true;
     }
@@ -1261,14 +1289,14 @@ pub fn detect_sleep_wake_jump(wall_elapsed_ms: i64, expected_interval_ms: i64) -
 /// ensuring live voice latency snaps straight back instead of drifting seconds behind.
 fn trim_stale_input_backlog(q: &mut VecDeque<f32>, in_sr: usize, low_lat: bool) -> usize {
     let max_fresh = if low_lat {
-        (in_sr * 45 / 1000).max(2160) // 45 ms trigger
+        (in_sr * 30 / 1000).max(1440) // 30 ms trigger
     } else {
-        (in_sr * 70 / 1000).max(3360) // 70 ms trigger
+        (in_sr * 50 / 1000).max(2400) // 50 ms trigger
     };
     let keep_fresh = if low_lat {
-        (in_sr * 20 / 1000).max(960) // snap down to 20 ms
+        (in_sr * 12 / 1000).max(576) // snap down to 12 ms
     } else {
-        (in_sr * 30 / 1000).max(1440) // snap down to 30 ms
+        (in_sr * 20 / 1000).max(960) // snap down to 20 ms
     };
     if q.len() > max_fresh {
         let drop_n = q.len().saturating_sub(keep_fresh);
@@ -2363,9 +2391,9 @@ impl MicEngine {
 
                     accum_48k.extend(buf_48k.iter().copied());
                     // Prevent unbounded accumulation inside the 48kHz staging buffer
-                    let max_accum = FRAME_SIZE * 4;
+                    let max_accum = FRAME_SIZE * 3;
                     if accum_48k.len() > max_accum {
-                        let drop_n = accum_48k.len() - FRAME_SIZE * 2;
+                        let drop_n = accum_48k.len() - FRAME_SIZE;
                         for _ in 0..drop_n {
                             accum_48k.pop_front();
                         }
@@ -2430,12 +2458,15 @@ impl MicEngine {
                                 &out_final,
                                 out_sr as usize,
                                 low_lat,
+                                out_peak,
                             ) {
                                 backlog_trim_arc.fetch_add(1, Ordering::Relaxed);
                             }
                             if has_out_device {
+                                // Measure true sawtooth midpoint depth (not post-push peak) for accurate latency telemetry
+                                let mid_samples = q.len().saturating_sub(out_final.len() / 2);
                                 out_ring_ms =
-                                    (q.len() as f32 / (out_sr.max(8000) as f32)) * 1000.0;
+                                    (mid_samples as f32 / (out_sr.max(8000) as f32)) * 1000.0;
                             }
                         }
 
@@ -2457,13 +2488,13 @@ impl MicEngine {
             // Wait until DeepFilterNet3 + Hush models are fully loaded & warmed up BEFORE starting WASAPI!
             let _ = dsp_ready_rx.recv();
 
-            // Pre-fill output ring with tight ~25ms (or ~40ms) steady cushion
+            // Pre-fill output ring with tight ~14ms (or ~24ms) steady cushion
             if let Ok(mut q) = out_ring.lock() {
                 let low_lat = low_lat_flag.load(Ordering::Relaxed);
                 let prefill = if low_lat {
-                    ((out_sr as usize) / 40).clamp(1200, 2400)
+                    ((out_sr as usize) * 14 / 1000).clamp(672, 1440)
                 } else {
-                    ((out_sr as usize) / 25).clamp(1920, 3840)
+                    ((out_sr as usize) * 24 / 1000).clamp(1152, 2400)
                 };
                 q.resize(prefill, 0.0);
             }
@@ -2477,11 +2508,11 @@ impl MicEngine {
                 };
 
             let want_low_lat = low_lat_flag.load(Ordering::Relaxed);
-            // Tightly bounded raw input cap (65ms low-lat / 95ms safe) so input can NEVER accumulate 1-2s delay!
+            // Tightly bounded raw input cap (45ms low-lat / 75ms safe) so input can NEVER accumulate delay!
             let max_raw_in = if want_low_lat {
-                ((in_sr as usize) * 65 / 1000).max(3120)
+                ((in_sr as usize) * 45 / 1000).max(2160)
             } else {
-                ((in_sr as usize) * 95 / 1000).max(4560)
+                ((in_sr as usize) * 75 / 1000).max(3600)
             };
 
             let in_err_flag = stream_err_flag.clone();
@@ -3068,7 +3099,7 @@ mod dsp_probe {
     #[test]
     fn bidirectional_clock_drift_prevents_underrun_and_overflow() {
         let mut q = VecDeque::with_capacity(8192);
-        q.resize(1920, 0.0); // 40ms initial cushion at 48kHz
+        q.resize(672, 0.0); // 14ms initial cushion at 48kHz
         let frame: Vec<f32> = (0..480)
             .map(|i| (2.0 * PI * 440.0 * i as f32 / 48000.0).sin() * 0.5)
             .collect();
@@ -3076,15 +3107,26 @@ mod dsp_probe {
         // Simulate a virtual cable clock running 0.2% faster (481 samples pulled per 480 produced)
         let mut min_len = q.len();
         for _ in 0..2000 {
-            push_with_drift_compensation(&mut q, &frame, 48000, true);
+            push_with_drift_compensation(&mut q, &frame, 48000, true, 0.5);
             for _ in 0..481 {
                 assert!(q.pop_front().is_some(), "Ring buffer must NEVER underrun!");
             }
             min_len = min_len.min(q.len());
         }
         assert!(
-            min_len >= 480,
+            min_len >= 240,
             "Bidirectional drift stretch must keep safety cushion alive; min_len={min_len}"
+        );
+
+        // Verify Silence-Snap zeros out excess drift immediately during quiet pauses with zero hard-cap trim
+        let mut drifted = VecDeque::from(vec![0.0_f32; 1400]); // ~29ms drifted buffer
+        let silent_frame = vec![0.0_f32; 480];
+        let hard_trimmed = push_with_drift_compensation(&mut drifted, &silent_frame, 48000, true, 0.0);
+        assert!(!hard_trimmed, "Silence-snap must not count as a hard-cap trim");
+        assert_eq!(
+            drifted.len(),
+            672,
+            "Silence-snap must reset output ring cleanly back to 14ms target (672 samples)"
         );
 
         // Simulate an emergency stall underrun and verify smooth 32-sample crossfade (no step click)
@@ -3102,13 +3144,13 @@ mod dsp_probe {
             "Underrun exit must ramp smoothly instead of jumping to 0.8 (got {first_resumed})"
         );
 
-        // Verify stale input backlog trims immediately back to 20ms (never stays 1-2s behind)
+        // Verify stale input backlog trims immediately back to 12ms (never stays 1-2s behind)
         let mut stale_in: VecDeque<f32> = VecDeque::from(vec![0.1_f32; 48000]); // 1.0s stall
         let dropped = trim_stale_input_backlog(&mut stale_in, 48000, true);
         assert!(dropped > 40000, "Must shed stale 1s backlog immediately");
         assert!(
-            stale_in.len() <= 960,
-            "Fresh input tail must snap back to <=20ms, got {}",
+            stale_in.len() <= 576,
+            "Fresh input tail must snap back to <=12ms, got {}",
             stale_in.len()
         );
     }

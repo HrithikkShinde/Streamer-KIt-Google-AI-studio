@@ -11,6 +11,9 @@ fn default_false() -> bool {
 fn default_80() -> u32 {
     80
 }
+fn default_discord_hotkey() -> String {
+    "Ctrl+Shift+Alt+F9".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppGlobalSettings {
@@ -32,6 +35,14 @@ pub struct AppGlobalSettings {
     pub ultra_low_latency: bool,
     #[serde(default = "default_true")]
     pub auto_recover_audio: bool,
+    #[serde(default = "default_true")]
+    pub streamer_mode_discord_sync: bool,
+    #[serde(default = "default_discord_hotkey")]
+    pub streamer_mode_discord_hotkey: String,
+    #[serde(default = "default_false")]
+    pub streamer_mode_auto_detect_obs_meld: bool,
+    #[serde(default = "default_true")]
+    pub streamer_mode_ensure_mic: bool,
 }
 
 impl Default for AppGlobalSettings {
@@ -46,6 +57,10 @@ impl Default for AppGlobalSettings {
             hw_mic_target_pct: 80,
             ultra_low_latency: true,
             auto_recover_audio: true,
+            streamer_mode_discord_sync: true,
+            streamer_mode_discord_hotkey: default_discord_hotkey(),
+            streamer_mode_auto_detect_obs_meld: false,
+            streamer_mode_ensure_mic: true,
         }
     }
 }
@@ -109,6 +124,9 @@ impl AppSettingsManager {
 
     pub fn update(&self, mut next: AppGlobalSettings) -> AppGlobalSettings {
         next.hw_mic_target_pct = next.hw_mic_target_pct.clamp(10, 100);
+        if parse_discord_hotkey_vks(&next.streamer_mode_discord_hotkey).is_none() {
+            next.streamer_mode_discord_hotkey = default_discord_hotkey();
+        }
         sync_windows_startup_registry(next.launch_at_startup);
         if let Ok(mut g) = self.inner.lock() {
             *g = next.clone();
@@ -333,3 +351,241 @@ pub fn sync_windows_startup_registry(enable: bool) {
 
 #[cfg(not(windows))]
 pub fn sync_windows_startup_registry(_enable: bool) {}
+
+/// Strictly validates and parses a Discord global keybind string (e.g. `"Ctrl+Shift+Alt+F9"`)
+/// into `(modifier_vks, main_key_vk)` using an explicit allowlist.
+/// Requires at least one modifier key (`Ctrl`, `Shift`, `Alt`) and exactly one primary key (`F1`–`F24`, `A`–`Z`, `0`–`9`).
+pub fn parse_discord_hotkey_vks(combo: &str) -> Option<(Vec<u16>, u16)> {
+    let mut modifiers: Vec<u16> = Vec::new();
+    let mut main_key: Option<u16> = None;
+
+    for raw_part in combo.split('+') {
+        let part = raw_part.trim().to_ascii_uppercase();
+        if part.is_empty() {
+            return None;
+        }
+        match part.as_str() {
+            "CTRL" | "CONTROL" => {
+                if !modifiers.contains(&0x11) {
+                    modifiers.push(0x11);
+                }
+            }
+            "SHIFT" => {
+                if !modifiers.contains(&0x10) {
+                    modifiers.push(0x10);
+                }
+            }
+            "ALT" => {
+                if !modifiers.contains(&0x12) {
+                    modifiers.push(0x12);
+                }
+            }
+            _ => {
+                if main_key.is_some() {
+                    return None;
+                }
+                let vk = if let Some(num_str) = part.strip_prefix('F') {
+                    let f_num: u16 = num_str.parse().ok()?;
+                    if (1..=24).contains(&f_num) {
+                        0x70 + (f_num - 1)
+                    } else {
+                        return None;
+                    }
+                } else if part.len() == 1 {
+                    let b = part.as_bytes()[0];
+                    if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                        b as u16
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                };
+                main_key = Some(vk);
+            }
+        }
+    }
+
+    if modifiers.is_empty() {
+        return None;
+    }
+    Some((modifiers, main_key?))
+}
+
+/// Detects whether Discord (`Discord.exe` / PTB / Canary) and/or a streaming studio
+/// (`obs64.exe`, `obs32.exe`, `MeldStudio.exe`, `meld.exe`) is currently running on Windows.
+#[cfg(windows)]
+pub fn detect_streaming_processes() -> (bool, bool) {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut pids = vec![0u32; 2048];
+    let mut bytes_returned = 0u32;
+    let ok = unsafe {
+        EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes_returned,
+        )
+        .is_ok()
+    };
+    if !ok {
+        return (false, false);
+    }
+
+    let count = (bytes_returned as usize / std::mem::size_of::<u32>()).min(pids.len());
+    let mut discord_running = false;
+    let mut broadcast_running = false;
+    let mut name_buf = [0u16; 512];
+
+    for &pid in &pids[..count] {
+        if pid == 0 {
+            continue;
+        }
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                continue;
+            };
+            let mut len = name_buf.len() as u32;
+            let got = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+
+            if !got || len == 0 {
+                continue;
+            }
+            let full = String::from_utf16_lossy(&name_buf[..len as usize]);
+            let exe = full
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                exe.as_str(),
+                "discord.exe" | "discordptb.exe" | "discordcanary.exe"
+            ) {
+                discord_running = true;
+            } else if matches!(
+                exe.as_str(),
+                "obs64.exe" | "obs32.exe" | "meldstudio.exe" | "meld.exe"
+            ) {
+                broadcast_running = true;
+            }
+            if discord_running && broadcast_running {
+                break;
+            }
+        }
+    }
+
+    (discord_running, broadcast_running)
+}
+
+#[cfg(not(windows))]
+pub fn detect_streaming_processes() -> (bool, bool) {
+    (false, false)
+}
+
+/// Sends the configured global keybind combo via Win32 `SendInput` so Discord's native
+/// "Toggle Streamer Mode" global keybind toggles cleanly without foreground focus stealing.
+#[cfg(windows)]
+pub fn send_discord_streamer_keybind(combo: &str) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+    };
+
+    let (modifiers, main_vk) = parse_discord_hotkey_vks(combo)
+        .ok_or_else(|| format!("Invalid Discord keybind '{combo}'. Use e.g. Ctrl+Shift+Alt+F9."))?;
+
+    let make_input = |vk: u16, key_up: bool| -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: scan,
+                    dwFlags: if key_up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    };
+
+    let send_one = |inp: INPUT| -> Result<(), String> {
+        let sent = unsafe { SendInput(&[inp], std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            return Err("Windows blocked SendInput (check if Discord is running as Administrator).".into());
+        }
+        Ok(())
+    };
+
+    // Press modifiers down (tracking pressed keys so none can ever stick down on error),
+    // hold primary key briefly so Discord's global listener catches it, then release in reverse order.
+    let mut pressed_mods: Vec<u16> = Vec::with_capacity(modifiers.len());
+    for &vk in &modifiers {
+        if let Err(err) = send_one(make_input(vk, false)) {
+            for &held_vk in pressed_mods.iter().rev() {
+                let _ = send_one(make_input(held_vk, true));
+            }
+            return Err(err);
+        }
+        pressed_mods.push(vk);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(18));
+    let main_down_res = send_one(make_input(main_vk, false));
+    std::thread::sleep(std::time::Duration::from_millis(32));
+    if main_down_res.is_ok() {
+        let _ = send_one(make_input(main_vk, true));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    for &vk in pressed_mods.iter().rev() {
+        let _ = send_one(make_input(vk, true));
+    }
+
+    main_down_res
+}
+
+#[cfg(not(windows))]
+pub fn send_discord_streamer_keybind(combo: &str) -> Result<(), String> {
+    parse_discord_hotkey_vks(combo)
+        .map(|_| ())
+        .ok_or_else(|| format!("Invalid Discord keybind '{combo}'."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discord_hotkey_parser_enforces_safe_combos() {
+        let (mods, key) = parse_discord_hotkey_vks("Ctrl+Shift+Alt+F9").expect("valid default");
+        assert_eq!(mods, vec![0x11, 0x10, 0x12]);
+        assert_eq!(key, 0x78); // VK_F9
+
+        let (mods2, key2) = parse_discord_hotkey_vks("ctrl + alt + s").expect("case-insensitive");
+        assert_eq!(mods2, vec![0x11, 0x12]);
+        assert_eq!(key2, b'S' as u16);
+
+        assert!(parse_discord_hotkey_vks("F9").is_none(), "must require a modifier");
+        assert!(parse_discord_hotkey_vks("Ctrl+Shift").is_none(), "must require a primary key");
+        assert!(parse_discord_hotkey_vks("Ctrl+F25").is_none(), "out of range F-key");
+        assert!(parse_discord_hotkey_vks("Ctrl+A+B").is_none(), "reject multiple primary keys");
+    }
+}
+
