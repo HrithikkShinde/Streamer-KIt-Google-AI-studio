@@ -111,8 +111,8 @@ impl MediaMonitor {
         if let Ok(mut g) = self.config.lock() {
             *g = next.clone();
         }
-        if let Ok(json) = serde_json::to_string_pretty(&next) {
-            let _ = fs::write(media_config_path(), json);
+        if let Err(e) = crate::settings::atomic_write_json(&media_config_path(), &next) {
+            eprintln!("[StreamerKit] {e}");
         }
         let _ = self.overlay_tx.send(MediaOverlayPayload {
             info: self.get_current(),
@@ -223,6 +223,9 @@ fn run_media_poll_loop(
     let mut last_key = String::new();
     let mut cached_thumb: Option<String> = None;
 
+    let mut last_broadcast_pos_secs: f64 = 0.0;
+    let mut last_broadcast_at = std::time::Instant::now();
+
     loop {
         let cfg = config
             .lock()
@@ -246,13 +249,35 @@ fn run_media_poll_loop(
                         info.thumbnail_data_url = cached_thumb.clone();
                     }
 
-                    let changed = {
+                    let should_broadcast = {
                         let mut cur = current.lock().unwrap_or_else(|e| e.into_inner());
-                        let c = *cur != info;
+                        let meta_changed = cur.title != info.title
+                            || cur.artist != info.artist
+                            || cur.album != info.album
+                            || cur.source_app != info.source_app
+                            || cur.platform != info.platform
+                            || cur.is_playing != info.is_playing
+                            || (cur.duration_secs - info.duration_secs).abs() > 0.5
+                            || cur.thumbnail_data_url != info.thumbnail_data_url;
+
+                        // Client UI & OBS overlay already tick progress smoothly every 1s while playing.
+                        // Only re-broadcast the full payload (including album art) when metadata/state
+                        // changes or the user scrubs/seeks by >2.5s, instead of every 800ms!
+                        let elapsed = last_broadcast_at.elapsed().as_secs_f64();
+                        let expected_pos = if info.is_playing {
+                            last_broadcast_pos_secs + elapsed
+                        } else {
+                            last_broadcast_pos_secs
+                        };
+                        let seeked = (info.position_secs - expected_pos).abs() > 2.5;
+                        let periodic_resync = info.is_playing && elapsed >= 15.0;
+
                         *cur = info.clone();
-                        c
+                        meta_changed || seeked || periodic_resync
                     };
-                    if changed {
+                    if should_broadcast {
+                        last_broadcast_pos_secs = info.position_secs;
+                        last_broadcast_at = std::time::Instant::now();
                         let _ = tx.send(info.clone());
                         let _ = overlay_tx.send(MediaOverlayPayload {
                             info,

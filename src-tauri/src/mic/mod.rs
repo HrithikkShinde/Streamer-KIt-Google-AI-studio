@@ -1279,10 +1279,10 @@ pub fn classify_latency_health(
     }
 }
 
-/// Returns `true` when wall-clock time jumped significantly past a watchdog sleep interval,
-/// indicating Windows resumed from Sleep, Modern Standby, or Hibernation.
+/// Returns `true` when wall-clock time jumped significantly past a dedicated sleep interval,
+/// indicating Windows genuinely resumed from Sleep or Hibernation (never normal OS/game pauses).
 pub fn detect_sleep_wake_jump(wall_elapsed_ms: i64, expected_interval_ms: i64) -> bool {
-    wall_elapsed_ms - expected_interval_ms >= 3500
+    wall_elapsed_ms - expected_interval_ms >= 8000
 }
 
 /// Trims stale excess input samples if a transient OS/game stall backed up the raw queue,
@@ -1392,6 +1392,7 @@ pub struct MicEngine {
     total_latency_ms_bits: Arc<AtomicU32>,
     underrun_count: Arc<AtomicU32>,
     backlog_trim_count: Arc<AtomicU32>,
+    flush_buffers_flag: Arc<AtomicBool>,
     input_db_bits: Arc<AtomicU32>,
     output_db_bits: Arc<AtomicU32>,
     noise_floor_bits: Arc<AtomicU32>,
@@ -1410,6 +1411,8 @@ pub struct MicEngine {
     stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     worker_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     test_play_stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    test_play_join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    test_play_gen: Arc<AtomicU64>,
     lifecycle_lock: Mutex<()>,
 }
 
@@ -1535,6 +1538,7 @@ impl MicEngine {
             total_latency_ms_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             underrun_count: Arc::new(AtomicU32::new(0)),
             backlog_trim_count: Arc::new(AtomicU32::new(0)),
+            flush_buffers_flag: Arc::new(AtomicBool::new(false)),
             input_db_bits: Arc::new(AtomicU32::new((-90.0_f32).to_bits())),
             output_db_bits: Arc::new(AtomicU32::new((-90.0_f32).to_bits())),
             noise_floor_bits: Arc::new(AtomicU32::new((-70.0_f32).to_bits())),
@@ -1553,34 +1557,40 @@ impl MicEngine {
             stop_tx: Mutex::new(None),
             worker_join: Mutex::new(None),
             test_play_stop_tx: Mutex::new(None),
+            test_play_join: Mutex::new(None),
+            test_play_gen: Arc::new(AtomicU64::new(0)),
             lifecycle_lock: Mutex::new(()),
         };
 
-        let auto_cfg = engine.profile.lock().ok().map(|p| {
-            (
-                p.auto_start_mic,
-                p.selected_input.clone(),
-                p.selected_output.clone(),
-            )
-        });
-        if let Some((true, inp, outp)) = auto_cfg {
-            let in_opt = if inp.is_empty() { None } else { Some(inp) };
-            let out_opt = if outp.is_empty() || outp == "None (Metering Only)" {
+        engine
+    }
+
+    /// Returns `(input_device, output_device)` if `auto_start_mic` is enabled in persisted profile.
+    /// Called in `lib.rs::setup()` after `AudioRouter::new()` so startup never blocks or races virtual cables.
+    pub fn auto_start_devices(&self) -> Option<(Option<String>, Option<String>)> {
+        let prof = self.profile.lock().ok()?;
+        if !prof.auto_start_mic {
+            return None;
+        }
+        let in_opt = if prof.selected_input.is_empty() {
+            None
+        } else {
+            Some(prof.selected_input.clone())
+        };
+        let out_opt =
+            if prof.selected_output.is_empty() || prof.selected_output == "None (Metering Only)" {
                 None
             } else {
-                Some(outp)
+                Some(prof.selected_output.clone())
             };
-            let _ = engine.start(in_opt, out_opt);
-        }
-
-        engine
+        Some((in_opt, out_opt))
     }
 
     pub fn save_to_disk(&self) {
         if let (Ok(mut prof), Ok(s)) = (self.profile.lock(), self.settings.lock()) {
             prof.settings = s.clone();
-            if let Ok(json) = serde_json::to_string_pretty(&*prof) {
-                let _ = std::fs::write(config_file_path(), json);
+            if let Err(e) = crate::settings::atomic_write_json(&config_file_path(), &*prof) {
+                eprintln!("[StreamerKit] Failed to save mic profile: {e}");
             }
         }
     }
@@ -1647,11 +1657,21 @@ impl MicEngine {
     }
 
     pub fn update_settings(&self, next: MicDspSettings) -> MicDspSettings {
+        self.update_settings_with_persist(next, true)
+    }
+
+    pub fn update_settings_with_persist(
+        &self,
+        next: MicDspSettings,
+        persist: bool,
+    ) -> MicDspSettings {
         if let Ok(mut g) = self.settings.lock() {
             *g = next.clone();
         }
         self.settings_version.fetch_add(1, Ordering::SeqCst);
-        self.save_to_disk();
+        if persist {
+            self.save_to_disk();
+        }
         next
     }
 
@@ -1817,9 +1837,15 @@ impl MicEngine {
     }
 
     pub fn stop_test_playback(&self) {
+        self.test_play_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut tx) = self.test_play_stop_tx.lock() {
             if let Some(sender) = tx.take() {
                 let _ = sender.send(());
+            }
+        }
+        if let Ok(mut j) = self.test_play_join.lock() {
+            if let Some(handle) = j.take() {
+                let _ = handle.join();
             }
         }
         self.playing_test.store(false, Ordering::SeqCst);
@@ -1831,6 +1857,8 @@ impl MicEngine {
             self.stop_test_playback();
             return Ok(false);
         }
+        // Ensure any previous finished/stopping playback thread is fully joined first
+        self.stop_test_playback();
         self.recording_test.store(false, Ordering::SeqCst);
         let clip_copy = self
             .test_clip_48k
@@ -1843,6 +1871,8 @@ impl MicEngine {
 
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let my_gen = self.test_play_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let play_gen_arc = self.test_play_gen.clone();
 
         let settings = self.settings.clone();
         let settings_version = self.settings_version.clone();
@@ -1987,7 +2017,9 @@ impl MicEngine {
             stop_dsp.store(true, Ordering::SeqCst);
             drop(stream);
             let _ = dsp_join_handle.join();
-            playing_flag.store(false, Ordering::SeqCst);
+            if play_gen_arc.load(Ordering::SeqCst) == my_gen {
+                playing_flag.store(false, Ordering::SeqCst);
+            }
         });
 
         let res = ready_rx
@@ -1996,6 +2028,9 @@ impl MicEngine {
         if res.is_ok() {
             if let Ok(mut g) = self.test_play_stop_tx.lock() {
                 *g = Some(tx);
+            }
+            if let Ok(mut j) = self.test_play_join.lock() {
+                *j = Some(join_handle);
             }
             Ok(true)
         } else {
@@ -2050,6 +2085,17 @@ impl MicEngine {
         self.stop_unlocked();
         if let Ok(mut st) = self.route_status.lock() {
             *st = format!("Auto-recovering: {reason}");
+        }
+    }
+
+    /// Cleanly tears down a faulted hardware stream when auto-recovery is disabled so UI accurately shows stopped/faulted.
+    pub fn mark_stream_faulted(&self, reason: &str) {
+        let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.desired_running.store(false, Ordering::SeqCst);
+        self.recovering.store(false, Ordering::SeqCst);
+        self.stop_unlocked();
+        if let Ok(mut st) = self.route_status.lock() {
+            *st = format!("Fault: {reason}");
         }
     }
 
@@ -2175,6 +2221,14 @@ impl MicEngine {
         self.ultra_low_latency.store(enabled, Ordering::SeqCst);
     }
 
+    /// Requests a live, non-destructive flush of any stale queued audio samples in the DSP & output rings.
+    /// Keeps WASAPI streams 100% running with zero mic shutdown and zero dropout.
+    pub fn flush_live_buffers(&self) {
+        if self.running.load(Ordering::Relaxed) {
+            self.flush_buffers_flag.store(true, Ordering::SeqCst);
+        }
+    }
+
     pub fn start(&self, input_name: Option<String>, output_name: Option<String>) -> Result<(), String> {
         let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.stop_unlocked();
@@ -2212,6 +2266,8 @@ impl MicEngine {
         let total_lat_ms_bits = self.total_latency_ms_bits.clone();
         let underrun_cnt_arc = self.underrun_count.clone();
         let backlog_trim_arc = self.backlog_trim_count.clone();
+        let flush_flag_dsp = self.flush_buffers_flag.clone();
+        self.flush_buffers_flag.store(false, Ordering::SeqCst);
         let in_bits = self.input_db_bits.clone();
         let out_bits = self.output_db_bits.clone();
         let floor_bits = self.noise_floor_bits.clone();
@@ -2344,15 +2400,31 @@ impl MicEngine {
                     chunk_tmp.clear();
                     let low_lat = low_lat_dsp.load(Ordering::Relaxed);
                     let raw_in_depth_samples: usize;
+                    let do_flush: bool;
                     {
                         let (lock, cvar) = &*raw_pair_dsp;
                         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while q.is_empty() && !stop_worker_dsp.load(Ordering::Relaxed) {
+                        while q.is_empty()
+                            && !flush_flag_dsp.load(Ordering::Relaxed)
+                            && !stop_worker_dsp.load(Ordering::Relaxed)
+                        {
                             let (guard, _) = cvar
                                 .wait_timeout(q, std::time::Duration::from_millis(12))
                                 .unwrap_or_else(|e| e.into_inner());
                             q = guard;
                         }
+                        do_flush = flush_flag_dsp.swap(false, Ordering::SeqCst);
+                        if do_flush {
+                            let keep_in = ((in_sr as usize) * 10 / 1000).max(480);
+                            if q.len() > keep_in {
+                                let drop_n = q.len() - keep_in;
+                                for _ in 0..drop_n {
+                                    q.pop_front();
+                                }
+                                backlog_trim_arc.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+
                         // Snap back to live audio if an OS/game stall ever backed up raw input!
                         if trim_stale_input_backlog(&mut q, in_sr as usize, low_lat) > 0 {
                             backlog_trim_arc.fetch_add(1, Ordering::Relaxed);
@@ -2362,6 +2434,36 @@ impl MicEngine {
                             chunk_tmp.push(s);
                             if chunk_tmp.len() >= 960 {
                                 break;
+                            }
+                        }
+                    }
+
+                    // Non-destructive live buffer flush (e.g. after Windows wake):
+                    // runs outside raw_pair_dsp lock so the WASAPI input callback is never stalled.
+                    if do_flush {
+                        if accum_48k.len() > FRAME_SIZE {
+                            let drop_a = accum_48k.len() - FRAME_SIZE;
+                            for _ in 0..drop_a {
+                                accum_48k.pop_front();
+                            }
+                        }
+                        if let Ok(mut oq) = out_ring_dsp.lock() {
+                            let keep_out = if low_lat {
+                                ((out_sr as usize) * 14 / 1000).max(672)
+                            } else {
+                                ((out_sr as usize) * 24 / 1000).max(1152)
+                            };
+                            if oq.len() > keep_out {
+                                let anchor = oq.front().copied().unwrap_or(0.0);
+                                let drop_o = oq.len() - keep_out;
+                                for _ in 0..drop_o {
+                                    oq.pop_front();
+                                }
+                                let fade_len = 32.min(oq.len());
+                                for i in 0..fade_len {
+                                    let t = (i + 1) as f32 / (fade_len as f32 + 1.0);
+                                    oq[i] = anchor * (1.0 - t) + oq[i] * t;
+                                }
                             }
                         }
                     }
@@ -3180,7 +3282,7 @@ mod dsp_probe {
         assert_eq!(classify_latency_health(true, false, 45.0, 9.0), "critical");
 
         assert!(!detect_sleep_wake_jump(520, 500));
-        assert!(!detect_sleep_wake_jump(2500, 500));
-        assert!(detect_sleep_wake_jump(5200, 500));
+        assert!(!detect_sleep_wake_jump(4500, 500));
+        assert!(detect_sleep_wake_jump(9200, 500));
     }
 }

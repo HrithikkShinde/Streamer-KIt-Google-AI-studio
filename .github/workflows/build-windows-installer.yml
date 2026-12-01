@@ -89,7 +89,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.1.0-build.${{ github.run_number }}
-          name: Streamer Kit v0.1.0 (Build #${{ github.run_number }})
+          name: "Streamer Kit v0.1.0 (Build #${{ github.run_number }})"
           body: |
             Automated Windows installer build from commit `${{ github.sha }}`.
             - **Installer:** `StreamerKit-Setup-0.1.0.exe`

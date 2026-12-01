@@ -59,7 +59,118 @@ fn restore_main_window(app: &AppHandle, always_hide_taskbar: bool) {
         let _ = win.set_skip_taskbar(always_hide_taskbar);
         let _ = win.unminimize();
         let _ = win.show();
+        #[cfg(windows)]
+        if let Ok(raw) = win.hwnd() {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetForegroundWindow, ShowWindow, SW_RESTORE,
+            };
+            let hwnd = HWND(raw.0 as *mut core::ffi::c_void);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
         let _ = win.set_focus();
+    }
+}
+
+#[cfg(windows)]
+struct SingleInstanceGuard {
+    mutex_handle: isize,
+    wake_event_handle: isize,
+    shutdown: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+impl SingleInstanceGuard {
+    fn wake_event_raw(&self) -> isize {
+        self.wake_event_handle
+    }
+
+    fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        self.shutdown.clone()
+    }
+
+    fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if self.wake_event_handle != 0 {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::Threading::SetEvent;
+            unsafe {
+                let _ = SetEvent(HANDLE(self.wake_event_handle as *mut core::ffi::c_void));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        self.signal_shutdown();
+        unsafe {
+            if self.wake_event_handle != 0 {
+                let _ = CloseHandle(HANDLE(self.wake_event_handle as *mut core::ffi::c_void));
+                self.wake_event_handle = 0;
+            }
+            if self.mutex_handle != 0 {
+                let _ = CloseHandle(HANDLE(self.mutex_handle as *mut core::ffi::c_void));
+                self.mutex_handle = 0;
+            }
+        }
+    }
+}
+
+/// Ensures only ONE Streamer Kit process & tray icon can ever exist.
+/// If a second instance is launched (e.g. clicking pinned Taskbar icon or Desktop shortcut while
+/// hidden in the System Tray), signals the existing instance to restore its window and returns `None`.
+#[cfg(windows)]
+fn acquire_single_instance_or_focus_existing() -> Option<SingleInstanceGuard> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+
+    let mutex_name: Vec<u16> = "Local\\StreamerKit_SingleInstance_Mutex_v1\0"
+        .encode_utf16()
+        .collect();
+    let event_name: Vec<u16> = "Local\\StreamerKit_ShowMainWindow_Event_v1\0"
+        .encode_utf16()
+        .collect();
+
+    unsafe {
+        let mutex_res = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr()));
+        let last_err = GetLastError();
+        let already_exists = match &mutex_res {
+            Ok(_) => last_err == ERROR_ALREADY_EXISTS,
+            Err(e) => e.code() == ERROR_ALREADY_EXISTS.to_hresult(),
+        };
+
+        if already_exists {
+            if let Ok(h) = mutex_res {
+                let _ = CloseHandle(h);
+            }
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_name.as_ptr())) {
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
+            }
+            return None;
+        }
+
+        let mutex_handle = mutex_res.map(|h| h.0 as isize).unwrap_or(0);
+        let wake_event_handle = CreateEventW(None, false, false, PCWSTR(event_name.as_ptr()))
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+
+        Some(SingleInstanceGuard {
+            mutex_handle,
+            wake_event_handle,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        })
     }
 }
 
@@ -92,7 +203,7 @@ fn update_app_settings(
         } else {
             Some(pref_input.as_str())
         };
-        let _ = get_or_set_physical_mic_volume(pref_ref, Some(saved.hw_mic_target_pct));
+        let _ = get_or_set_physical_mic_volume(pref_ref, Some(saved.hw_mic_target_pct), false);
     }
 
     saved
@@ -115,10 +226,23 @@ async fn install_release_version(
     asset_url: String,
     asset_name: String,
     tag_name: String,
+    expected_sha256: Option<String>,
 ) -> Result<String, String> {
-    let msg = download_and_launch_installer(&asset_url, &asset_name, &tag_name).await?;
-    // Cleanly release mic streams & exit so Inno Setup replaces StreamerKit.exe immediately
+    let msg = download_and_launch_installer(
+        &asset_url,
+        &asset_name,
+        &tag_name,
+        expected_sha256.as_deref(),
+    )
+    .await?;
+    // Cleanly stop chat/mic and restore Windows per-app session volumes before Inno Setup replaces StreamerKit.exe
+    state.chat.stop_all();
     state.mic.set_user_stopped();
+    let router_exit = state.router.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        router_exit.restore_all_sessions_on_exit();
+    })
+    .await;
     let app_handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(650));
@@ -136,7 +260,7 @@ fn get_hw_mic_status(state: State<'_, AppState>) -> HwMicStatus {
     } else {
         Some(pref_input.as_str())
     };
-    if let Some((name, pct, is_def)) = get_or_set_physical_mic_volume(pref_ref, None) {
+    if let Some((name, pct, is_def)) = get_or_set_physical_mic_volume(pref_ref, None, false) {
         HwMicStatus {
             device_name: name,
             volume_pct: pct,
@@ -176,7 +300,7 @@ fn set_hw_mic_volume(
         Some(pref_input.as_str())
     };
 
-    if let Some((name, pct, is_def)) = get_or_set_physical_mic_volume(pref_ref, Some(clamped)) {
+    if let Some((name, pct, is_def)) = get_or_set_physical_mic_volume(pref_ref, Some(clamped), true) {
         HwMicStatus {
             device_name: name,
             volume_pct: pct,
@@ -237,7 +361,7 @@ fn save_mic_profile_prefs(
         } else {
             Some(selected_input.as_str())
         };
-        let _ = get_or_set_physical_mic_volume(pref_ref, Some(cfg.hw_mic_target_pct));
+        let _ = get_or_set_physical_mic_volume(pref_ref, Some(cfg.hw_mic_target_pct), false);
     }
 }
 
@@ -257,8 +381,14 @@ fn get_mic_settings(state: State<'_, AppState>) -> MicDspSettings {
 }
 
 #[tauri::command]
-fn update_mic_settings(state: State<'_, AppState>, settings: MicDspSettings) -> MicDspSettings {
-    state.mic.update_settings(settings)
+fn update_mic_settings(
+    state: State<'_, AppState>,
+    settings: MicDspSettings,
+    persist: Option<bool>,
+) -> MicDspSettings {
+    state
+        .mic
+        .update_settings_with_persist(settings, persist.unwrap_or(true))
 }
 
 #[tauri::command]
@@ -301,7 +431,11 @@ fn start_mic_engine(
     let cfg = state.app_settings.get();
     state.mic.set_ultra_low_latency(cfg.ultra_low_latency);
     if cfg.lock_hw_mic_volume {
-        let _ = get_or_set_physical_mic_volume(input_device.as_deref(), Some(cfg.hw_mic_target_pct));
+        let _ = get_or_set_physical_mic_volume(
+            input_device.as_deref(),
+            Some(cfg.hw_mic_target_pct),
+            false,
+        );
     }
     state.mic.start(input_device, output_device)
 }
@@ -345,7 +479,7 @@ async fn resync_audio_engines(
             } else {
                 Some(sel_in.as_str())
             };
-            let _ = get_or_set_physical_mic_volume(pref, Some(cfg.hw_mic_target_pct));
+            let _ = get_or_set_physical_mic_volume(pref, Some(cfg.hw_mic_target_pct), false);
         }
 
         if mic.wants_running() || mic.is_running() {
@@ -707,8 +841,11 @@ fn get_mic_meters(state: State<'_, AppState>) -> MicMeterSnapshot {
 // --- Router Commands ---
 
 #[tauri::command]
-fn refresh_audio_router(state: State<'_, AppState>) -> RouterState {
-    state.router.refresh_sessions()
+async fn refresh_audio_router(state: State<'_, AppState>) -> Result<RouterState, String> {
+    let router = state.router.clone();
+    tokio::task::spawn_blocking(move || router.refresh_sessions())
+        .await
+        .map_err(|e| format!("Failed to refresh audio router: {e}"))
 }
 
 #[tauri::command]
@@ -717,8 +854,12 @@ fn get_router_meters(state: State<'_, AppState>) -> RouterMeterSnapshot {
 }
 
 #[tauri::command]
-fn update_router_strip(state: State<'_, AppState>, strip: StripConfig) -> RouterState {
-    state.router.update_strip(strip)
+fn update_router_strip(
+    state: State<'_, AppState>,
+    strip: StripConfig,
+    persist: Option<bool>,
+) -> RouterState {
+    state.router.update_strip(strip, persist.unwrap_or(true))
 }
 
 #[tauri::command]
@@ -739,6 +880,7 @@ fn update_router_master(
     stream_privacy_shield: bool,
     preview_stream_in_headphones: bool,
     auto_duck_enabled: bool,
+    persist: Option<bool>,
 ) -> RouterState {
     state.router.update_master(
         monitor_master_volume,
@@ -747,6 +889,7 @@ fn update_router_master(
         stream_privacy_shield,
         preview_stream_in_headphones,
         auto_duck_enabled,
+        persist.unwrap_or(true),
     )
 }
 
@@ -1284,6 +1427,15 @@ fn get_overlay_urls(state: State<'_, AppState>) -> (String, String) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    let Some(single_instance_guard) = acquire_single_instance_or_focus_existing() else {
+        return;
+    };
+    #[cfg(windows)]
+    let wake_event_raw = single_instance_guard.wake_event_raw();
+    #[cfg(windows)]
+    let wake_shutdown = single_instance_guard.shutdown_flag();
+
     let app_settings = Arc::new(AppSettingsManager::new());
     let init_cfg = app_settings.get();
 
@@ -1368,6 +1520,30 @@ pub fn run() {
                 } else if start_cfg.always_hide_from_taskbar {
                     let _ = main_win.set_skip_taskbar(true);
                 }
+            }
+
+            // Listen for second-instance launch signals (e.g. clicking pinned Taskbar icon while in Tray)
+            #[cfg(windows)]
+            if wake_event_raw != 0 {
+                let handle_wake = handle.clone();
+                let cfg_wake = app_settings_setup.clone();
+                let shutdown_wake = wake_shutdown.clone();
+                std::thread::spawn(move || {
+                    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+                    use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+                    let ev = HANDLE(wake_event_raw as *mut core::ffi::c_void);
+                    loop {
+                        let res = unsafe { WaitForSingleObject(ev, INFINITE) };
+                        if shutdown_wake.load(Ordering::SeqCst) || res != WAIT_OBJECT_0 {
+                            break;
+                        }
+                        let h = handle_wake.clone();
+                        let always_hide = cfg_wake.get().always_hide_from_taskbar;
+                        let _ = handle_wake.run_on_main_thread(move || {
+                            restore_main_window(&h, always_hide);
+                        });
+                    }
+                });
             }
 
             // Apply initial Ghost HUD stream-capture exclusion, saved bounds & DWM borderless flags
@@ -1493,7 +1669,7 @@ pub fn run() {
                         } else {
                             Some(sel_in.as_str())
                         };
-                        let _ = get_or_set_physical_mic_volume(pref, Some(80));
+                        let _ = get_or_set_physical_mic_volume(pref, Some(80), true);
                         let _ = app_handle.emit("app-settings-updated", ());
                     }
                     "toggle_bypass" => {
@@ -1530,6 +1706,32 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon);
             }
             let _tray = tray_builder.build(app)?;
+
+            // 0. Deferred AI Mic auto-start (off the main thread, strictly after AudioRouter exists)
+            if let Some((auto_in, auto_out)) = mic_setup.auto_start_devices() {
+                let mic_auto = mic_setup.clone();
+                let router_auto = router_setup.clone();
+                let cfg_auto = app_settings_setup.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(ref out_dev) = auto_out {
+                            router_auto.release_if_conflicting_with_mic(out_dev);
+                        }
+                        let c = cfg_auto.get();
+                        if c.lock_hw_mic_volume {
+                            let _ = get_or_set_physical_mic_volume(
+                                auto_in.as_deref(),
+                                Some(c.hw_mic_target_pct),
+                                false,
+                            );
+                        }
+                        if let Err(e) = mic_auto.start(auto_in, auto_out) {
+                            eprintln!("[StreamerKit] Deferred AI Mic auto-start failed: {e}");
+                        }
+                    })
+                    .await;
+                });
+            }
 
             // 1. Start local OBS HTTP + WebSocket Overlay Server
             let server_state = OverlayServerState {
@@ -1598,7 +1800,7 @@ pub fn run() {
                             } else {
                                 Some(sel_in.as_str())
                             };
-                            let _ = get_or_set_physical_mic_volume(pref, Some(target_pct));
+                            let _ = get_or_set_physical_mic_volume(pref, Some(target_pct), false);
                         })
                         .await;
                     }
@@ -1802,7 +2004,7 @@ pub fn run() {
                 });
             }
 
-            // 7. Sleep/Wake, USB Hot-Plug, Stalled-WASAPI & Discord/OBS/Meld Auto-Recovery Watchdog
+            // 7. Non-Destructive Latency Guard, USB Hardware Fault Reconnect & Discord/OBS/Meld Watchdog
             {
                 let handle_rec = handle.clone();
                 let mic_rec = mic_setup.clone();
@@ -1816,12 +2018,6 @@ pub fn run() {
 
                 tauri::async_runtime::spawn(async move {
                     const POLL_MS: i64 = 500;
-                    let mut prev_wall_ms = Utc::now().timestamp_millis();
-                    let mut prev_in_ticks: u64 = 0;
-                    let mut prev_out_ticks: u64 = 0;
-                    let mut mic_stall_ticks: u32 = 0;
-                    let mut prev_cable_ticks: u64 = 0;
-                    let mut cable_stall_ticks: u32 = 0;
                     let mut tick_counter: u64 = 0;
                     let mut pending_recovery = false;
                     let mut pending_reason = String::new();
@@ -1832,37 +2028,21 @@ pub fn run() {
                     let mut late_discord_ticks: u32 = 0;
 
                     loop {
+                        // Measure wall-clock jump STRICTLY across the sleep itself so blocking `.await`
+                        // calls (COM enumeration / EnumProcesses) can NEVER false-trigger a wake event!
+                        let sleep_start_ms = Utc::now().timestamp_millis();
                         tokio::time::sleep(std::time::Duration::from_millis(POLL_MS as u64)).await;
+                        let sleep_elapsed_ms = Utc::now().timestamp_millis() - sleep_start_ms;
                         tick_counter = tick_counter.wrapping_add(1);
 
-                        let now_wall_ms = Utc::now().timestamp_millis();
-                        let wall_delta = now_wall_ms - prev_wall_ms;
-                        prev_wall_ms = now_wall_ms;
-
-                        let auto_recover = cfg_rec.get().auto_recover_audio;
-
-                        // A. Detect Windows Sleep / Modern Standby / Hibernation wake via wall-clock jump
-                        if auto_recover && mic::detect_sleep_wake_jump(wall_delta, POLL_MS) {
-                            let _ = handle_rec.emit(
-                                "audio-recovery-event",
-                                AudioRecoveryEvent {
-                                    kind: "recovering".into(),
-                                    message: "Windows wake detected — reconnecting audio streams..."
-                                        .into(),
-                                    timestamp: Utc::now().to_rfc3339(),
-                                    recovery_count: mic_rec.recovery_count(),
-                                },
-                            );
-
-                            // Wait for Windows USB audio hub & virtual cable drivers to finish resuming
-                            tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
-                            prev_wall_ms = Utc::now().timestamp_millis();
-
+                        // A. Genuine Windows Sleep/Wake -> NON-DESTRUCTIVE live buffer flush ONLY!
+                        // Never tears down or shuts off a live mic; simply sheds stale queued audio
+                        // and re-enforces the 80% hardware mic level so zero 1s-2s delay can persist.
+                        if mic::detect_sleep_wake_jump(sleep_elapsed_ms, POLL_MS) {
+                            mic_rec.flush_live_buffers();
                             let m_wake = mic_rec.clone();
-                            let r_wake = router_rec.clone();
                             let c_wake = cfg_rec.clone();
-                            let wake_res = tokio::task::spawn_blocking(move || {
-                                r_wake.force_reconnect_outputs();
+                            let _ = tokio::task::spawn_blocking(move || {
                                 let app_c = c_wake.get();
                                 if app_c.lock_hw_mic_volume {
                                     let sel_in = m_wake.get_profile().selected_input;
@@ -1874,74 +2054,18 @@ pub fn run() {
                                     let _ = get_or_set_physical_mic_volume(
                                         pref,
                                         Some(app_c.hw_mic_target_pct),
+                                        false,
                                     );
-                                }
-                                if m_wake.wants_running() {
-                                    let (_, req_out) = m_wake.requested_devices();
-                                    if let Some(ref out_dev) = req_out {
-                                        r_wake.release_if_conflicting_with_mic(out_dev);
-                                    }
-                                    Some(m_wake.attempt_auto_recovery("Windows wake"))
-                                } else {
-                                    None
                                 }
                             })
-                            .await
-                            .ok()
-                            .flatten();
-
-                            prev_in_ticks = 0;
-                            prev_out_ticks = 0;
-                            prev_cable_ticks = 0;
-                            mic_stall_ticks = 0;
-                            cable_stall_ticks = 0;
+                            .await;
                             let _ = handle_rec.emit("audio-devices-changed", ());
-
-                            match wake_res {
-                                Some(Ok(msg)) => {
-                                    pending_recovery = false;
-                                    last_emitted_wait.clear();
-                                    let _ = handle_rec.emit(
-                                        "audio-recovery-event",
-                                        AudioRecoveryEvent {
-                                            kind: "recovered".into(),
-                                            message: msg,
-                                            timestamp: Utc::now().to_rfc3339(),
-                                            recovery_count: mic_rec.recovery_count(),
-                                        },
-                                    );
-                                }
-                                Some(Err(wait_msg)) => {
-                                    pending_recovery = true;
-                                    pending_reason = "Windows wake".into();
-                                    last_emitted_wait = wait_msg.clone();
-                                    let _ = handle_rec.emit(
-                                        "audio-recovery-event",
-                                        AudioRecoveryEvent {
-                                            kind: "recovering".into(),
-                                            message: wait_msg,
-                                            timestamp: Utc::now().to_rfc3339(),
-                                            recovery_count: mic_rec.recovery_count(),
-                                        },
-                                    );
-                                }
-                                None => {
-                                    let _ = handle_rec.emit(
-                                        "audio-recovery-event",
-                                        AudioRecoveryEvent {
-                                            kind: "recovered".into(),
-                                            message: "Audio Router resynced after Windows wake"
-                                                .into(),
-                                            timestamp: Utc::now().to_rfc3339(),
-                                            recovery_count: mic_rec.recovery_count(),
-                                        },
-                                    );
-                                }
-                            }
-                            continue;
                         }
 
-                        // B. Immediate CPAL stream error (USB mic unplugged, driver reset, exclusive hijack)
+                        let auto_recover = cfg_rec.get().auto_recover_audio;
+
+                        // B. Genuine CPAL hardware stream disconnect ONLY (e.g. physical USB mic unplugged).
+                        // Never tears down a working mic on timers, CPU spikes, or sleep/wake!
                         if let Some(fault) = mic_rec.take_stream_fault() {
                             if auto_recover && mic_rec.wants_running() {
                                 let m_stop = mic_rec.clone();
@@ -1957,7 +2081,25 @@ pub fn run() {
                                     "audio-recovery-event",
                                     AudioRecoveryEvent {
                                         kind: "recovering".into(),
-                                        message: format!("{fault} — auto-recovering..."),
+                                        message: format!("{fault} — waiting for device reconnect..."),
+                                        timestamp: Utc::now().to_rfc3339(),
+                                        recovery_count: mic_rec.recovery_count(),
+                                    },
+                                );
+                            } else if mic_rec.is_running() || mic_rec.wants_running() {
+                                let m_fault = mic_rec.clone();
+                                let f_clone = fault.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    m_fault.mark_stream_faulted(&f_clone);
+                                })
+                                .await;
+                                let _ = handle_rec.emit(
+                                    "audio-recovery-event",
+                                    AudioRecoveryEvent {
+                                        kind: "failed".into(),
+                                        message: format!(
+                                            "{fault} — click Resync or Start Mic to reconnect."
+                                        ),
                                         timestamp: Utc::now().to_rfc3339(),
                                         recovery_count: mic_rec.recovery_count(),
                                     },
@@ -1965,90 +2107,15 @@ pub fn run() {
                             }
                         }
 
-                        // C. Stalled WASAPI callback heartbeat check (catches silent zombie streams)
-                        if mic_rec.is_running() && !mic_rec.is_recovering() {
-                            let (in_t, out_t, has_out) = mic_rec.audio_heartbeat_ticks();
-                            let in_stalled = in_t == prev_in_ticks;
-                            let out_stalled = has_out && out_t == prev_out_ticks;
-                            let waiting_first_callbacks = in_t == 0 || (has_out && out_t == 0);
-                            prev_in_ticks = in_t;
-                            prev_out_ticks = out_t;
-
-                            if in_stalled || out_stalled {
-                                mic_stall_ticks = mic_stall_ticks.saturating_add(1);
-                                // 5 ticks (2.5s) once active, or 8 ticks (4.0s) if still waiting on first USB callbacks
-                                let stall_limit = if waiting_first_callbacks { 8 } else { 5 };
-                                if auto_recover
-                                    && mic_stall_ticks >= stall_limit
-                                    && mic_rec.wants_running()
-                                {
-                                    mic_stall_ticks = 0;
-                                    let reason = if in_stalled {
-                                        "stalled mic input stream"
-                                    } else {
-                                        "stalled virtual cable output"
-                                    };
-                                    let m_stop = mic_rec.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        m_stop.stop_for_recovery(reason);
-                                    })
-                                    .await;
-                                    pending_recovery = true;
-                                    pending_reason = reason.into();
-                                    last_emitted_wait.clear();
-                                    let _ = handle_rec.emit(
-                                        "audio-recovery-event",
-                                        AudioRecoveryEvent {
-                                            kind: "recovering".into(),
-                                            message: format!(
-                                                "Detected {reason} — reconnecting automatically..."
-                                            ),
-                                            timestamp: Utc::now().to_rfc3339(),
-                                            recovery_count: mic_rec.recovery_count(),
-                                        },
-                                    );
-                                }
-                            } else {
-                                mic_stall_ticks = 0;
-                            }
-                        } else {
-                            mic_stall_ticks = 0;
-                        }
-
-                        // Audio Router stream cable heartbeat check
-                        let (cable_t, cable_active) = router_rec.cable_heartbeat_ticks();
-                        if cable_active {
-                            if cable_t == prev_cable_ticks {
-                                cable_stall_ticks = cable_stall_ticks.saturating_add(1);
-                                if auto_recover && cable_stall_ticks >= 6 {
-                                    cable_stall_ticks = 0;
-                                    let r_fix = router_rec.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        r_fix.force_reconnect_outputs();
-                                    })
-                                    .await;
-                                }
-                            } else {
-                                prev_cable_ticks = cable_t;
-                                cable_stall_ticks = 0;
-                            }
-                        } else {
-                            cable_stall_ticks = 0;
-                        }
-
-                        // D. Retry loop while waiting for USB mic / output cable to come back (every 1.5s)
+                        // C. Retry loop ONLY after a confirmed hardware disconnect fault (every 2.0s)
                         if !auto_recover {
                             pending_recovery = false;
                             pending_reason.clear();
                             last_emitted_wait.clear();
-                            mic_stall_ticks = 0;
-                            cable_stall_ticks = 0;
                             if mic_rec.is_recovering() {
                                 mic_rec.mark_recovering(false, Some("Stopped"));
                             }
-                        } else if tick_counter % 3 == 0
-                            && (pending_recovery
-                                || (mic_rec.wants_running() && !mic_rec.is_running()))
+                        } else if tick_counter % 4 == 0 && pending_recovery && mic_rec.wants_running()
                         {
                             if pending_reason.is_empty() {
                                 pending_reason = "USB device reconnect".into();
@@ -2075,6 +2142,7 @@ pub fn run() {
                                         let _ = get_or_set_physical_mic_volume(
                                             pref,
                                             Some(app_c.hw_mic_target_pct),
+                                            false,
                                         );
                                     }
                                 }
@@ -2086,9 +2154,6 @@ pub fn run() {
                                 pending_recovery = false;
                                 pending_reason.clear();
                                 last_emitted_wait.clear();
-                                prev_in_ticks = 0;
-                                prev_out_ticks = 0;
-                                mic_stall_ticks = 0;
                                 let _ = handle_rec.emit("audio-devices-changed", ());
                                 let _ = handle_rec.emit(
                                     "audio-recovery-event",
@@ -2119,8 +2184,8 @@ pub fn run() {
                             last_emitted_wait.clear();
                         }
 
-                        // E. Periodic USB device topology refresh (every 3s) so UI dropdowns update automatically
-                        if tick_counter % 6 == 0 {
+                        // D. Periodic USB device topology refresh (every 6s) so UI dropdowns update automatically
+                        if tick_counter % 12 == 0 {
                             let fp_res = tokio::task::spawn_blocking(|| {
                                 let mut names: Vec<String> = MicEngine::list_input_devices()
                                     .into_iter()

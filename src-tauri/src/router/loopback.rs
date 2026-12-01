@@ -259,6 +259,7 @@ fn run_process_loopback_thread(
             return;
         }
 
+        let mut empty_polls: u32 = 0;
         while !stop.load(Ordering::Relaxed) {
             let mut packet_len = match capture_client.GetNextPacketSize() {
                 Ok(n) => n,
@@ -266,9 +267,18 @@ fn run_process_loopback_thread(
             };
 
             if packet_len == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                empty_polls = empty_polls.saturating_add(1);
+                let sleep_ms = if empty_polls > 25 {
+                    12
+                } else if empty_polls > 8 {
+                    8
+                } else {
+                    4
+                };
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
                 continue;
             }
+            empty_polls = 0;
 
             while packet_len > 0 && !stop.load(Ordering::Relaxed) {
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();

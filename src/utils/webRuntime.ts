@@ -210,7 +210,7 @@ function defaultChatConfig(): ChatConfig {
     kick_chatroom_id: "",
     streamer_name: "Streamer",
     hide_from_capture: true,
-    auto_fade_secs: 12,
+    auto_fade_secs: 10,
     mouse_dodge_enabled: true,
     hud_theme: "minimal",
     opacity: 0.85,
@@ -247,7 +247,7 @@ function defaultAppSettings(): AppGlobalSettings {
     lock_hw_mic_volume: true,
     hw_mic_target_pct: 80,
     ultra_low_latency: true,
-    auto_recover_audio: true,
+    auto_recover_audio: false,
     streamer_mode_discord_sync: true,
     streamer_mode_discord_hotkey: "Ctrl+Shift+Alt+F9",
     streamer_mode_auto_detect_obs_meld: false,
@@ -971,7 +971,8 @@ class WebSandboxRuntime {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         throw new Error(
-          `Microphone permission denied or unavailable (${msg}). Allow microphone access in your browser, or choose '${SYNTH_MIC_DEVICE}' in the Input dropdown.`
+          `Microphone permission denied or unavailable (${msg}). Allow microphone access in your browser, or choose '${SYNTH_MIC_DEVICE}' in the Input dropdown.`,
+          { cause: err }
         );
       }
 
@@ -1739,12 +1740,6 @@ class WebSandboxRuntime {
       }
 
       case "check_for_updates": {
-        const current: AppVersionInfo = {
-          current_version: "0.1.0",
-          current_build_tag: "v0.1.0-web-preview",
-          current_build_number: null,
-          repo_slug: "HrithikkShinde/streamer-kit-plus",
-        };
         const resp = await fetch(
           "https://api.github.com/repos/HrithikkShinde/streamer-kit-plus/releases?per_page=15",
           { headers: { Accept: "application/vnd.github+json" } }
@@ -1758,11 +1753,17 @@ class WebSandboxRuntime {
           body?: string;
           draft?: boolean;
           published_at?: string;
-          assets?: Array<{ name: string; browser_download_url: string; size: number }>;
+          assets?: Array<{
+            name: string;
+            browser_download_url: string;
+            size: number;
+            digest?: string | null;
+          }>;
         }>;
-        const releases: ReleaseEntry[] = [];
+        const parsed: ReleaseEntry[] = [];
         for (const r of raw) {
           if (r.draft) continue;
+          if (r.tag_name.trim().toLowerCase() === "latest-build") continue;
           const asset = (r.assets ?? []).find(
             (as) =>
               /^streamerkit-setup-.*\.exe$/i.test(as.name) &&
@@ -1771,22 +1772,53 @@ class WebSandboxRuntime {
                 .startsWith("https://github.com/hrithikkshinde/streamer-kit-plus/releases/download/")
           );
           if (!asset) continue;
-          const m = r.tag_name.match(/build[.-](\d+)/i);
-          const buildNum = m ? Number(m[1]) : null;
-          releases.push({
+          const rawDigest = (asset.digest ?? "").trim();
+          const strippedDigest = rawDigest.toLowerCase().startsWith("sha256:")
+            ? rawDigest.slice(7).trim()
+            : rawDigest;
+          const assetSha256 = /^[0-9a-f]{64}$/i.test(strippedDigest)
+            ? strippedDigest.toLowerCase()
+            : null;
+          const buildMatch = r.tag_name.match(/build[.-](\d+)/i);
+          const buildNum = buildMatch ? Number(buildMatch[1]) : null;
+          const semverMatch = r.tag_name.trim().match(/^v?(\d+\.\d+(?:\.\d+)?)/i);
+          const cleanName = semverMatch
+            ? buildNum !== null
+              ? `v${semverMatch[1]} (Build ${buildNum})`
+              : `v${semverMatch[1]}`
+            : r.name?.trim() || r.tag_name;
+          parsed.push({
             tag_name: r.tag_name,
-            name: r.name?.trim() || r.tag_name,
+            name: cleanName,
             published_at: r.published_at ?? "",
             notes: (r.body ?? "").trim(),
             asset_name: asset.name,
             asset_url: asset.browser_download_url,
             asset_size_bytes: asset.size,
+            asset_sha256: assetSha256,
             build_number: buildNum,
             is_current: false,
-            is_newer: true,
+            is_newer: false,
             is_older: false,
           });
         }
+        parsed.sort((a, b) => {
+          const ba = a.build_number ?? -1;
+          const bb = b.build_number ?? -1;
+          if (bb !== ba) return bb - ba;
+          return b.published_at.localeCompare(a.published_at);
+        });
+        const releases = parsed.map((rel, idx) => ({
+          ...rel,
+          is_newer: idx === 0,
+          is_older: idx > 0,
+        }));
+        const current: AppVersionInfo = {
+          current_version: "0.1.0",
+          current_build_tag: "v0.1.0 (Web Preview)",
+          current_build_number: null,
+          repo_slug: "HrithikkShinde/streamer-kit-plus",
+        };
         const result: UpdateCheckResult = {
           current,
           update_available: releases.length > 0,
@@ -1886,8 +1918,11 @@ class WebSandboxRuntime {
 
       case "update_mic_settings": {
         const next = a.settings as MicDspSettings;
+        const persist = a.persist !== false;
         this.micProfile = { ...this.micProfile, settings: { ...next } };
-        saveStorage(STORAGE_KEY_MIC, this.micProfile);
+        if (persist) {
+          saveStorage(STORAGE_KEY_MIC, this.micProfile);
+        }
         this.applyWebAudioDspSettings();
         this.emit("mic-settings-updated", this.micProfile.settings);
         return { ...this.micProfile.settings } as T;
@@ -2010,11 +2045,14 @@ class WebSandboxRuntime {
 
       case "update_router_strip": {
         const strip = a.strip as StripConfig;
+        const persist = a.persist !== false;
         this.routerConfig = {
           ...this.routerConfig,
           strips: this.routerConfig.strips.map((s) => (s.id === strip.id ? { ...strip } : s)),
         };
-        saveStorage(STORAGE_KEY_ROUTER, this.routerConfig);
+        if (persist) {
+          saveStorage(STORAGE_KEY_ROUTER, this.routerConfig);
+        }
         return this.getRouterState() as T;
       }
 
@@ -2033,6 +2071,7 @@ class WebSandboxRuntime {
       }
 
       case "update_router_master": {
+        const persist = a.persist !== false;
         this.routerConfig = {
           ...this.routerConfig,
           monitor_master_volume: Number(a.monitorMasterVolume ?? a.monitor_master_volume ?? 1),
@@ -2044,7 +2083,9 @@ class WebSandboxRuntime {
         this.previewStreamInHeadphones = Boolean(
           a.previewStreamInHeadphones ?? a.preview_stream_in_headphones ?? this.previewStreamInHeadphones
         );
-        saveStorage(STORAGE_KEY_ROUTER, this.routerConfig);
+        if (persist) {
+          saveStorage(STORAGE_KEY_ROUTER, this.routerConfig);
+        }
         return this.getRouterState() as T;
       }
 

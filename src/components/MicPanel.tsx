@@ -77,12 +77,12 @@ function biquadMagDb(band: EqFilterBand, f: number): number {
   const alpha = sinW0 / (2 * q);
   const A = Math.pow(10, band.gain / 40);
 
-  let b0 = 1,
-    b1 = 0,
-    b2 = 0,
-    a0 = 1,
-    a1 = 0,
-    a2 = 0;
+  let b0: number,
+    b1: number,
+    b2: number,
+    a0: number,
+    a1: number,
+    a2: number;
 
   if (band.filter_type === "lowShelving" || band.filter_type === "lowShelf") {
     const s = Math.max(0.1, Math.min(4, q * 1.4142));
@@ -289,6 +289,8 @@ export default function MicPanel() {
   const [selectedBandIdx, setSelectedBandIdx] = useState<number | null>(null);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const persistSettingsTimerRef = useRef<number | null>(null);
+  const pendingSettingsRef = useRef<MicDspSettings | null>(null);
 
   const [meters, setMeters] = useState<MicMeterSnapshot>({
     running: false,
@@ -492,11 +494,44 @@ export default function MicPanel() {
     }).catch(() => {});
   };
 
-  const pushSettings = async (next: MicDspSettings) => {
+  useEffect(() => {
+    return () => {
+      if (persistSettingsTimerRef.current !== null) {
+        clearTimeout(persistSettingsTimerRef.current);
+        persistSettingsTimerRef.current = null;
+      }
+      const pending = pendingSettingsRef.current;
+      if (pending) {
+        pendingSettingsRef.current = null;
+        invoke("update_mic_settings", { settings: pending, persist: true }).catch(() => {});
+      }
+    };
+  }, []);
+
+  const pushSettings = async (next: MicDspSettings, persist = true) => {
     const prev = settings;
     setSettings(next);
+    if (persist) {
+      if (persistSettingsTimerRef.current !== null) {
+        clearTimeout(persistSettingsTimerRef.current);
+        persistSettingsTimerRef.current = null;
+      }
+      pendingSettingsRef.current = null;
+    } else {
+      pendingSettingsRef.current = next;
+      if (persistSettingsTimerRef.current !== null) {
+        clearTimeout(persistSettingsTimerRef.current);
+      }
+      persistSettingsTimerRef.current = window.setTimeout(() => {
+        persistSettingsTimerRef.current = null;
+        const latest = pendingSettingsRef.current;
+        if (!latest) return;
+        pendingSettingsRef.current = null;
+        invoke("update_mic_settings", { settings: latest, persist: true }).catch(() => {});
+      }, 250);
+    }
     try {
-      await invoke("update_mic_settings", { settings: next });
+      await invoke("update_mic_settings", { settings: next, persist });
     } catch (e) {
       if (prev) setSettings(prev);
       setError(String(e));
@@ -676,7 +711,7 @@ export default function MicPanel() {
       frequency: nextFreq,
       gain: band.filter_type === "highPass" ? 0 : nextGain,
     };
-    pushSettings({ ...settings, filters: nextFilters });
+    pushSettings({ ...settings, filters: nextFilters }, false);
   };
 
   const waveAmp = meters.running
@@ -1359,10 +1394,13 @@ export default function MicPanel() {
                 disabled={!bc.sm7b_warmth_enabled}
                 value={bc.warmth_amount}
                 onChange={(e) =>
-                  pushSettings({
-                    ...settings,
-                    broadcast: { ...bc, warmth_amount: parseFloat(e.target.value) },
-                  })
+                  pushSettings(
+                    {
+                      ...settings,
+                      broadcast: { ...bc, warmth_amount: parseFloat(e.target.value) },
+                    },
+                    false
+                  )
                 }
                 className="flex-1 accent-[#5b6ef5]"
               />
@@ -1409,10 +1447,13 @@ export default function MicPanel() {
                 disabled={!bc.deesser_enabled}
                 value={bc.deesser_amount}
                 onChange={(e) =>
-                  pushSettings({
-                    ...settings,
-                    broadcast: { ...bc, deesser_amount: parseFloat(e.target.value) },
-                  })
+                  pushSettings(
+                    {
+                      ...settings,
+                      broadcast: { ...bc, deesser_amount: parseFloat(e.target.value) },
+                    },
+                    false
+                  )
                 }
                 className="flex-1 accent-[#5b6ef5]"
               />
@@ -1467,10 +1508,13 @@ export default function MicPanel() {
                 disabled={!bc.agc_enabled}
                 value={bc.target_lufs}
                 onChange={(e) =>
-                  pushSettings({
-                    ...settings,
-                    broadcast: { ...bc, target_lufs: parseFloat(e.target.value) },
-                  })
+                  pushSettings(
+                    {
+                      ...settings,
+                      broadcast: { ...bc, target_lufs: parseFloat(e.target.value) },
+                    },
+                    false
+                  )
                 }
                 className="flex-1 accent-[#5b6ef5]"
               />
@@ -1682,13 +1726,16 @@ export default function MicPanel() {
             disabled={!aiOn}
             value={settings.ai_noise_canceling.mix}
             onChange={(e) =>
-              pushSettings({
-                ...settings,
-                ai_noise_canceling: {
-                  ...settings.ai_noise_canceling,
-                  mix: parseFloat(e.target.value),
+              pushSettings(
+                {
+                  ...settings,
+                  ai_noise_canceling: {
+                    ...settings.ai_noise_canceling,
+                    mix: parseFloat(e.target.value),
+                  },
                 },
-              })
+                false
+              )
             }
             className="flex-1 accent-[#5b6ef5]"
           />
@@ -1736,13 +1783,16 @@ export default function MicPanel() {
                 disabled={aiOn || !settings.noise_reduction.enabled}
                 value={settings.noise_reduction.background}
                 onChange={(e) =>
-                  pushSettings({
-                    ...settings,
-                    noise_reduction: {
-                      ...settings.noise_reduction,
-                      background: parseFloat(e.target.value),
+                  pushSettings(
+                    {
+                      ...settings,
+                      noise_reduction: {
+                        ...settings.noise_reduction,
+                        background: parseFloat(e.target.value),
+                      },
                     },
-                  })
+                    false
+                  )
                 }
                 className="flex-1 accent-[#5b6ef5]"
               />
@@ -1771,13 +1821,16 @@ export default function MicPanel() {
                 disabled={aiOn || !settings.noise_reduction.impact_enabled}
                 value={settings.noise_reduction.impact}
                 onChange={(e) =>
-                  pushSettings({
-                    ...settings,
-                    noise_reduction: {
-                      ...settings.noise_reduction,
-                      impact: parseFloat(e.target.value),
+                  pushSettings(
+                    {
+                      ...settings,
+                      noise_reduction: {
+                        ...settings.noise_reduction,
+                        impact: parseFloat(e.target.value),
+                      },
                     },
-                  })
+                    false
+                  )
                 }
                 className="flex-1 accent-[#5b6ef5]"
               />
@@ -1819,10 +1872,13 @@ export default function MicPanel() {
                 disabled={!settings.compressor.enabled}
                 value={settings.compressor.amount}
                 onChange={(e) =>
-                  pushSettings({
-                    ...settings,
-                    compressor: { ...settings.compressor, amount: parseFloat(e.target.value) },
-                  })
+                  pushSettings(
+                    {
+                      ...settings,
+                      compressor: { ...settings.compressor, amount: parseFloat(e.target.value) },
+                    },
+                    false
+                  )
                 }
                 className="flex-1 accent-[#5b6ef5]"
               />
@@ -1874,13 +1930,16 @@ export default function MicPanel() {
               disabled={!settings.noise_gate.enabled || settings.noise_gate.auto_enabled}
               value={settings.noise_gate.threshold_db}
               onChange={(e) =>
-                pushSettings({
-                  ...settings,
-                  noise_gate: {
-                    ...settings.noise_gate,
-                    threshold_db: parseFloat(e.target.value),
+                pushSettings(
+                  {
+                    ...settings,
+                    noise_gate: {
+                      ...settings.noise_gate,
+                      threshold_db: parseFloat(e.target.value),
+                    },
                   },
-                })
+                  false
+                )
               }
               className="flex-1 accent-[#5b6ef5]"
             />

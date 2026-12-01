@@ -33,7 +33,7 @@ pub struct AppGlobalSettings {
     pub hw_mic_target_pct: u32,
     #[serde(default = "default_true")]
     pub ultra_low_latency: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub auto_recover_audio: bool,
     #[serde(default = "default_true")]
     pub streamer_mode_discord_sync: bool,
@@ -56,7 +56,7 @@ impl Default for AppGlobalSettings {
             lock_hw_mic_volume: true,
             hw_mic_target_pct: 80,
             ultra_low_latency: true,
-            auto_recover_audio: true,
+            auto_recover_audio: false,
             streamer_mode_discord_sync: true,
             streamer_mode_discord_hotkey: default_discord_hotkey(),
             streamer_mode_auto_detect_obs_meld: false,
@@ -96,6 +96,48 @@ pub fn resolve_config_path(filename: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(filename))
 }
 
+/// Atomically writes a JSON config file via a sibling `.tmp` file + rename so crashes
+/// or rapid edits can never leave a truncated/corrupted settings file on disk.
+pub fn atomic_write_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create config dir {}: {e}", parent.display()))?;
+        }
+    }
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("Failed to serialize config {}: {e}", path.display()))?;
+    let tmp_name = format!(
+        "{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create temp config {}: {e}", tmp_path.display()))?;
+        f.write_all(json.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("Failed to write temp config {}: {e}", tmp_path.display()))?;
+    }
+    if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
+        // On Windows, `rename` can fail if destination exists and is temporarily locked by AV/indexers.
+        // Fall back to removing destination only after the temp file is complete and synced, then retry.
+        let _ = std::fs::remove_file(path);
+        if let Err(retry_err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to replace config {} ({rename_err}; retry: {retry_err})",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn app_settings_path() -> PathBuf {
     resolve_config_path("streamer_kit_app_settings.json")
 }
@@ -111,7 +153,9 @@ impl AppSettingsManager {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        sync_windows_startup_registry(loaded.launch_at_startup);
+        // Only populate startup registry on boot if missing (or remove if disabled) so running
+        // a portable StreamerKit.exe from Downloads never overwrites an installed Program Files path.
+        sync_windows_startup_registry(loaded.launch_at_startup, true);
 
         Self {
             inner: Arc::new(Mutex::new(loaded)),
@@ -127,12 +171,19 @@ impl AppSettingsManager {
         if parse_discord_hotkey_vks(&next.streamer_mode_discord_hotkey).is_none() {
             next.streamer_mode_discord_hotkey = default_discord_hotkey();
         }
-        sync_windows_startup_registry(next.launch_at_startup);
+        let prev_launch = self
+            .inner
+            .lock()
+            .map(|g| g.launch_at_startup)
+            .unwrap_or(next.launch_at_startup);
+        if next.launch_at_startup != prev_launch {
+            sync_windows_startup_registry(next.launch_at_startup, false);
+        }
         if let Ok(mut g) = self.inner.lock() {
             *g = next.clone();
         }
-        if let Ok(json) = serde_json::to_string_pretty(&next) {
-            let _ = std::fs::write(app_settings_path(), json);
+        if let Err(e) = atomic_write_json(&app_settings_path(), &next) {
+            eprintln!("[StreamerKit] {e}");
         }
         next
     }
@@ -156,10 +207,13 @@ fn is_virtual_capture_name(name: &str) -> bool {
 
 /// Reads or sets the Windows System Hardware Capture Volume (`IAudioEndpointVolume`) for the
 /// physical PnP microphone (never touching virtual cables like `CABLE Output`).
+/// Set `allow_unmute = false` in background watchdogs so a physically muted USB mic is never
+/// silently unmuted against the user's intent.
 #[cfg(windows)]
 pub fn get_or_set_physical_mic_volume(
     preferred_input: Option<&str>,
     set_pct: Option<u32>,
+    allow_unmute: bool,
 ) -> Option<(String, u32, bool)> {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -280,7 +334,7 @@ pub fn get_or_set_physical_mic_volume(
             if (cur_scalar - target_scalar).abs() > 0.005 {
                 let _ = ep_vol.SetMasterVolumeLevelScalar(target_scalar, std::ptr::null());
             }
-            if ep_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+            if allow_unmute && ep_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
                 let _ = ep_vol.SetMute(false, std::ptr::null());
             }
         }
@@ -296,16 +350,17 @@ pub fn get_or_set_physical_mic_volume(
 pub fn get_or_set_physical_mic_volume(
     _preferred_input: Option<&str>,
     _set_pct: Option<u32>,
+    _allow_unmute: bool,
 ) -> Option<(String, u32, bool)> {
     None
 }
 
 #[cfg(windows)]
-pub fn sync_windows_startup_registry(enable: bool) {
+pub fn sync_windows_startup_registry(enable: bool, preserve_existing_valid_path: bool) {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_SZ,
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
     };
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -320,26 +375,58 @@ pub fn sync_windows_startup_registry(enable: bool) {
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
             0,
-            KEY_SET_VALUE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
             &mut hkey,
         )
         .is_ok()
         {
             if enable {
-                if let Ok(exe_path) = std::env::current_exe() {
-                    let cmd = format!("\"{}\"", exe_path.display());
-                    let wide_val = to_wide_null(&cmd);
-                    let byte_slice = std::slice::from_raw_parts(
-                        wide_val.as_ptr() as *const u8,
-                        wide_val.len() * 2,
-                    );
-                    let _ = RegSetValueExW(
+                let mut skip_write = false;
+                if preserve_existing_valid_path {
+                    let mut buf = vec![0u8; 1024];
+                    let mut len = buf.len() as u32;
+                    if RegQueryValueExW(
                         hkey,
                         PCWSTR(val_name.as_ptr()),
-                        0,
-                        REG_SZ,
-                        Some(byte_slice),
-                    );
+                        None,
+                        None,
+                        Some(buf.as_mut_ptr()),
+                        Some(&mut len),
+                    )
+                    .is_ok()
+                        && len >= 2
+                    {
+                        let u16_len = (len as usize) / 2;
+                        let wide: Vec<u16> = buf[..u16_len * 2]
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        let existing = String::from_utf16_lossy(&wide)
+                            .trim_end_matches('\0')
+                            .trim()
+                            .trim_matches('"')
+                            .to_string();
+                        if !existing.is_empty() && std::path::Path::new(&existing).exists() {
+                            skip_write = true;
+                        }
+                    }
+                }
+                if !skip_write {
+                    if let Ok(exe_path) = std::env::current_exe() {
+                        let cmd = format!("\"{}\"", exe_path.display());
+                        let wide_val = to_wide_null(&cmd);
+                        let byte_slice = std::slice::from_raw_parts(
+                            wide_val.as_ptr() as *const u8,
+                            wide_val.len() * 2,
+                        );
+                        let _ = RegSetValueExW(
+                            hkey,
+                            PCWSTR(val_name.as_ptr()),
+                            0,
+                            REG_SZ,
+                            Some(byte_slice),
+                        );
+                    }
                 }
             } else {
                 let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
@@ -350,7 +437,7 @@ pub fn sync_windows_startup_registry(enable: bool) {
 }
 
 #[cfg(not(windows))]
-pub fn sync_windows_startup_registry(_enable: bool) {}
+pub fn sync_windows_startup_registry(_enable: bool, _preserve_existing_valid_path: bool) {}
 
 /// Strictly validates and parses a Discord global keybind string (e.g. `"Ctrl+Shift+Alt+F9"`)
 /// into `(modifier_vks, main_key_vk)` using an explicit allowlist.

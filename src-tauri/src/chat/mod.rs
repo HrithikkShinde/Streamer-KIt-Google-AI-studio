@@ -261,8 +261,8 @@ impl ChatAggregator {
         if let Ok(mut ov) = self.overlay_state.lock() {
             ov.hide_from_capture = cfg.hide_from_capture;
         }
-        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-            let _ = fs::write(chat_config_path(), json);
+        if let Err(e) = crate::settings::atomic_write_json(&chat_config_path(), &cfg) {
+            eprintln!("[StreamerKit] {e}");
         }
     }
 
@@ -292,7 +292,7 @@ impl ChatAggregator {
     }
 
     pub fn is_message_blocked(&self, msg: &ChatMessage) -> bool {
-        let cfg = self.config.lock().map(|g| g.clone()).unwrap_or_default();
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
         let author_low = msg.author.trim().to_lowercase();
 
         if cfg.filter_hide_bots {
@@ -838,6 +838,14 @@ async fn run_youtube_chat(
             st.last_error = None;
         }
 
+        let client_version = extract_between(&html, "\"INNERTUBE_CLIENT_VERSION\":\"", "\"")
+            .filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 48
+                    && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            })
+            .unwrap_or_else(|| "2.20250101.00.00".to_string());
+
         let endpoint =
             format!("https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?key={api_key}");
         let mut consecutive_poll_errors: u32 = 0;
@@ -847,28 +855,56 @@ async fn run_youtube_chat(
                 "context": {
                     "client": {
                         "clientName": "WEB",
-                        "clientVersion": "2.20250101.00.00"
+                        "clientVersion": client_version
                     }
                 },
                 "continuation": continuation
             });
 
-            let Ok(resp) = client.post(&endpoint).json(&body).send().await else {
-                consecutive_poll_errors += 1;
-                if consecutive_poll_errors >= 5 {
-                    break;
+            let resp = match client.post(&endpoint).json(&body).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    consecutive_poll_errors += 1;
+                    if consecutive_poll_errors >= 5 {
+                        let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                        st.last_error = Some(format!(
+                            "YouTube ({platform_tag}) poll network error: {e} — reconnecting..."
+                        ));
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    continue;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                continue;
             };
 
-            let Ok(json): Result<serde_json::Value, _> = resp.json().await else {
+            if !resp.status().is_success() {
+                let code = resp.status();
                 consecutive_poll_errors += 1;
-                if consecutive_poll_errors >= 5 {
+                if consecutive_poll_errors >= 3 || code.as_u16() == 403 || code.as_u16() == 429 {
+                    let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_error = Some(format!(
+                        "YouTube ({platform_tag}) returned HTTP {code} — refreshing session..."
+                    ));
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 continue;
+            }
+
+            let json: serde_json::Value = match resp.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    consecutive_poll_errors += 1;
+                    if consecutive_poll_errors >= 5 {
+                        let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                        st.last_error = Some(format!(
+                            "YouTube ({platform_tag}) invalid response ({e}) — refreshing..."
+                        ));
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    continue;
+                }
             };
 
             consecutive_poll_errors = 0;

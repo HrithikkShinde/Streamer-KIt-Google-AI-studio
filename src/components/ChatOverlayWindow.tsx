@@ -65,6 +65,10 @@ const DEFAULT_CFG: ChatConfig = {
   tts_max_chars: 120,
   filter_hide_bots: true,
   filter_hide_commands: false,
+  filter_block_links: false,
+  filter_block_caps: false,
+  filter_blocked_words: "",
+  filter_blocked_users: "",
 };
 
 export default function ChatOverlayWindow({ embedded = false }: { embedded?: boolean } = {}) {

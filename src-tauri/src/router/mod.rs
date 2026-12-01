@@ -181,6 +181,8 @@ pub struct AudioRouter {
     vod_db_bits: AtomicU32,
     duck_active: AtomicBool,
     active_taps_count: AtomicU32,
+    cached_monitor_device: Mutex<String>,
+    cached_cable_options: Mutex<Vec<OutputCableOption>>,
 }
 
 impl AudioRouter {
@@ -239,6 +241,8 @@ impl AudioRouter {
             vod_db_bits: AtomicU32::new(neg90),
             duck_active: AtomicBool::new(false),
             active_taps_count: AtomicU32::new(0),
+            cached_monitor_device: Mutex::new("Default Headphones / Speakers".into()),
+            cached_cable_options: Mutex::new(Vec::new()),
         });
 
         Self::spawn_mixer_engine(Arc::clone(&router), mic);
@@ -250,8 +254,8 @@ impl AudioRouter {
 
     pub fn save_config(&self) {
         if let Ok(cfg) = self.config.lock() {
-            if let Ok(json) = serde_json::to_string_pretty(&*cfg) {
-                let _ = std::fs::write(router_config_path(), json);
+            if let Err(e) = crate::settings::atomic_write_json(&router_config_path(), &*cfg) {
+                eprintln!("[StreamerKit] Failed to save router config: {e}");
             }
         }
     }
@@ -389,6 +393,13 @@ impl AudioRouter {
             }
         }
 
+        if let Ok(mut md) = self.cached_monitor_device.lock() {
+            *md = mon_dev.clone();
+        }
+        if let Ok(mut co) = self.cached_cable_options.lock() {
+            *co = cable_options.clone();
+        }
+
         RouterState {
             strips: cfg.strips,
             available_apps,
@@ -407,21 +418,113 @@ impl AudioRouter {
         }
     }
 
+    /// Lightweight state snapshot reusing cached audio device enumeration so continuous fader drags
+    /// never block on `cpal::output_devices()` or `EnumWindows`.
+    fn get_state_fast(&self) -> RouterState {
+        let has_cache = self
+            .cached_cable_options
+            .lock()
+            .map(|c| !c.is_empty())
+            .unwrap_or(false);
+        if !has_cache {
+            return self.get_state();
+        }
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let available_apps = self
+            .discovered_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mon_dev = self
+            .cached_monitor_device
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "Default Headphones / Speakers".into());
+        let cable_options = self
+            .cached_cable_options
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+
+        RouterState {
+            strips: cfg.strips,
+            available_apps,
+            monitor_master_volume: cfg.monitor_master_volume,
+            stream_master_volume: cfg.stream_master_volume,
+            monitor_master_muted: cfg.monitor_master_muted,
+            stream_privacy_shield: cfg.stream_privacy_shield,
+            preview_stream_in_headphones: self.preview_mode.load(Ordering::Relaxed),
+            auto_duck_enabled: cfg.auto_duck_enabled,
+            obs_ws_port: cfg.obs_ws_port,
+            monitor_device_name: mon_dev,
+            stream_output_device: cfg.stream_output_device,
+            custom_cable_label: cfg.custom_cable_label,
+            cable_options,
+            stream_cable_active: self.cable_active.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Applies updated Windows session volumes immediately using the cached `discovered_apps` PID list,
+    /// avoiding a full `EnumWindows` + `OpenProcess` sweep on every slider movement.
+    fn apply_cached_session_volumes_fast(&self) {
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let apps = self
+            .discovered_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let preview = self.preview_mode.load(Ordering::Relaxed);
+        let mut vol_targets: HashMap<u32, (f32, bool)> = HashMap::new();
+
+        for app in &apps {
+            if !app.has_audio_session {
+                continue;
+            }
+            if let Some(ref strip_id) = app.assigned_strip {
+                if let Some(strip) = cfg.strips.iter().find(|s| &s.id == strip_id) {
+                    let want_stream = !cfg.stream_privacy_shield
+                        && !strip.stream_muted
+                        && strip.stream_volume > 0.005;
+                    let mon_muted = strip.monitor_muted
+                        || cfg.monitor_master_muted
+                        || strip.monitor_volume <= 0.005;
+                    let (applied_win_vol, applied_mute) = if preview || mon_muted {
+                        if want_stream {
+                            (0.008_f32, false)
+                        } else {
+                            (0.0, true)
+                        }
+                    } else {
+                        let target =
+                            (strip.monitor_volume * cfg.monitor_master_volume).clamp(0.01, 1.0);
+                        (target, false)
+                    };
+                    vol_targets.insert(app.pid, (applied_win_vol, applied_mute));
+                }
+            }
+        }
+        if !vol_targets.is_empty() {
+            apply_windows_session_volumes(&vol_targets);
+        }
+    }
+
     pub fn refresh_sessions(&self) -> RouterState {
         self.sync_windows_sessions_now();
         self.get_state()
     }
 
-    pub fn update_strip(&self, updated: StripConfig) -> RouterState {
+    pub fn update_strip(&self, updated: StripConfig, persist: bool) -> RouterState {
         {
             let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(st) = cfg.strips.iter_mut().find(|s| s.id == updated.id) {
                 *st = updated;
             }
         }
-        self.save_config();
-        self.sync_windows_sessions_now();
-        self.get_state()
+        if persist {
+            self.save_config();
+        }
+        self.apply_cached_session_volumes_fast();
+        self.get_state_fast()
     }
 
     /// Assigns `app_key` to `Some(strip_id)` or removes it (`None` -> restores 100% Windows volume and stops capture!)
@@ -466,6 +569,7 @@ impl AudioRouter {
         stream_privacy_shield: bool,
         preview_stream_in_headphones: bool,
         auto_duck_enabled: bool,
+        persist: bool,
     ) -> RouterState {
         {
             let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
@@ -477,9 +581,11 @@ impl AudioRouter {
         }
         self.preview_mode
             .store(preview_stream_in_headphones, Ordering::SeqCst);
-        self.save_config();
-        self.sync_windows_sessions_now();
-        self.get_state()
+        if persist {
+            self.save_config();
+        }
+        self.apply_cached_session_volumes_fast();
+        self.get_state_fast()
     }
 
     pub fn get_meters(&self) -> RouterMeterSnapshot {
@@ -639,26 +745,13 @@ impl AudioRouter {
                             let mut cur_frame = (0.0_f32, 0.0_f32);
                             let mut next_frame = (0.0_f32, 0.0_f32);
 
-                            let pull_48k = move || -> (f32, f32) {
-                                if prev_mode.load(Ordering::Relaxed) {
-                                    if let Ok(mut pq) = prev_q.lock() {
-                                        return pq.pop_front().unwrap_or((0.0, 0.0));
-                                    }
-                                } else if let Ok(mut pq) = prev_q.lock() {
-                                    if !pq.is_empty() {
-                                        pq.clear();
-                                    }
-                                }
-                                (0.0, 0.0)
-                            };
-
-                            let mut next_out_pair = move || -> (f32, f32) {
+                            let mut next_pair_from = move |pq: &mut VecDeque<(f32, f32)>| -> (f32, f32) {
                                 if (ratio - 1.0).abs() < 1e-6 {
-                                    return pull_48k();
+                                    return pq.pop_front().unwrap_or((0.0, 0.0));
                                 }
                                 while frac_pos >= 1.0 {
                                     cur_frame = next_frame;
-                                    next_frame = pull_48k();
+                                    next_frame = pq.pop_front().unwrap_or((0.0, 0.0));
                                     frac_pos -= 1.0;
                                 }
                                 let f = frac_pos as f32;
@@ -674,15 +767,28 @@ impl AudioRouter {
                                 SampleFormat::F32 => out_dev.build_output_stream(
                                     &sc,
                                     move |data: &mut [f32], _| {
-                                        for frame in data.chunks_mut(out_ch.max(1)) {
-                                            let (l, r) = next_out_pair();
-                                            frame[0] = l;
-                                            if frame.len() >= 2 {
-                                                frame[1] = r;
+                                        if !prev_mode.load(Ordering::Relaxed) {
+                                            if let Ok(mut pq) = prev_q.try_lock() {
+                                                if !pq.is_empty() {
+                                                    pq.clear();
+                                                }
                                             }
-                                            for extra in frame.iter_mut().skip(2) {
-                                                *extra = 0.0;
+                                            data.fill(0.0);
+                                            return;
+                                        }
+                                        if let Ok(mut pq) = prev_q.lock() {
+                                            for frame in data.chunks_mut(out_ch.max(1)) {
+                                                let (l, r) = next_pair_from(&mut pq);
+                                                frame[0] = l;
+                                                if frame.len() >= 2 {
+                                                    frame[1] = r;
+                                                }
+                                                for extra in frame.iter_mut().skip(2) {
+                                                    *extra = 0.0;
+                                                }
                                             }
+                                        } else {
+                                            data.fill(0.0);
                                         }
                                     },
                                     move |e| {
@@ -694,17 +800,31 @@ impl AudioRouter {
                                 SampleFormat::I16 => out_dev.build_output_stream(
                                     &sc,
                                     move |data: &mut [i16], _| {
-                                        for frame in data.chunks_mut(out_ch.max(1)) {
-                                            let (l, r) = next_out_pair();
-                                            frame[0] =
-                                                (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                                            if frame.len() >= 2 {
-                                                frame[1] =
-                                                    (r * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                                        if !prev_mode.load(Ordering::Relaxed) {
+                                            if let Ok(mut pq) = prev_q.try_lock() {
+                                                if !pq.is_empty() {
+                                                    pq.clear();
+                                                }
                                             }
-                                            for extra in frame.iter_mut().skip(2) {
-                                                *extra = 0;
+                                            data.fill(0);
+                                            return;
+                                        }
+                                        if let Ok(mut pq) = prev_q.lock() {
+                                            for frame in data.chunks_mut(out_ch.max(1)) {
+                                                let (l, r) = next_pair_from(&mut pq);
+                                                frame[0] =
+                                                    (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                                                if frame.len() >= 2 {
+                                                    frame[1] =
+                                                        (r * 32767.0).clamp(-32768.0, 32767.0)
+                                                            as i16;
+                                                }
+                                                for extra in frame.iter_mut().skip(2) {
+                                                    *extra = 0;
+                                                }
                                             }
+                                        } else {
+                                            data.fill(0);
                                         }
                                     },
                                     move |e| {
@@ -761,10 +881,10 @@ impl AudioRouter {
                             std::thread::sleep(std::time::Duration::from_millis(150));
                         }
 
-                        // Pre-fill 35ms silence cushion so initial WASAPI callbacks never underrun
+                        // Pre-fill 20ms silence cushion so initial WASAPI callbacks stay tight & glitch-free
                         if let Ok(mut cq) = router.cable_ring.lock() {
                             cq.clear();
-                            cq.resize(1680, (0.0, 0.0));
+                            cq.resize(960, (0.0, 0.0));
                         }
 
                         let host = cpal::default_host();
@@ -788,9 +908,9 @@ impl AudioRouter {
                                 let mut next_f = (0.0_f32, 0.0_f32);
                                 let mut last_pair = (0.0_f32, 0.0_f32);
 
-                                let mut pull_48k = move || -> (f32, f32) {
-                                    if let Ok(mut cq) = ring_q.lock() {
-                                        match cq.pop_front() {
+                                let mut next_pair_from = move |cq: &mut VecDeque<(f32, f32)>| -> (f32, f32) {
+                                    let mut pull = |q: &mut VecDeque<(f32, f32)>| -> (f32, f32) {
+                                        match q.pop_front() {
                                             Some(v) => {
                                                 last_pair = v;
                                                 v
@@ -801,18 +921,13 @@ impl AudioRouter {
                                                 last_pair
                                             }
                                         }
-                                    } else {
-                                        (0.0, 0.0)
-                                    }
-                                };
-
-                                let mut next_out_pair = move || -> (f32, f32) {
+                                    };
                                     if (ratio - 1.0).abs() < 1e-6 {
-                                        return pull_48k();
+                                        return pull(cq);
                                     }
                                     while frac_pos >= 1.0 {
                                         cur_f = next_f;
-                                        next_f = pull_48k();
+                                        next_f = pull(cq);
                                         frac_pos -= 1.0;
                                     }
                                     let f = frac_pos as f32;
@@ -829,15 +944,19 @@ impl AudioRouter {
                                         &sc_default,
                                         move |data: &mut [f32], _| {
                                             ticks_cb.fetch_add(1, Ordering::Relaxed);
-                                            for frame in data.chunks_mut(out_ch.max(1)) {
-                                                let (l, r) = next_out_pair();
-                                                frame[0] = l;
-                                                if frame.len() >= 2 {
-                                                    frame[1] = r;
+                                            if let Ok(mut cq) = ring_q.lock() {
+                                                for frame in data.chunks_mut(out_ch.max(1)) {
+                                                    let (l, r) = next_pair_from(&mut cq);
+                                                    frame[0] = l;
+                                                    if frame.len() >= 2 {
+                                                        frame[1] = r;
+                                                    }
+                                                    for ex in frame.iter_mut().skip(2) {
+                                                        *ex = 0.0;
+                                                    }
                                                 }
-                                                for ex in frame.iter_mut().skip(2) {
-                                                    *ex = 0.0;
-                                                }
+                                            } else {
+                                                data.fill(0.0);
                                             }
                                         },
                                         move |e| {
@@ -850,18 +969,23 @@ impl AudioRouter {
                                         &sc_default,
                                         move |data: &mut [i16], _| {
                                             ticks_cb.fetch_add(1, Ordering::Relaxed);
-                                            for frame in data.chunks_mut(out_ch.max(1)) {
-                                                let (l, r) = next_out_pair();
-                                                frame[0] =
-                                                    (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                                                if frame.len() >= 2 {
-                                                    frame[1] = (r * 32767.0)
-                                                        .clamp(-32768.0, 32767.0)
-                                                        as i16;
+                                            if let Ok(mut cq) = ring_q.lock() {
+                                                for frame in data.chunks_mut(out_ch.max(1)) {
+                                                    let (l, r) = next_pair_from(&mut cq);
+                                                    frame[0] =
+                                                        (l * 32767.0).clamp(-32768.0, 32767.0)
+                                                            as i16;
+                                                    if frame.len() >= 2 {
+                                                        frame[1] = (r * 32767.0)
+                                                            .clamp(-32768.0, 32767.0)
+                                                            as i16;
+                                                    }
+                                                    for ex in frame.iter_mut().skip(2) {
+                                                        *ex = 0;
+                                                    }
                                                 }
-                                                for ex in frame.iter_mut().skip(2) {
-                                                    *ex = 0;
-                                                }
+                                            } else {
+                                                data.fill(0);
                                             }
                                         },
                                         move |e| {
@@ -874,19 +998,26 @@ impl AudioRouter {
                                         &sc_default,
                                         move |data: &mut [i32], _| {
                                             ticks_cb.fetch_add(1, Ordering::Relaxed);
-                                            for frame in data.chunks_mut(out_ch.max(1)) {
-                                                let (l, r) = next_out_pair();
-                                                frame[0] = (l as f64 * 2_147_483_647.0)
-                                                    .clamp(-2_147_483_648.0, 2_147_483_647.0)
-                                                    as i32;
-                                                if frame.len() >= 2 {
-                                                    frame[1] = (r as f64 * 2_147_483_647.0)
+                                            if let Ok(mut cq) = ring_q.lock() {
+                                                for frame in data.chunks_mut(out_ch.max(1)) {
+                                                    let (l, r) = next_pair_from(&mut cq);
+                                                    frame[0] = (l as f64 * 2_147_483_647.0)
                                                         .clamp(-2_147_483_648.0, 2_147_483_647.0)
                                                         as i32;
+                                                    if frame.len() >= 2 {
+                                                        frame[1] = (r as f64 * 2_147_483_647.0)
+                                                            .clamp(
+                                                                -2_147_483_648.0,
+                                                                2_147_483_647.0,
+                                                            )
+                                                            as i32;
+                                                    }
+                                                    for ex in frame.iter_mut().skip(2) {
+                                                        *ex = 0;
+                                                    }
                                                 }
-                                                for ex in frame.iter_mut().skip(2) {
-                                                    *ex = 0;
-                                                }
+                                            } else {
+                                                data.fill(0);
                                             }
                                         },
                                         move |e| {
@@ -922,9 +1053,23 @@ impl AudioRouter {
         });
 
         std::thread::spawn(move || {
-            // Request 1 ms Windows multimedia timer resolution + HIGHEST audio thread priority
+            // Request 1 ms Windows multimedia timer resolution (paired with timeEndPeriod RAII) + HIGHEST audio thread priority
             #[cfg(windows)]
-            {
+            struct WinTimerPeriodGuard(u32);
+            #[cfg(windows)]
+            impl Drop for WinTimerPeriodGuard {
+                fn drop(&mut self) {
+                    #[link(name = "winmm")]
+                    extern "system" {
+                        fn timeEndPeriod(uPeriod: u32) -> u32;
+                    }
+                    unsafe {
+                        let _ = timeEndPeriod(self.0);
+                    }
+                }
+            }
+            #[cfg(windows)]
+            let _timer_period_guard = {
                 use windows::Win32::System::Threading::{
                     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
                 };
@@ -936,7 +1081,8 @@ impl AudioRouter {
                     let _ = timeBeginPeriod(1);
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 }
-            }
+                WinTimerPeriodGuard(1)
+            };
             const HOP: usize = 480; // 10.0 ms @ 48 kHz
             let mut taps: HashMap<u32, ProcessAudioTap> = HashMap::new();
             let mut smooth_inv_comp: HashMap<u32, f32> = HashMap::new();
@@ -1158,14 +1304,24 @@ impl AudioRouter {
                         for f in 0..HOP {
                             cq.push_back((soft_limit(live_mix[f].0), soft_limit(live_mix[f].1)));
                         }
-                        // Gentle clock-drift trim (1 stereo frame per 10ms = 0.2% inaudible adjustment)
-                        // keeps latency anchored near ~50-80 ms without abrupt audio cuts.
-                        if cq.len() > 5760 {
-                            let drop_n = cq.len().saturating_sub(2400);
+                        // Keep Stream Audio cable latency tightly anchored near ~20-28ms:
+                        // gentle 1-frame trim above 28ms (1344), click-free 32-sample crossfade snap above 44ms (2112).
+                        if cq.len() > 2112 {
+                            let anchor = cq.front().copied().unwrap_or((0.0, 0.0));
+                            let drop_n = cq.len().saturating_sub(960);
                             for _ in 0..drop_n {
                                 cq.pop_front();
                             }
-                        } else if cq.len() > 3840 {
+                            let fade_len = 32.min(cq.len());
+                            for i in 0..fade_len {
+                                let t = (i + 1) as f32 / (fade_len as f32 + 1.0);
+                                let cur = cq[i];
+                                cq[i] = (
+                                    anchor.0 * (1.0 - t) + cur.0 * t,
+                                    anchor.1 * (1.0 - t) + cur.1 * t,
+                                );
+                            }
+                        } else if cq.len() > 1344 {
                             let _ = cq.pop_front();
                         }
                     }
@@ -1210,15 +1366,15 @@ fn soft_limit(x: f32) -> f32 {
 /// 2. Every open visible desktop app window (`EnumWindows` + `ApplicationFrameHost` UWP child unwrap)
 ///    so apps that haven't played audio yet can still be pre-selected in `+ App` immediately.
 #[cfg(windows)]
-struct ComStaGuard {
+struct ComMtaGuard {
     should_uninit: bool,
 }
 
 #[cfg(windows)]
-impl ComStaGuard {
+impl ComMtaGuard {
     unsafe fn init() -> Self {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         Self {
             should_uninit: hr.is_ok(),
         }
@@ -1226,7 +1382,7 @@ impl ComStaGuard {
 }
 
 #[cfg(windows)]
-impl Drop for ComStaGuard {
+impl Drop for ComMtaGuard {
     fn drop(&mut self) {
         if self.should_uninit {
             unsafe {
@@ -1305,7 +1461,7 @@ fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
     let self_pid = std::process::id();
 
     unsafe {
-        let _com_guard = ComStaGuard::init();
+        let _com_guard = ComMtaGuard::init();
 
         // Pass 1: Enumerate audio sessions across ALL active playback endpoints
         if let Ok(enumerator) =
@@ -1552,7 +1708,7 @@ fn apply_windows_session_volumes(targets: &HashMap<u32, (f32, bool)>) {
     }
 
     unsafe {
-        let _com_guard = ComStaGuard::init();
+        let _com_guard = ComMtaGuard::init();
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {

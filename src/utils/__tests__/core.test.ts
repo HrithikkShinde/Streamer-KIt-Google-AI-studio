@@ -1,0 +1,222 @@
+import { describe, it, expect, vi, afterEach } from "vitest";
+import {
+  extractTwitchChannelSlug,
+  parseTwitchIrcLine,
+  isChatMessageBlocked,
+  getWebSandboxRuntime,
+} from "../webRuntime";
+import {
+  isDirectMentionOrSuperChat,
+  isMessageMentionOrPriority,
+  ensureReadableAuthorColor,
+} from "../chatAudio";
+import { preloadGlobalEmotes, renderTextWithEmotes } from "../emotes";
+import type { ChatConfig, ChatMessage, MicDspSettings, RouterState, UpdateCheckResult } from "../../types";
+
+function makeMsg(overrides: Partial<ChatMessage> = {}): ChatMessage {
+  return {
+    id: "m1",
+    platform: "twitch",
+    author: "ViewerOne",
+    color: "#ffffff",
+    text: "hello chat",
+    badges: [],
+    timestamp: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeChatCfg(overrides: Partial<ChatConfig> = {}): ChatConfig {
+  return {
+    twitch_channel: "demo",
+    yt_horizontal_url: "",
+    yt_vertical_url: "",
+    kick_channel: "",
+    kick_chatroom_id: "",
+    streamer_name: "Hrithik",
+    hide_from_capture: true,
+    auto_fade_secs: 10,
+    mouse_dodge_enabled: true,
+    hud_theme: "minimal",
+    opacity: 0.85,
+    font_size: 13,
+    max_messages: 6,
+    hotkeys_enabled: true,
+    sound_enabled: true,
+    sound_mode: "wakeup",
+    sound_style: "soft_pop",
+    sound_volume: 0.45,
+    sound_cooldown_ms: 2500,
+    tts_enabled: false,
+    tts_mode: "all",
+    tts_volume: 0.55,
+    tts_rate: 1.15,
+    tts_read_author: true,
+    tts_max_chars: 120,
+    filter_hide_bots: true,
+    filter_hide_commands: true,
+    filter_block_links: true,
+    filter_block_caps: true,
+    filter_blocked_words: "badword, spamphrase",
+    filter_blocked_users: "trolluser",
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("Twitch IRC & moderation utilities", () => {
+  it("extracts channel slugs from URLs, handles, and raw names", () => {
+    expect(extractTwitchChannelSlug("https://www.twitch.tv/Shroud/")).toBe("shroud");
+    expect(extractTwitchChannelSlug("#Tarik")).toBe("tarik");
+    expect(extractTwitchChannelSlug("  streamer_kit_99  ")).toBe("streamer_kit_99");
+    expect(extractTwitchChannelSlug("")).toBe("");
+  });
+
+  it("parses IRC PRIVMSG tags, badges, color, and text cleanly", () => {
+    const line =
+      "@badge-info=;badges=broadcaster/1,subscriber/12;color=#FF4500;display-name=AcePlayer;id=abc-123 :aceplayer!aceplayer@aceplayer.tmi.twitch.tv PRIVMSG #demo :GGs everyone!";
+    const parsed = parseTwitchIrcLine(line);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.author).toBe("AcePlayer");
+    expect(parsed?.color).toBe("#FF4500");
+    expect(parsed?.text).toBe("GGs everyone!");
+    expect(parsed?.badges).toEqual(["broadcaster", "subscriber"]);
+    expect(parsed?.id).toBe("abc-123");
+    expect(parseTwitchIrcLine("PING :tmi.twitch.tv")).toBeNull();
+  });
+
+  it("enforces bot, command, link, caps, blocked word, and blocked user filters", () => {
+    const cfg = makeChatCfg();
+    expect(isChatMessageBlocked(makeMsg({ author: "Nightbot" }), cfg)).toBe(true);
+    expect(isChatMessageBlocked(makeMsg({ text: "!uptime" }), cfg)).toBe(true);
+    expect(isChatMessageBlocked(makeMsg({ text: "visit https://evil.example" }), cfg)).toBe(true);
+    expect(isChatMessageBlocked(makeMsg({ text: "THIS IS ALL CAPS SPAM" }), cfg)).toBe(true);
+    expect(isChatMessageBlocked(makeMsg({ text: "contains badword here" }), cfg)).toBe(true);
+    expect(isChatMessageBlocked(makeMsg({ author: "TrollUser" }), cfg)).toBe(true);
+    expect(isChatMessageBlocked(makeMsg({ text: "Nice clutch!" }), cfg)).toBe(false);
+  });
+});
+
+describe("chatAudio mention & color helpers", () => {
+  it("detects direct mentions and superchats accurately", () => {
+    expect(isDirectMentionOrSuperChat(makeMsg({ text: "hey @Hrithik nice shot" }), "Hrithik")).toBe(true);
+    expect(isDirectMentionOrSuperChat(makeMsg({ text: "hey @hrithik_fan" }), "Hrithik")).toBe(false);
+    expect(isDirectMentionOrSuperChat(makeMsg({ badges: ["superchat"] }), "Hrithik")).toBe(true);
+    expect(isMessageMentionOrPriority(makeMsg({ badges: ["moderator"] }), "Hrithik")).toBe(true);
+    expect(isMessageMentionOrPriority(makeMsg({ badges: ["subscriber"] }), "Hrithik")).toBe(false);
+  });
+
+  it("brightens dark author colors and falls back on invalid hex", () => {
+    expect(ensureReadableAuthorColor("not-a-color")).toBe("#a5b4fc");
+    expect(ensureReadableAuthorColor("#ffffff")).toBe("#ffffff");
+    const brightened = ensureReadableAuthorColor("#000080");
+    expect(brightened.startsWith("rgb(")).toBe(true);
+  });
+});
+
+describe("WebSandboxRuntime IPC hardening", () => {
+  it("honors persist=false without crashing and updates live mic/router state", async () => {
+    const rt = getWebSandboxRuntime();
+    const profile = await rt.invoke<{ settings: MicDspSettings }>("get_mic_profile");
+    const updatedMic = await rt.invoke<MicDspSettings>("update_mic_settings", {
+      settings: { ...profile.settings, input_gain_db: 3.5 },
+      persist: false,
+    });
+    expect(updatedMic.input_gain_db).toBe(3.5);
+
+    const router = await rt.invoke<RouterState>("refresh_audio_router");
+    const strip0 = router.strips[0];
+    const updatedRouter = await rt.invoke<RouterState>("update_router_strip", {
+      strip: { ...strip0, monitor_volume: 0.72 },
+      persist: false,
+    });
+    expect(updatedRouter.strips[0].monitor_volume).toBeCloseTo(0.72, 4);
+
+    const updatedMaster = await rt.invoke<RouterState>("update_router_master", {
+      monitorMasterVolume: 0.85,
+      streamMasterVolume: 0.9,
+      monitorMasterMuted: false,
+      streamPrivacyShield: false,
+      previewStreamInHeadphones: false,
+      autoDuckEnabled: true,
+      persist: false,
+    });
+    expect(updatedMaster.monitor_master_volume).toBeCloseTo(0.85, 4);
+  });
+
+  it("parses valid GitHub asset SHA-256 digests and ignores malformed ones", async () => {
+    const validHash = "a".repeat(64);
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [
+        {
+          tag_name: "v0.1.0-build.12",
+          name: "Streamer Kit v0.1.0 (Build 12)",
+          published_at: "2026-12-01T00:00:00Z",
+          body: "Release notes",
+          draft: false,
+          assets: [
+            {
+              name: "StreamerKit-Setup-0.1.0.exe",
+              browser_download_url:
+                "https://github.com/HrithikkShinde/streamer-kit-plus/releases/download/v0.1.0-build.12/StreamerKit-Setup-0.1.0.exe",
+              size: 25_000_000,
+              digest: `sha256:${validHash.toUpperCase()}`,
+            },
+          ],
+        },
+        {
+          tag_name: "v0.1.0-build.11",
+          published_at: "2026-11-30T00:00:00Z",
+          draft: false,
+          assets: [
+            {
+              name: "StreamerKit-Setup-0.1.0.exe",
+              browser_download_url:
+                "https://github.com/HrithikkShinde/streamer-kit-plus/releases/download/v0.1.0-build.11/StreamerKit-Setup-0.1.0.exe",
+              size: 24_000_000,
+              digest: "sha256:not-a-valid-hash",
+            },
+          ],
+        },
+      ],
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const rt = getWebSandboxRuntime();
+    const res = await rt.invoke<UpdateCheckResult>("check_for_updates");
+    expect(res.releases).toHaveLength(2);
+    expect(res.releases[0].asset_sha256).toBe(validHash);
+    expect(res.releases[1].asset_sha256).toBeNull();
+  });
+});
+
+describe("Emote preload validation", () => {
+  it("loads valid emote IDs and rejects unsafe IDs", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("7tv.io")) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              emotes: [
+                { name: "KEKW", id: "60ae958e229664e8667aea38" },
+                { name: "BAD", id: "../../evil?x=1" },
+              ],
+            }),
+          });
+        }
+        return Promise.resolve({ ok: true, json: async () => [] });
+      })
+    );
+
+    await preloadGlobalEmotes();
+    const renderedSafe = renderTextWithEmotes("lol KEKW gg");
+    expect(Array.isArray(renderedSafe)).toBe(true);
+    expect(renderTextWithEmotes("lol BAD gg")).toBe("lol BAD gg");
+  });
+});

@@ -25,10 +25,6 @@ pub struct OverlayServerState {
 
 fn is_allowed_origin(origin: &str, port: u16) -> bool {
     let o = origin.trim();
-    if o.eq_ignore_ascii_case("null") {
-        // OBS CEF / local sandboxed frames may send Origin: null
-        return true;
-    }
     let allowed = [
         format!("http://127.0.0.1:{port}"),
         format!("http://localhost:{port}"),
@@ -141,14 +137,25 @@ async fn handle_pcm_ws(
     mut rx: tokio::sync::broadcast::Receiver<Arc<Vec<u8>>>,
 ) {
     loop {
-        match rx.recv().await {
-            Ok(pkt) => {
-                if socket.send(Message::Binary(pkt.as_ref().clone())).await.is_err() {
-                    break;
+        tokio::select! {
+            recv = rx.recv() => match recv {
+                Ok(pkt) => {
+                    if socket.send(Message::Binary(pkt.as_ref().clone())).await.is_err() {
+                        break;
+                    }
                 }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Ping(p))) => {
+                    if socket.send(Message::Pong(p)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(_)) => {}
             }
-            Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => break,
         }
     }
 }
@@ -345,19 +352,30 @@ async fn ws_chat_handler(
 async fn handle_chat_ws(mut socket: WebSocket, st: OverlayServerState) {
     let mut rx = st.chat.tx.subscribe();
     loop {
-        match rx.recv().await {
-            Ok(msg) => {
-                if st.chat.is_message_blocked(&msg) {
-                    continue;
+        tokio::select! {
+            recv = rx.recv() => match recv {
+                Ok(msg) => {
+                    if st.chat.is_message_blocked(&msg) {
+                        continue;
+                    }
+                    if let Ok(json) = serde_json::to_string(&msg) {
+                        if socket.send(Message::Text(json)).await.is_err() {
+                            break;
+                        }
+                    }
                 }
-                if let Ok(json) = serde_json::to_string(&msg) {
-                    if socket.send(Message::Text(json)).await.is_err() {
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Ping(p))) => {
+                    if socket.send(Message::Pong(p)).await.is_err() {
                         break;
                     }
                 }
+                Some(Ok(_)) => {}
             }
-            Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => break,
         }
     }
 }
@@ -383,16 +401,27 @@ async fn handle_media_ws(mut socket: WebSocket, st: OverlayServerState) {
     }
     let mut rx = st.media.overlay_tx.subscribe();
     loop {
-        match rx.recv().await {
-            Ok(payload) => {
-                if let Ok(json) = serde_json::to_string(&payload) {
-                    if socket.send(Message::Text(json)).await.is_err() {
+        tokio::select! {
+            recv = rx.recv() => match recv {
+                Ok(payload) => {
+                    if let Ok(json) = serde_json::to_string(&payload) {
+                        if socket.send(Message::Text(json)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Ping(p))) => {
+                    if socket.send(Message::Pong(p)).await.is_err() {
                         break;
                     }
                 }
+                Some(Ok(_)) => {}
             }
-            Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => break,
         }
     }
 }

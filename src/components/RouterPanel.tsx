@@ -294,6 +294,10 @@ export default function RouterPanel() {
   const activeMutationsRef = useRef(0);
   const mutationSeqRef = useRef(0);
   const lastLocalEditMsRef = useRef(0);
+  const stripPersistTimersRef = useRef<Map<string, number>>(new Map());
+  const pendingStripsRef = useRef<Map<string, StripConfig>>(new Map());
+  const masterPersistTimerRef = useRef<number | null>(null);
+  const pendingMasterRef = useRef<RouterState | null>(null);
 
   const refreshRouter = async () => {
     const st = await invoke<RouterState>("refresh_audio_router");
@@ -380,7 +384,39 @@ export default function RouterPanel() {
     };
   }, [inDesktopRuntime]);
 
-  const pushStrip = async (nextStrip: StripConfig) => {
+  useEffect(() => {
+    const stripTimers = stripPersistTimersRef.current;
+    const pendingStrips = pendingStripsRef.current;
+    return () => {
+      for (const timer of stripTimers.values()) {
+        clearTimeout(timer);
+      }
+      stripTimers.clear();
+      for (const strip of pendingStrips.values()) {
+        invoke("update_router_strip", { strip, persist: true }).catch(() => {});
+      }
+      pendingStrips.clear();
+      if (masterPersistTimerRef.current !== null) {
+        clearTimeout(masterPersistTimerRef.current);
+        masterPersistTimerRef.current = null;
+      }
+      const pendingMaster = pendingMasterRef.current;
+      if (pendingMaster) {
+        pendingMasterRef.current = null;
+        invoke("update_router_master", {
+          monitorMasterVolume: pendingMaster.monitor_master_volume,
+          streamMasterVolume: pendingMaster.stream_master_volume,
+          monitorMasterMuted: pendingMaster.monitor_master_muted,
+          streamPrivacyShield: pendingMaster.stream_privacy_shield,
+          previewStreamInHeadphones: pendingMaster.preview_stream_in_headphones,
+          autoDuckEnabled: pendingMaster.auto_duck_enabled,
+          persist: true,
+        }).catch(() => {});
+      }
+    };
+  }, []);
+
+  const pushStrip = async (nextStrip: StripConfig, persist = true) => {
     if (!state) return;
     const seq = ++mutationSeqRef.current;
     activeMutationsRef.current += 1;
@@ -393,9 +429,28 @@ export default function RouterPanel() {
           }
         : curr
     );
+    const existingTimer = stripPersistTimersRef.current.get(nextStrip.id);
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer);
+      stripPersistTimersRef.current.delete(nextStrip.id);
+    }
+    if (persist) {
+      pendingStripsRef.current.delete(nextStrip.id);
+    } else {
+      pendingStripsRef.current.set(nextStrip.id, nextStrip);
+      const timer = window.setTimeout(() => {
+        stripPersistTimersRef.current.delete(nextStrip.id);
+        const latest = pendingStripsRef.current.get(nextStrip.id);
+        if (!latest) return;
+        pendingStripsRef.current.delete(nextStrip.id);
+        invoke("update_router_strip", { strip: latest, persist: true }).catch(() => {});
+      }, 250);
+      stripPersistTimersRef.current.set(nextStrip.id, timer);
+    }
     try {
       const saved = await invoke<RouterState>("update_router_strip", {
         strip: nextStrip,
+        persist,
       });
       if (mutationSeqRef.current === seq) {
         setState(saved);
@@ -428,13 +483,37 @@ export default function RouterPanel() {
     }
   };
 
-  const pushMaster = async (patch: Partial<RouterState>) => {
+  const pushMaster = async (patch: Partial<RouterState>, persist = true) => {
     if (!state) return;
     const seq = ++mutationSeqRef.current;
     activeMutationsRef.current += 1;
     lastLocalEditMsRef.current = Date.now();
     const merged = { ...state, ...patch };
     setState((curr) => (curr ? { ...curr, ...patch } : curr));
+    if (masterPersistTimerRef.current !== null) {
+      clearTimeout(masterPersistTimerRef.current);
+      masterPersistTimerRef.current = null;
+    }
+    if (persist) {
+      pendingMasterRef.current = null;
+    } else {
+      pendingMasterRef.current = merged;
+      masterPersistTimerRef.current = window.setTimeout(() => {
+        masterPersistTimerRef.current = null;
+        const latest = pendingMasterRef.current;
+        if (!latest) return;
+        pendingMasterRef.current = null;
+        invoke("update_router_master", {
+          monitorMasterVolume: latest.monitor_master_volume,
+          streamMasterVolume: latest.stream_master_volume,
+          monitorMasterMuted: latest.monitor_master_muted,
+          streamPrivacyShield: latest.stream_privacy_shield,
+          previewStreamInHeadphones: latest.preview_stream_in_headphones,
+          autoDuckEnabled: latest.auto_duck_enabled,
+          persist: true,
+        }).catch(() => {});
+      }, 250);
+    }
     try {
       const saved = await invoke<RouterState>("update_router_master", {
         monitorMasterVolume: merged.monitor_master_volume,
@@ -443,6 +522,7 @@ export default function RouterPanel() {
         streamPrivacyShield: merged.stream_privacy_shield,
         previewStreamInHeadphones: merged.preview_stream_in_headphones,
         autoDuckEnabled: merged.auto_duck_enabled,
+        persist,
       });
       if (mutationSeqRef.current === seq) {
         setState(saved);
@@ -1185,11 +1265,14 @@ export default function RouterPanel() {
                   value={strip.monitor_volume}
                   muted={strip.monitor_muted}
                   onChange={(v) =>
-                    pushStrip({
-                      ...strip,
-                      monitor_volume: v,
-                      monitor_muted: false,
-                    })
+                    pushStrip(
+                      {
+                        ...strip,
+                        monitor_volume: v,
+                        monitor_muted: false,
+                      },
+                      false
+                    )
                   }
                   onToggleMute={() =>
                     pushStrip({ ...strip, monitor_muted: !strip.monitor_muted })
@@ -1204,11 +1287,14 @@ export default function RouterPanel() {
                   value={strip.stream_volume}
                   muted={strip.stream_muted || state.stream_privacy_shield}
                   onChange={(v) =>
-                    pushStrip({
-                      ...strip,
-                      stream_volume: v,
-                      stream_muted: false,
-                    })
+                    pushStrip(
+                      {
+                        ...strip,
+                        stream_volume: v,
+                        stream_muted: false,
+                      },
+                      false
+                    )
                   }
                   onToggleMute={() =>
                     pushStrip({ ...strip, stream_muted: !strip.stream_muted })
@@ -1281,10 +1367,13 @@ export default function RouterPanel() {
               value={state.monitor_master_volume}
               muted={state.monitor_master_muted}
               onChange={(v) =>
-                pushMaster({
-                  monitor_master_volume: v,
-                  monitor_master_muted: false,
-                })
+                pushMaster(
+                  {
+                    monitor_master_volume: v,
+                    monitor_master_muted: false,
+                  },
+                  false
+                )
               }
               onToggleMute={() =>
                 pushMaster({
@@ -1301,10 +1390,13 @@ export default function RouterPanel() {
               value={Math.min(1, state.stream_master_volume)}
               muted={state.stream_privacy_shield}
               onChange={(v) =>
-                pushMaster({
-                  stream_master_volume: v,
-                  stream_privacy_shield: false,
-                })
+                pushMaster(
+                  {
+                    stream_master_volume: v,
+                    stream_privacy_shield: false,
+                  },
+                  false
+                )
               }
               onToggleMute={() =>
                 pushMaster({

@@ -1,0 +1,221 @@
+# Streamer Kit — Complete New User Guide
+
+Welcome to **Streamer Kit**! This guide walks you step-by-step through installing the app, setting up your virtual audio routing, configuring your mic and mixer, connecting OBS / Meld Studio and Discord, and troubleshooting common Windows audio issues.
+
+---
+
+## Table of Contents
+1. [Installation & First Launch](#1-installation--first-launch)
+2. [Virtual Audio Cable Setup](#2-virtual-audio-cable-setup)
+3. [Tab 1: AI Mic Filter](#3-tab-1-ai-mic-filter)
+4. [Tab 2: Audio Router (Dual-Mix & VOD Split)](#4-tab-2-audio-router-dual-mix--vod-split)
+5. [Tab 3: Stream Chat & Smart Ghost HUD](#5-tab-3-stream-chat--smart-ghost-hud)
+6. [Tab 4: Now Playing Overlay](#6-tab-4-now-playing-overlay)
+7. [Streamer Mode & Discord Auto-Sync](#7-streamer-mode--discord-auto-sync)
+8. [Tab 5: App Settings, Updates & Rollback](#8-tab-5-app-settings-updates--rollback)
+9. [Global Hotkeys Reference](#9-global-hotkeys-reference)
+10. [Troubleshooting](#10-troubleshooting)
+
+---
+
+## 1. Installation & First Launch
+
+### Choosing the Right Download
+On the **[Releases page](https://github.com/HrithikkShinde/streamer-kit-plus/releases)** you will see two `.exe` files:
+- **`StreamerKit-Setup-x.x.x.exe` (Recommended):** Standard Windows installer. Creates Start Menu/Desktop shortcuts, supports one-click in-app updates and rollback, and cleanly replaces previous versions.
+- **`StreamerKit.exe` (Portable):** Runs directly without installation. Great for testing or USB drives, but you must install a virtual audio cable manually.
+
+> **Windows SmartScreen notice:** Because Streamer Kit is an open-source indie app without a paid EV code-signing certificate, Windows may show *"Windows protected your PC"*. Click **More info** -> **Run anyway**.
+
+### Single-Instance & System Tray
+- Streamer Kit enforces a **single running instance** — clicking your pinned taskbar icon or desktop shortcut while it is already running simply brings the existing window back to the front (never spawns duplicate tray icons).
+- Closing the window hides it to the **System Tray** by default so your AI Mic, Audio Router, and Ghost Chat HUD keep running seamlessly. Right-click the tray icon to toggle Streamer Mode, Ghost HUD, 80% Mic Lock, or **Quit**.
+
+### The Pre-Stream Flight Check Bar
+At the top of the app you will see live status badges:
+- **AI Mic** (`Live` / `Muted` / `Stopped` + live pipeline latency in ms)
+- **HW Mic** (current Windows physical mic gain % and lock status)
+- **Stream Mix** (whether your Audio Router stream output is active)
+- **Ghost HUD** (capture-hidden protection indicator)
+- **Chats** (number of connected live chat platforms)
+- **Streamer Mode** button (one-click toggle + Discord sync)
+
+---
+
+## 2. Virtual Audio Cable Setup
+
+Windows apps cannot hear Streamer Kit's processed microphone audio unless you route the processed output into a **virtual audio cable**.
+
+1. Download and install **VB-Audio Virtual Cable** (free):  
+   **[https://vb-audio.com/Cable/](https://vb-audio.com/Cable/)**
+2. Extract the zip, right-click **`VBCABLE_Setup_x64.exe`**, and choose **Run as administrator**.
+3. Restart Windows after installation.
+4. Keep your **Windows Default Output** set to your normal headphones/speakers — **do not** set VB-Cable as your default speakers.
+
+### Golden Rule for Multiple Cables
+- **Never** send both **AI Mic Filter** and **Audio Router** to the *exact same* virtual cable at the same time — Streamer Kit will automatically protect against collisions, so keep **AI Mic Filter** on `CABLE Input (VB-Audio Virtual Cable)` and connect **Audio Router** to OBS/Meld Studio using either a separate virtual cable (e.g., VB-Audio Hi-Fi Cable) or Streamer Kit's built-in **Browser Source Audio** URLs.
+
+---
+
+## 3. Tab 1: AI Mic Filter
+
+This tab cleans and polishes your microphone in real time before Discord, OBS, Meld Studio, or games ever hear it.
+
+### Step-by-Step Setup
+1. **Input Device:** Choose your real physical microphone (e.g., Fifine, HyperX, Shure, Yeti, or headset mic).
+2. **Output Device:** Choose **`CABLE Input (VB-Audio Virtual Cable)`**.
+3. Turn on **Auto-Start** if you want the AI Mic to start automatically every time Streamer Kit opens.
+4. Click **Start AI Mic**.
+5. **Select your virtual mic in other apps:**
+   - **Discord:** *User Settings -> Voice & Video -> Input Device* -> **`CABLE Output (VB-Audio Virtual Cable)`**. Turn **OFF** Discord's Krisp / Noise Suppression and Echo Cancellation so you don't double-process your voice.
+   - **OBS / Meld Studio:** Set your Mic/Aux input to **`CABLE Output (VB-Audio Virtual Cable)`**.
+
+### Tuning Your Voice
+- **Presets Bar:** Start with a built-in Sonar-style preset (**Broadcast Low Pitch**, **Clarity High Pitch**, **Deep Voice**, **Flat**, etc.). You can favorite presets or click **Save Preset** after customizing.
+- **Test Recording:** Click **Record Test**, talk naturally for 5–10 seconds, then click **Stop & Play** to hear your exact processed mic output in your headphones.
+- **Broadcast Studio Polish:**
+  - **24 dB Sub-Rumble Low-Cut:** Removes desk thumps, AC rumble, and PC fan hum below ~85 Hz. Keep **ON**.
+  - **SM7B Capsule & Warmth:** Adds warm podcast chest tone and tames harsh condenser brightness (`35%–55%` is a great starting range).
+  - **dbx-902 De-Esser:** Softens sharp `"S"` and `"SH"` sounds (`45%–60%`).
+  - **Gentle LUFS Auto-Leveler:** Keeps your volume steady whether you lean in or lean back, while freezing gain during silence so room noise is never boosted (`-18` to `-16 LUFS` recommended).
+- **10-Band Parametric EQ:** Drag dots directly on the graph to shape your voice, or click **Reset Flat**.
+- **Clearcast AI + Hush Speaker Isolation:**
+  - **Studio (`DeepFilterNet3` 48 kHz):** Highest quality noise cancellation for fans, AC, and background chatter.
+  - **Lite (`RNNoise` 10 ms):** Ultra-low-latency mode (~10 ms algorithmic latency) for competitive gaming or lower-end CPUs.
+- **5 ms Lookahead Expander / Noise Gate:** Enable **Automatically compute threshold** and **Hush Primary-Speaker Lock** to reject keyboard clicks, breaths, and distant voices without chopping off the ends of your words.
+- **80% Hardware Mic Volume Lock:** Prevents Windows, Discord, or games from randomly cranking your USB mic gain to 100% (which causes clipping). Adjust the target % anytime with the slider.
+
+### Live Latency Bar
+The telemetry bar displays your real-time pipeline latency (`In` + `DSP` + `Algo` + `Out`).
+- **Healthy:** Low latency, zero buildup.
+- **Resync button:** If your audio ever feels delayed after a Windows audio change, click **Resync** to cleanly reset buffers and resync the audio engines without restarting the app.
+
+---
+
+## 4. Tab 2: Audio Router (Dual-Mix & VOD Split)
+
+Control what **you** hear in your headphones independently from what **your stream** and **VOD** hear.
+
+### Routing Apps
+1. Streamer Kit uses **strict manual opt-in** — it never hijacks apps you didn't choose.
+2. Under **Game**, **Voice Chat**, **Music**, or **Browser**, click **`+ App`** and pick a running app (e.g., your game, Discord, Spotify, Chrome).
+3. Use the **You** fader to adjust headphone volume and the **Stream** fader to adjust audience volume independently.
+4. Click the **VOD** pill at the bottom of a channel (for example, on **Music**) to switch it to **Excluded from VOD** so copyright music plays live on stream without being saved to your Twitch VOD track.
+5. Toggle **Auto-Duck Music** on the Master Bus to automatically dip music by `-8 dB` whenever you speak into your AI Mic.
+6. Use **Privacy Shield** to instantly mute all routed desktop audio on stream while still hearing everything in your headphones.
+
+### Sending the Mix to OBS or Meld Studio
+Click **Connect to OBS / Meld** at the top of the Audio Router tab and choose the method you prefer:
+
+- **Option A — Browser Source Audio (Easiest, Zero Extra Drivers):**
+  1. Add a **Browser Source** in OBS or Meld Studio.
+  2. Paste **`http://127.0.0.1:17890/overlay/stream-audio`** (and optionally a second Browser Source with **`http://127.0.0.1:17890/overlay/vod-audio`** routed to your VOD audio track).
+  3. Enable **"Control audio via OBS"** in the Browser Source properties so it shows up in your OBS Audio Mixer.
+- **Option B — Dedicated Virtual Cable:**
+  1. Select a separate virtual cable (not the one used by your AI Mic) in the **Out:** dropdown.
+  2. Add that cable as an Audio Input Capture in OBS / Meld Studio.
+- **Option C — OBS WebSocket Sync:**
+  - Connect to your local OBS WebSocket (default port `4455`) to auto-create the browser audio sources in one click.
+
+---
+
+## 5. Tab 3: Stream Chat & Smart Ghost HUD
+
+Read **Twitch, YouTube Horizontal, YouTube Vertical (Shorts), and Kick** chat in one place — even on a single monitor!
+
+### Connecting Platforms
+1. Enter your **Twitch** channel name/URL, **YouTube Live** or **Shorts** stream URL, and/or **Kick** channel name.
+2. Enter your **Streamer Name** so `@mentions` highlight properly.
+3. Click **Connect Chat**.
+
+### Using the Single-Monitor Smart Ghost HUD
+- Press **`Alt + G`** to toggle the transparent Ghost HUD on top of your game.
+- **Hidden from Stream:** Protected with Windows `WDA_EXCLUDEFROMCAPTURE`, so it stays **invisible** to OBS/Meld Display Capture and Game Capture.
+- **Move & Resize:** Press **`Alt + L`** to unlock the HUD, drag it to your favorite corner, then press **`Alt + L`** again to lock click-through mode so your mouse never accidentally clicks chat in-game.
+- **Cursor-Hover Auto-Dodge:** If your crosshair/cursor moves over the HUD, it fades out of your way automatically.
+- **Auto-Fade & History Peek:** Messages fade out after your chosen timer (`5s–60s`). Press **`Alt + C`** anytime to peek at recent chat for 10 seconds.
+
+### Audio Cues, Whisper TTS & Spam Filters
+- **Private Headphone Chimes:** Choose **Wake-Up** (chimes only after 20s+ of quiet chat or an `@mention`), **Mentions Only**, or **All Messages**.
+- **Whisper TTS:** Optionally reads incoming chat or mentions aloud privately in your headphones.
+- **Moderation Filters:** Hide common bots (`Nightbot`, `StreamElements`, etc.), hide `!commands`, block links, block ALL-CAPS spam, or add custom blocked words/users.
+- **On-Stream Chat Overlay (OBS / Meld):** Add a Browser Source pointing to **`http://127.0.0.1:17890/overlay/chat`** to display merged multi-platform chat to your viewers.
+
+---
+
+## 6. Tab 4: Now Playing Overlay
+
+Automatically detects the song playing in **Spotify**, **YouTube Music**, or any browser/app via Windows Media Controls (no API keys or login required).
+
+1. Play a song in Spotify or YouTube Music.
+2. Choose a source filter (`Music Only`, `Spotify`, `YouTube Music`, or `All Media`).
+3. Pick a visual style: **Glass Card**, **Compact Pill**, or **Spinning Vinyl**.
+4. Toggle **Hide when paused**, **Show progress bar**, or **Show platform badge**.
+5. Copy **`http://127.0.0.1:17890/overlay/now-playing`** and add it as a **Browser Source** in OBS or Meld Studio (recommended size: `460 x 140`).
+
+---
+
+## 7. Streamer Mode & Discord Auto-Sync
+
+Streamer Mode lets you flip into live-ready privacy with one click (top bar **Streamer Mode** button) or **`Alt + S`**.
+
+### One-Time Discord Setup (15 Seconds)
+Discord does not expose a local API for toggling Streamer Mode from outside, so Streamer Kit triggers Discord's built-in **Toggle Streamer Mode** keybind automatically:
+
+1. Open **App Settings -> Streamer Mode & Discord Auto-Sync**.
+2. Pick a conflict-free hotkey combo (default: **`Ctrl+Shift+Alt+F9`**).
+3. Open **Discord -> User Settings -> Keybinds -> Add a Keybind**.
+4. Set **Action** to **`Toggle Streamer Mode`**.
+5. In Streamer Kit, click **Auto-Fill in 3s**, immediately click Discord's **"Record Keybind"** box, and wait 3 seconds — Streamer Kit types the exact combo into Discord for you.
+6. Done! Clicking **Streamer Mode** or pressing **`Alt + S`** now toggles Discord Streamer Mode automatically.
+7. *(Optional)* Enable **Auto-Detect OBS / Meld Studio** if you want Streamer Mode to engage automatically whenever OBS or Meld Studio is running.
+
+---
+
+## 8. Tab 5: App Settings, Updates & Rollback
+
+- **Window & Tray:** Configure Close-to-Tray, Minimize-to-Tray, Start Minimized, and Launch at Windows Startup.
+- **Audio Engine Stability:**
+  - **Ultra-Low Latency Mode:** Keeps WASAPI buffers tight for responsive monitoring and voice chat.
+  - **Auto-Recover Disconnected Audio:** Disabled by default so Windows sleep/wake events never unexpectedly stop your mic. Turn on only if you frequently unplug/replug a USB mic mid-session.
+- **Updates & Rollback:**
+  - Click **Check for Updates** to fetch releases from GitHub.
+  - When a newer version is available, click **Update Now** — Streamer Kit streams the setup installer, verifies its **SHA-256 checksum**, cleanly shuts down audio/chat sessions, and runs the installer.
+  - Need to revert a build? Expand **Previous Versions (Rollback)** to roll back up to **2 recent versions** in one click, or click **View all releases on GitHub** for older archives.
+
+---
+
+## 9. Global Hotkeys Reference
+
+| Hotkey | Function |
+| --- | --- |
+| **`Alt + M`** | Panic / Cough Mute AI Mic (plays private confirmation beep) |
+| **`Alt + S`** | Toggle Streamer Mode & sync Discord Streamer Mode |
+| **`Alt + G`** | Show / Hide Smart Ghost Chat HUD |
+| **`Alt + L`** | Toggle Move / Lock mode on Ghost Chat HUD |
+| **`Alt + C`** | Peek at recent chat history for 10 seconds |
+
+---
+
+## 10. Troubleshooting
+
+### Discord or OBS cannot hear my microphone
+- Confirm **AI Mic Filter** is **Running** (green indicator) and not muted (`Alt + M`).
+- Confirm **AI Mic Output** is set to `CABLE Input (VB-Audio Virtual Cable)`.
+- Confirm **Discord / OBS Input** is set to `CABLE Output (VB-Audio Virtual Cable)`.
+- In Windows **Sound Settings -> Recording**, verify `CABLE Output` is enabled and not muted.
+
+### My audio sounds robotic, crackly, or pitched weirdly on a virtual cable
+- Mismatched sample rates (e.g., 44.1 kHz vs 48 kHz) between Render and Capture endpoints cause distortion.
+- In **Audio Router**, click **Repair 48 kHz Sync**, or open Windows Sound Control Panel (`mmsys.cpl`) and set both **CABLE Input** (Playback) and **CABLE Output** (Recording) to **2 channel, 16-bit or 24-bit, 48000 Hz (Studio Quality)**.
+
+### Audio feels delayed (1–2 seconds behind)
+- Click **Resync** on the Live Latency bar in **AI Mic Filter** (or in **App Settings**).
+- Make sure **Ultra-Low Latency Mode** is enabled in **App Settings**.
+- If your CPU is heavily loaded in-game, switch Clearcast AI from **Studio (DeepFilterNet3)** to **Lite (RNNoise 10 ms)** for ultra-low latency.
+
+### I can't click or drag the Ghost Chat HUD
+- By design, the HUD is click-through so it never steals focus from your game. Press **`Alt + L`** to unlock dragging, move it where you want, and press **`Alt + L`** again to lock it back.
+
+### My USB mic keeps dropping to 100% or changing volume on its own
+- Turn on **Lock Physical Mic Volume** in **AI Mic Filter** or **App Settings** (recommended target: **80%**). Note: Streamer Kit respects your manual mute — it adjusts gain without unmuting a muted mic unless you move the slider yourself.

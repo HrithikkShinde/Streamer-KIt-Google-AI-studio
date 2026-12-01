@@ -161,9 +161,7 @@ export function ensureReadableAuthorColor(hex?: string): string {
   if (!trimmed || !/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(trimmed)) {
     return "#a5b4fc";
   }
-  let r = 255,
-    g = 255,
-    b = 255;
+  let r: number, g: number, b: number;
   if (trimmed.length === 7) {
     r = parseInt(trimmed.slice(1, 3), 16);
     g = parseInt(trimmed.slice(3, 5), 16);

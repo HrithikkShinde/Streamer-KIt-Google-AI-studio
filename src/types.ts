@@ -334,6 +334,7 @@ export interface ReleaseEntry {
   asset_name: string;
   asset_url: string;
   asset_size_bytes: number;
+  asset_sha256?: string | null;
   build_number: number | null;
   is_current: boolean;
   is_newer: boolean;
