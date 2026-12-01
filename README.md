@@ -26,5 +26,3 @@ All-in-one lightweight Windows 11 studio utility built with **Tauri v2 + React/T
 # Portable + Installer build
 .\installer\build_installer.ps1
 ```
-## Please install this virual cable and use it as output - the current one that the installer installs is bugged
-https://vb-audio.com/Cable/
