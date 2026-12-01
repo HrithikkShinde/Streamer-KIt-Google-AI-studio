@@ -525,7 +525,7 @@ pub struct BotTtsEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotSoundEvent {
-    pub sound_preset: String, // "chime" | "fanfare" | "hype" | "retro"
+    pub sound: String, // "chime" | "fanfare" | "hype" | "retro"
     pub user: String,
     pub reward_title: String,
     pub timestamp: String,
@@ -1076,11 +1076,11 @@ impl BotEngine {
             if !timer.enabled || timer.message.trim().is_empty() {
                 continue;
             }
+            let lines = *tr.lines_since_fire.get(&timer.id).unwrap_or(&0);
             let last = tr
                 .last_fired
                 .entry(timer.id.clone())
                 .or_insert(self.started_at);
-            let lines = *tr.lines_since_fire.get(&timer.id).unwrap_or(&0);
             if now.duration_since(*last) >= Duration::from_secs(timer.interval_mins.max(1) * 60)
                 && lines >= timer.min_chat_lines
             {
@@ -1541,7 +1541,6 @@ impl BotEngine {
                     };
                 }
             }
-            rcd.insert(reward.id.clone(), now);
         }
 
         // Deduct local loyalty points atomically
@@ -1567,6 +1566,11 @@ impl BotEngine {
         let remaining = match deducted {
             Ok(rem) => {
                 self.loyalty_dirty.store(true, Ordering::SeqCst);
+                // Only start the cooldown once the redemption actually succeeds.
+                self.reward_cd
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(reward.id.clone(), now);
                 rem
             }
             Err(have) => {
@@ -2038,6 +2042,7 @@ mod tests {
             loyalty_dirty: Arc::new(AtomicBool::new(false)),
             redemptions: Arc::new(Mutex::new(VecDeque::new())),
             twitch: Arc::new(TwitchClient::new()),
+            youtube: Arc::new(YouTubeClient::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
             cmd_global_cd: Mutex::new(HashMap::new()),
@@ -2073,6 +2078,7 @@ mod tests {
             loyalty_dirty: Arc::new(AtomicBool::new(false)),
             redemptions: Arc::new(Mutex::new(VecDeque::new())),
             twitch: Arc::new(TwitchClient::new()),
+            youtube: Arc::new(YouTubeClient::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
             cmd_global_cd: Mutex::new(HashMap::new()),
@@ -2092,7 +2098,7 @@ mod tests {
         engine.adjust_viewer_points("alice", 250, "twitch").unwrap();
         let ok = engine.handle_chat_message(&test_msg("alice", "!redeem hydrate", &[]), &np, "Streamer");
         assert!(ok.action.is_some());
-        assert_eq!(ok.action.unwrap().action_type, "tts_alert");
+        assert_eq!(ok.action.unwrap().action_type, "sound_alert");
         assert_eq!(engine.get_viewer_points("alice"), 155); // 5 from first msg + 250 - 100
     }
 }
