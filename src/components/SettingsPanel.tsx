@@ -25,8 +25,6 @@ import {
 } from "lucide-react";
 import type {
   AppGlobalSettings,
-  BotConfig,
-  BotSnapshot,
   HwMicStatus,
   ReleaseEntry,
   StreamerModeStatus,
@@ -121,8 +119,9 @@ export default function SettingsPanel() {
   const [streamerStatus, setStreamerStatus] = useState<StreamerModeStatus | null>(null);
   const [autoFillCountdown, setAutoFillCountdown] = useState<number | null>(null);
   const [discordHelperMsg, setDiscordHelperMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [botCfg, setBotCfg] = useState<BotConfig | null>(null);
-  const [backupFolderInput, setBackupFolderInput] = useState("");
+  const [backupFolderInput, setBackupFolderInput] = useState(
+    () => settingsCache?.auto_backup_folder || ""
+  );
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMsg, setBackupMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
@@ -222,19 +221,15 @@ export default function SettingsPanel() {
     let cancelled = false;
     let hwInFlight = false;
     const loadFast = async () => {
-      const [s, sm, botSnap] = await Promise.all([
+      const [s, sm] = await Promise.all([
         invoke<AppGlobalSettings>("get_app_settings"),
         invoke<StreamerModeStatus>("get_streamer_mode_status").catch(() => null),
-        invoke<BotSnapshot>("get_bot_snapshot").catch(() => null),
       ]);
       if (!cancelled) {
         settingsCache = s;
         setCfg(s);
+        setBackupFolderInput(s.auto_backup_folder || "");
         if (sm) setStreamerStatus(sm);
-        if (botSnap) {
-          setBotCfg(botSnap.config);
-          setBackupFolderInput(botSnap.config.auto_backup_folder || "");
-        }
       }
     };
     const loadHw = () => {
@@ -342,13 +337,16 @@ export default function SettingsPanel() {
       const dateStamp = new Date().toISOString().slice(0, 10);
       const blob = new Blob([jsonText], { type: "application/json" });
       const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `streamer-kit-backup-${dateStamp}.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `streamer-kit-backup-${dateStamp}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
       setBackupMsg({
         ok: true,
         text: `Exported streamer-kit-backup-${dateStamp}.json (move into Google Drive / OneDrive to keep it safe across PC formats).`,
@@ -360,8 +358,15 @@ export default function SettingsPanel() {
     }
   };
 
+  const MAX_BACKUP_FILE_BYTES = 8 * 1024 * 1024;
+
   const handleRestoreBackupFile = async (file: File | null) => {
     if (!file || backupBusy) return;
+    if (file.size > MAX_BACKUP_FILE_BYTES) {
+      setBackupMsg({ ok: false, text: "Restore failed: Backup file exceeds the 8 MB safety limit." });
+      if (restoreInputRef.current) restoreInputRef.current.value = "";
+      return;
+    }
     setBackupBusy(true);
     setBackupMsg(null);
     try {
@@ -370,11 +375,7 @@ export default function SettingsPanel() {
       const fresh = await invoke<AppGlobalSettings>("get_app_settings");
       settingsCache = fresh;
       setCfg(fresh);
-      const freshBot = await invoke<BotSnapshot>("get_bot_snapshot").catch(() => null);
-      if (freshBot) {
-        setBotCfg(freshBot.config);
-        setBackupFolderInput(freshBot.config.auto_backup_folder || "");
-      }
+      setBackupFolderInput(fresh.auto_backup_folder || "");
       setBackupMsg({ ok: true, text: msg });
     } catch (e) {
       setBackupMsg({ ok: false, text: `Restore failed: ${String(e)}` });
@@ -390,16 +391,16 @@ export default function SettingsPanel() {
     setBackupMsg(null);
     try {
       const cleaned = backupFolderInput.trim();
-      const currentBot =
-        botCfg ?? (await invoke<BotSnapshot>("get_bot_snapshot")).config;
-      const nextBot: BotConfig = {
-        ...currentBot,
-        auto_backup_folder: cleaned,
-      };
-      const updatedSnap = await invoke<BotSnapshot>("update_bot_config", {
-        config: nextBot,
+      const currentSettings = cfg ?? (await invoke<AppGlobalSettings>("get_app_settings"));
+      const saved = await invoke<AppGlobalSettings>("update_app_settings", {
+        settings: {
+          ...currentSettings,
+          auto_backup_folder: cleaned,
+        },
       });
-      setBotCfg(updatedSnap.config);
+      settingsCache = saved;
+      setCfg(saved);
+      setBackupFolderInput(saved.auto_backup_folder || "");
       if (alsoWriteNow) {
         const writtenPath = await invoke<string>("save_backup_to_folder", {
           folderPath: cleaned,
@@ -957,8 +958,8 @@ export default function SettingsPanel() {
         </div>
 
         <p className="text-xs text-zinc-400 leading-relaxed">
-          Exports all of your Streamer Kit settings, AI Mic presets, Audio Router strips, Stream Chat config, Bot commands,
-          Timers, Rewards, and Viewer Loyalty Points into a single portable{" "}
+          Exports all of your Streamer Kit settings, AI Mic presets, Audio Router strips, Stream Chat config, and Now Playing
+          overlay preferences into a single portable{" "}
           <span className="font-mono text-zinc-200">streamer-kit-backup.json</span> file on your PC. Point the folder below to
           your synced <strong className="text-zinc-200">Google Drive for Desktop</strong> or{" "}
           <strong className="text-zinc-200">OneDrive</strong> folder so a clean Windows format never wipes your setup.
@@ -999,9 +1000,8 @@ export default function SettingsPanel() {
           <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
             <Lock className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
             <span>
-              <strong className="text-zinc-200">Zero-Secret Security:</strong> Your Twitch OAuth tokens and OBS WebSocket
-              password stay hardware-encrypted via Windows DPAPI on this PC and are{" "}
-              <strong className="text-emerald-300">never</strong> written into any <span className="font-mono">.json</span> backup.
+              <strong className="text-zinc-200">Automatic Exit Sync:</strong> Whenever you quit Streamer Kit cleanly, your latest
+              configuration is atomically written to <span className="font-mono">streamer-kit-backup.json</span> in this folder.
             </span>
           </div>
         </div>

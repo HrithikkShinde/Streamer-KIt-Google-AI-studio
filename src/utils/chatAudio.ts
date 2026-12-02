@@ -130,67 +130,6 @@ export function playHeadphoneChime(
   }
 }
 
-export function playBotSoundAlert(soundKey: string = "chime", volume: number = 0.55): void {
-  const ctx = getAudioContext();
-  if (!ctx) return;
-
-  const now = ctx.currentTime;
-  const vol = Math.max(0.05, Math.min(1.0, volume));
-  const key = soundKey.trim().toLowerCase();
-
-  try {
-    const playTone = (
-      type: OscillatorType,
-      freq: number,
-      startOffset: number,
-      duration: number,
-      peakGain: number
-    ) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, now + startOffset);
-      gain.gain.setValueAtTime(0.0008, now + startOffset);
-      gain.gain.linearRampToValueAtTime(vol * peakGain, now + startOffset + 0.012);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + startOffset + duration);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + startOffset);
-      osc.stop(now + startOffset + duration + 0.01);
-    };
-
-    if (key === "fanfare") {
-      // Celebratory 4-note triad arpeggio (great for "1st !" redemption)
-      playTone("triangle", 523.25, 0.0, 0.14, 0.28); // C5
-      playTone("triangle", 659.25, 0.09, 0.14, 0.28); // E5
-      playTone("triangle", 783.99, 0.18, 0.14, 0.3); // G5
-      playTone("triangle", 1046.5, 0.27, 0.32, 0.34); // C6
-      return;
-    }
-
-    if (key === "hype") {
-      // Punchy ascending synth chord burst
-      playTone("sawtooth", 392.0, 0.0, 0.12, 0.14);
-      playTone("sawtooth", 587.33, 0.07, 0.14, 0.16);
-      playTone("triangle", 880.0, 0.14, 0.26, 0.28);
-      return;
-    }
-
-    if (key === "retro") {
-      // 8-bit coin/power-up double jump
-      playTone("square", 987.77, 0.0, 0.08, 0.14); // B5
-      playTone("square", 1318.51, 0.075, 0.22, 0.16); // E6
-      return;
-    }
-
-    // Default: "chime" — warm studio bell
-    playTone("sine", 659.25, 0.0, 0.18, 0.26);
-    playTone("sine", 987.77, 0.08, 0.28, 0.24);
-  } catch {
-    // ignore Web Audio errors
-  }
-}
-
 /**
  * Strict visual highlight check: ONLY true when the streamer is directly @mentioned
  * or when a paid SUPERCHAT arrives (never highlights ordinary subscribers or bots!).

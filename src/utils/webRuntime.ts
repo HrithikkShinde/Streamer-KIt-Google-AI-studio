@@ -6,8 +6,6 @@ import type {
   AudioDeviceInfo,
   AudioRecoveryEvent,
   AvailableAppInfo,
-  BotConfig,
-  BotProcessResult,
   ChatConfig,
   ChatMessage,
   ChatOverlayState,
@@ -27,29 +25,77 @@ import type {
   SonarMicPreset,
   StreamerModeStatus,
   StripConfig,
-  TwitchAuthStatus,
-  TwitchCategoryOption,
-  TwitchChannelInfo,
-  TwitchCustomReward,
   UpdateCheckResult,
-  ViewerBalance,
-  YouTubeAuthStatus,
-  YouTubeBroadcastInfo,
 } from "../types";
-import {
-  createDefaultBotConfig,
-  DEFAULT_YOUTUBE_STATUS,
-  SandboxBotEngine,
-  validateBackupBundleJson,
-} from "./botEngine";
 
 const STORAGE_KEY_MIC = "streamer_kit_web_mic_v1";
 const STORAGE_KEY_ROUTER = "streamer_kit_web_router_v1";
 const STORAGE_KEY_CHAT = "streamer_kit_web_chat_v1";
 const STORAGE_KEY_MEDIA = "streamer_kit_web_media_v1";
 const STORAGE_KEY_APP = "streamer_kit_web_app_v1";
-const STORAGE_KEY_BOT = "streamer_kit_web_bot_v1";
-const STORAGE_KEY_LOYALTY = "streamer_kit_web_loyalty_v1";
+const MAX_BACKUP_BYTES = 8 * 1024 * 1024;
+
+export function validateBackupBundleJson(rawJson: string): Record<string, unknown> {
+  if (rawJson.length > MAX_BACKUP_BYTES) {
+    throw new Error("Backup file exceeds the 8 MB safety limit.");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch (e) {
+    throw new Error(`Invalid Streamer Kit backup JSON: ${String(e)}`, { cause: e });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid Streamer Kit backup JSON: root must be an object.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  const version = Number(obj.schema_version);
+  if (!Number.isInteger(version) || version <= 0 || version > 5) {
+    throw new Error(`Unsupported backup schema version ${String(obj.schema_version)}.`);
+  }
+  if (!obj.app_settings || typeof obj.app_settings !== "object" || Array.isArray(obj.app_settings)) {
+    throw new Error("Backup JSON is missing required app_settings.");
+  }
+  return obj;
+}
+
+const MAX_BACKUP_PATH_LEN = 260;
+
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function validateBackupFolderPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw new Error(
+      "Set a backup folder path first (for example, your Google Drive or OneDrive sync folder)."
+    );
+  }
+  if (trimmed.length > MAX_BACKUP_PATH_LEN || hasControlChar(trimmed)) {
+    throw new Error("Backup folder path contains invalid characters or exceeds 260 characters.");
+  }
+  if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) {
+    throw new Error(
+      "Network UNC paths are not allowed for auto-backup. Choose a local or synced drive folder (e.g. G:\\My Drive\\StreamerKit)."
+    );
+  }
+  if (trimmed.split(/[\\/]/).some((seg) => seg === "..")) {
+    throw new Error("Backup folder path cannot contain '..' traversal segments.");
+  }
+  const isWindowsAbs = /^[A-Za-z]:[\\/]/.test(trimmed);
+  const isPosixAbs = trimmed.startsWith("/");
+  if (!isWindowsAbs && !isPosixAbs) {
+    throw new Error(
+      "Please enter a full local folder path (for example: G:\\My Drive\\StreamerKit)."
+    );
+  }
+  return trimmed;
+}
 
 const BROWSER_LIVE_MIC = "Browser Microphone (Live Input)";
 const SYNTH_MIC_DEVICE = "Studio Voice Test Generator (Browser Sandbox)";
@@ -269,6 +315,7 @@ function defaultAppSettings(): AppGlobalSettings {
     streamer_mode_discord_hotkey: "Ctrl+Shift+Alt+F9",
     streamer_mode_auto_detect_obs_meld: false,
     streamer_mode_ensure_mic: true,
+    auto_backup_folder: "",
   };
 }
 
@@ -757,83 +804,6 @@ class WebSandboxRuntime {
 
   private trackIdx = 0;
   private nowPlaying: NowPlayingInfo = { ...DEMO_TRACKS[0] };
-  private botEngine: SandboxBotEngine;
-  private twitchStatus: TwitchAuthStatus = {
-    connected: false,
-    client_id: "",
-    user_id: "",
-    login: "",
-    display_name: "",
-    eventsub_connected: false,
-    last_error: null,
-  };
-  private demoChannelInfo: TwitchChannelInfo = {
-    broadcaster_id: "demo-1001",
-    broadcaster_login: "streamerkit_demo",
-    broadcaster_name: "StreamerKitDemo",
-    title: "Ranked Grind + Testing Streamer Kit Bot!",
-    game_id: "516575",
-    game_name: "VALORANT",
-    tags: ["English", "StreamerKit"],
-  };
-  private demoTwitchRewards: TwitchCustomReward[] = [
-    {
-      id: "tw-demo-skip",
-      title: "Skip Current Song",
-      cost: 500,
-      prompt: "Skip the currently playing Spotify / YT Music song!",
-      is_enabled: true,
-      is_paused: false,
-      is_user_input_required: false,
-      global_cooldown_seconds: 60,
-      max_per_stream: 0,
-      max_per_user_per_stream: 0,
-      background_color: "#5C0A34",
-    },
-    {
-      id: "tw-demo-hero",
-      title: "Pick My Hero",
-      cost: 5000,
-      prompt: "Tell me which hero / agent to play next match!",
-      is_enabled: true,
-      is_paused: false,
-      is_user_input_required: true,
-      global_cooldown_seconds: 300,
-      max_per_stream: 3,
-      max_per_user_per_stream: 1,
-      background_color: "#EC4899",
-    },
-    {
-      id: "tw-demo-first",
-      title: "1st !",
-      cost: 300,
-      prompt: "Claim 1st in chat today!",
-      is_enabled: true,
-      is_paused: false,
-      is_user_input_required: false,
-      global_cooldown_seconds: 0,
-      max_per_stream: 1,
-      max_per_user_per_stream: 1,
-      background_color: "#772CE8",
-    },
-  ];
-  private youtubeStatus: YouTubeAuthStatus = { ...DEFAULT_YOUTUBE_STATUS };
-  private demoYouTubeBroadcasts: YouTubeBroadcastInfo[] = [
-    {
-      id: "yt-bcast-h1",
-      title: "Live Ranked Grind (Horizontal 16:9)",
-      description: "Live on YouTube Horizontal — !commands in chat!",
-      live_chat_id: "demo-chat-h1",
-      life_cycle_status: "live",
-    },
-    {
-      id: "yt-bcast-v1",
-      title: "Live Ranked Grind — Shorts Vertical Feed",
-      description: "Live on YouTube Shorts!",
-      live_chat_id: "demo-chat-v1",
-      life_cycle_status: "live",
-    },
-  ];
 
   constructor() {
     this.micProfile = loadStorage(STORAGE_KEY_MIC, defaultMicProfile());
@@ -862,26 +832,6 @@ class WebSandboxRuntime {
     }));
     this.chatConfig = loadStorage(STORAGE_KEY_CHAT, defaultChatConfig());
     this.mediaConfig = loadStorage(STORAGE_KEY_MEDIA, defaultMediaConfig());
-    const loadedBotCfg = loadStorage(STORAGE_KEY_BOT, createDefaultBotConfig());
-    const loadedLoyalty = loadStorage<Record<string, ViewerBalance>>(STORAGE_KEY_LOYALTY, {
-      alexfps: {
-        username: "alexfps",
-        display_name: "AlexFPS",
-        platform: "twitch",
-        points: 620,
-        messages: 42,
-        last_seen_iso: new Date().toISOString(),
-      },
-      mayastreams: {
-        username: "mayastreams",
-        display_name: "MayaStreams",
-        platform: "yt-h",
-        points: 340,
-        messages: 25,
-        last_seen_iso: new Date().toISOString(),
-      },
-    });
-    this.botEngine = new SandboxBotEngine(loadedBotCfg, loadedLoyalty);
     this.chatOverlay = {
       visible: false,
       clickthrough: true,
@@ -892,41 +842,6 @@ class WebSandboxRuntime {
 
     this.bindGlobalHotkeys();
     this.startNowPlayingTicker();
-  }
-
-  private executeSandboxBotAction(res: BotProcessResult): void {
-    const action = res.action;
-    if (!action) return;
-    if (action.action_type === "mute_mic") {
-      const secs = Math.max(1, Math.min(300, action.duration_secs || 10));
-      const wasMuted = this.micMuted;
-      this.micMuted = true;
-      this.emit("mic-mute-changed", true);
-      if (!wasMuted && typeof window !== "undefined") {
-        window.setTimeout(() => {
-          this.micMuted = false;
-          this.emit("mic-mute-changed", false);
-        }, secs * 1000);
-      }
-    } else if (action.action_type === "tts_alert") {
-      this.emit("bot-tts-event", {
-        user: action.user,
-        text: action.tts_text || `${action.user} redeemed ${action.reward_title}`,
-        reward_title: action.reward_title,
-        timestamp: new Date().toISOString(),
-      });
-    } else if (action.action_type === "skip_song") {
-      this.trackIdx = (this.trackIdx + 1) % DEMO_TRACKS.length;
-      this.nowPlaying = { ...DEMO_TRACKS[this.trackIdx], is_playing: true, position_secs: 0 };
-      this.emit("media-update", this.getFilteredNowPlaying());
-    } else if (action.action_type === "sound_alert") {
-      this.emit("bot-sound-event", {
-        sound: (action.target || "chime").toLowerCase(),
-        user: action.user,
-        reward_title: action.reward_title,
-        timestamp: new Date().toISOString(),
-      });
-    }
   }
 
   private bindGlobalHotkeys(): void {
@@ -1871,8 +1786,12 @@ class WebSandboxRuntime {
         return { ...this.appSettings } as T;
 
       case "update_app_settings": {
-        const next = a.settings as AppGlobalSettings;
-        this.appSettings = { ...this.appSettings, ...next };
+        const next = { ...this.appSettings, ...(a.settings as AppGlobalSettings) };
+        const cleanedFolder = (next.auto_backup_folder ?? "").trim();
+        next.auto_backup_folder = cleanedFolder
+          ? validateBackupFolderPath(cleanedFolder)
+          : "";
+        this.appSettings = next;
         saveStorage(STORAGE_KEY_APP, this.appSettings);
         this.emit("app-settings-updated", this.appSettings);
         return { ...this.appSettings } as T;
@@ -2421,292 +2340,7 @@ class WebSandboxRuntime {
         return filtered as T;
       }
 
-      // --- Unified Bot, Rewards, Stream Control & Full Backup ---
-      case "get_bot_snapshot":
-        return this.botEngine.getSnapshot(this.twitchStatus, this.youtubeStatus) as T;
-
-      case "update_bot_config": {
-        const nextCfg = a.config as BotConfig;
-        this.botEngine.updateConfig(nextCfg);
-        saveStorage(STORAGE_KEY_BOT, this.botEngine.config);
-        this.emit("bot-updated", null);
-        return this.botEngine.getSnapshot(this.twitchStatus, this.youtubeStatus) as T;
-      }
-
-      case "save_bot_obs_password":
-        return (String(a.password ?? "").trim()
-          ? "OBS WebSocket password encrypted locally (Windows DPAPI on Desktop)."
-          : "OBS WebSocket password cleared.") as T;
-
-      case "simulate_bot_chat": {
-        const role = String(a.role ?? "everyone").toLowerCase();
-        const badges =
-          role === "broadcaster"
-            ? ["broadcaster"]
-            : role === "mod"
-            ? ["mod"]
-            : role === "vip"
-            ? ["vip"]
-            : role === "sub"
-            ? ["subscriber"]
-            : [];
-        const msg: ChatMessage = {
-          id: `sim-${Date.now()}`,
-          platform: String(a.platform ?? "twitch"),
-          author: String(a.author ?? "TestViewer").trim() || "TestViewer",
-          color: "#818cf8",
-          text: String(a.text ?? ""),
-          badges,
-          timestamp: new Date().toISOString(),
-        };
-        const res = this.botEngine.handleChatMessage(
-          msg,
-          this.getFilteredNowPlaying(),
-          this.chatConfig.streamer_name || ""
-        );
-        this.executeSandboxBotAction(res);
-        saveStorage(STORAGE_KEY_BOT, this.botEngine.config);
-        saveStorage(STORAGE_KEY_LOYALTY, this.botEngine.loyalty);
-        this.emit("bot-updated", null);
-        return res as T;
-      }
-
-      case "trigger_bot_reward_test": {
-        const rewardId = String(a.rewardId ?? a.reward_id ?? "");
-        const testUser = String(a.testUser ?? a.test_user ?? "TestViewer");
-        const testInput = String(a.testInput ?? a.test_input ?? "Hello from Streamer Kit!");
-        const res = this.botEngine.triggerRewardTest(
-          rewardId,
-          testUser,
-          testInput,
-          this.getFilteredNowPlaying()
-        );
-        this.executeSandboxBotAction(res);
-        this.emit("bot-updated", null);
-        return res as T;
-      }
-
-      case "adjust_viewer_points": {
-        const username = String(a.username ?? "");
-        const delta = Number(a.delta ?? 0);
-        const platform = String(a.platform ?? "twitch");
-        const bal = this.botEngine.adjustPoints(username, delta, platform);
-        saveStorage(STORAGE_KEY_LOYALTY, this.botEngine.loyalty);
-        this.emit("bot-updated", null);
-        return bal as T;
-      }
-
-      case "reset_bot_counters": {
-        this.botEngine.resetCounters();
-        saveStorage(STORAGE_KEY_BOT, this.botEngine.config);
-        this.emit("bot-updated", null);
-        return this.botEngine.getSnapshot(this.twitchStatus, this.youtubeStatus) as T;
-      }
-
-      case "get_twitch_auth_status":
-        return { ...this.twitchStatus } as T;
-
-      case "twitch_start_device_auth": {
-        const clientId = String(a.clientId ?? a.client_id ?? "").trim();
-        if (clientId.length < 10) {
-          throw new Error("Enter a Twitch Client ID (10+ characters) to start Device Code Flow.");
-        }
-        return {
-          device_code: `demo-dev-${Date.now()}`,
-          user_code: "SKIT-2026",
-          verification_uri: "https://www.twitch.tv/activate",
-          expires_in: 1800,
-          interval: 3,
-        } as T;
-      }
-
-      case "twitch_poll_device_auth": {
-        const clientId = String(a.clientId ?? a.client_id ?? "").trim();
-        this.twitchStatus = {
-          connected: true,
-          client_id: clientId,
-          user_id: "demo-1001",
-          login: this.demoChannelInfo.broadcaster_login,
-          display_name: this.demoChannelInfo.broadcaster_name,
-          eventsub_connected: true,
-          last_error: null,
-        };
-        this.emit("bot-updated", null);
-        return { ...this.twitchStatus } as T;
-      }
-
-      case "twitch_disconnect": {
-        this.twitchStatus = {
-          connected: false,
-          client_id: "",
-          user_id: "",
-          login: "",
-          display_name: "",
-          eventsub_connected: false,
-          last_error: null,
-        };
-        this.emit("bot-updated", null);
-        return { ...this.twitchStatus } as T;
-      }
-
-      case "twitch_get_channel_info":
-        return { ...this.demoChannelInfo } as T;
-
-      case "twitch_search_categories": {
-        const q = String(a.query ?? "").trim().toLowerCase();
-        const catalog: TwitchCategoryOption[] = [
-          { id: "509658", name: "Just Chatting", box_art_url: "" },
-          { id: "516575", name: "VALORANT", box_art_url: "" },
-          { id: "32399", name: "Counter-Strike 2", box_art_url: "" },
-          { id: "21779", name: "League of Legends", box_art_url: "" },
-          { id: "27471", name: "Minecraft", box_art_url: "" },
-          { id: "32982", name: "Grand Theft Auto V", box_art_url: "" },
-          { id: "511224", name: "Apex Legends", box_art_url: "" },
-          { id: "33214", name: "Fortnite", box_art_url: "" },
-        ];
-        return catalog.filter((c) => !q || c.name.toLowerCase().includes(q)) as T;
-      }
-
-      case "twitch_update_channel_info": {
-        const title = String(a.title ?? "").trim();
-        const gameId = String(a.gameId ?? a.game_id ?? "").trim();
-        if (title) this.demoChannelInfo = { ...this.demoChannelInfo, title };
-        if (gameId) {
-          const map: Record<string, string> = {
-            "509658": "Just Chatting",
-            "516575": "VALORANT",
-            "32399": "Counter-Strike 2",
-            "21779": "League of Legends",
-            "27471": "Minecraft",
-            "32982": "Grand Theft Auto V",
-            "511224": "Apex Legends",
-            "33214": "Fortnite",
-          };
-          this.demoChannelInfo = {
-            ...this.demoChannelInfo,
-            game_id: gameId,
-            game_name: map[gameId] || gameId,
-          };
-        }
-        return undefined as T;
-      }
-
-      case "twitch_list_custom_rewards":
-        return [...this.demoTwitchRewards] as T;
-
-      case "twitch_sync_reward": {
-        const rewardId = String(a.rewardId ?? a.reward_id ?? "");
-        const rew = this.botEngine.config.rewards.find((r) => r.id === rewardId);
-        if (!rew) throw new Error("Reward not found.");
-        const tid = rew.twitch_reward_id || `tw-rew-${Date.now()}`;
-        const synced: TwitchCustomReward = {
-          id: tid,
-          title: rew.title,
-          cost: rew.cost,
-          prompt: rew.prompt,
-          is_enabled: rew.enabled,
-          is_paused: Boolean(rew.is_paused),
-          is_user_input_required: rew.require_input,
-          global_cooldown_seconds: rew.cooldown_secs,
-          max_per_stream: rew.max_per_stream ?? 0,
-          max_per_user_per_stream: rew.max_per_user_per_stream ?? 0,
-          background_color: rew.background_color,
-        };
-        rew.twitch_reward_id = tid;
-        this.demoTwitchRewards = [
-          ...this.demoTwitchRewards.filter((x) => x.id !== tid),
-          synced,
-        ];
-        saveStorage(STORAGE_KEY_BOT, this.botEngine.config);
-        this.emit("bot-updated", null);
-        return synced as T;
-      }
-
-      case "twitch_import_rewards": {
-        this.botEngine.importTwitchRewards(this.demoTwitchRewards);
-        saveStorage(STORAGE_KEY_BOT, this.botEngine.config);
-        this.emit("bot-updated", null);
-        return this.botEngine.getSnapshot(this.twitchStatus, this.youtubeStatus) as T;
-      }
-
-      case "twitch_delete_reward": {
-        const rewardId = String(a.rewardId ?? a.reward_id ?? "");
-        const tid = String(a.twitchRewardId ?? a.twitch_reward_id ?? "");
-        this.demoTwitchRewards = this.demoTwitchRewards.filter((x) => x.id !== tid);
-        const rew = this.botEngine.config.rewards.find((r) => r.id === rewardId);
-        if (rew) rew.twitch_reward_id = null;
-        saveStorage(STORAGE_KEY_BOT, this.botEngine.config);
-        this.emit("bot-updated", null);
-        return undefined as T;
-      }
-
-      case "twitch_send_test_message":
-        return undefined as T;
-
-      case "get_youtube_auth_status":
-        return { ...this.youtubeStatus } as T;
-
-      case "youtube_connect_oauth": {
-        const clientId = String(a.clientId ?? a.client_id ?? "").trim();
-        if (clientId.length < 16) {
-          throw new Error(
-            "Enter a valid Google OAuth Desktop Client ID (ends with .apps.googleusercontent.com)."
-          );
-        }
-        this.youtubeStatus = {
-          connected: true,
-          client_id: clientId,
-          channel_id: "UC_demo_streamerkit",
-          channel_title: this.chatConfig.streamer_name?.trim() || "StreamerKit YT",
-          quota_used_today: 51,
-          quota_daily_limit: 10000,
-          last_error: null,
-        };
-        this.emit("bot-updated", null);
-        return { ...this.youtubeStatus } as T;
-      }
-
-      case "youtube_disconnect": {
-        this.youtubeStatus = { ...DEFAULT_YOUTUBE_STATUS };
-        this.emit("bot-updated", null);
-        return { ...this.youtubeStatus } as T;
-      }
-
-      case "youtube_list_broadcasts":
-        return this.youtubeStatus.connected ? ([...this.demoYouTubeBroadcasts] as T) : ([] as T);
-
-      case "youtube_update_broadcast": {
-        const bid = String(a.broadcastId ?? a.broadcast_id ?? "").trim();
-        const title = String(a.title ?? "").trim();
-        const description = a.description !== undefined && a.description !== null ? String(a.description) : undefined;
-        if (!bid || !title) {
-          throw new Error("Select a YouTube broadcast and enter a title.");
-        }
-        this.demoYouTubeBroadcasts = this.demoYouTubeBroadcasts.map((b) =>
-          b.id === bid
-            ? { ...b, title, description: description !== undefined ? description : b.description }
-            : b
-        );
-        this.youtubeStatus = {
-          ...this.youtubeStatus,
-          quota_used_today: Math.min(10000, this.youtubeStatus.quota_used_today + 51),
-        };
-        this.emit("bot-updated", null);
-        return undefined as T;
-      }
-
-      case "youtube_send_test_message": {
-        if (!this.youtubeStatus.connected) {
-          throw new Error("Connect YouTube first.");
-        }
-        this.youtubeStatus = {
-          ...this.youtubeStatus,
-          quota_used_today: Math.min(10000, this.youtubeStatus.quota_used_today + 50),
-        };
-        this.emit("bot-updated", null);
-        return undefined as T;
-      }
-
+      // --- Full Backup & Folder Sync ---
       case "export_full_backup": {
         const bundle = {
           schema_version: 1,
@@ -2717,8 +2351,6 @@ class WebSandboxRuntime {
           router_config: this.routerConfig,
           chat_config: this.chatConfig,
           media_config: this.mediaConfig,
-          bot_config: this.botEngine.config,
-          loyalty_balances: this.botEngine.loyalty,
         };
         return JSON.stringify(bundle, null, 2) as T;
       }
@@ -2727,7 +2359,15 @@ class WebSandboxRuntime {
         const raw = String(a.backupJson ?? a.backup_json ?? "");
         const obj = validateBackupBundleJson(raw);
         if (obj.app_settings) {
-          this.appSettings = { ...this.appSettings, ...(obj.app_settings as AppGlobalSettings) };
+          const mergedSettings = {
+            ...this.appSettings,
+            ...(obj.app_settings as AppGlobalSettings),
+          };
+          const cleanedFolder = (mergedSettings.auto_backup_folder ?? "").trim();
+          mergedSettings.auto_backup_folder = cleanedFolder
+            ? validateBackupFolderPath(cleanedFolder)
+            : "";
+          this.appSettings = mergedSettings;
           saveStorage(STORAGE_KEY_APP, this.appSettings);
         }
         if (obj.mic_profile) {
@@ -2746,24 +2386,17 @@ class WebSandboxRuntime {
           this.mediaConfig = obj.media_config as MediaConfig;
           saveStorage(STORAGE_KEY_MEDIA, this.mediaConfig);
         }
-        if (obj.bot_config) {
-          this.botEngine.updateConfig(obj.bot_config as BotConfig);
-          saveStorage(STORAGE_KEY_BOT, this.botEngine.config);
-        }
-        if (obj.loyalty_balances && typeof obj.loyalty_balances === "object") {
-          this.botEngine.loyalty = obj.loyalty_balances as Record<string, ViewerBalance>;
-          saveStorage(STORAGE_KEY_LOYALTY, this.botEngine.loyalty);
-        }
-        this.emit("app-settings-updated", null);
-        this.emit("bot-updated", null);
+        this.emit("app-settings-updated", this.appSettings);
+        this.emit("mic-settings-updated", this.micProfile.settings);
+        this.emit("chat-config-updated", this.chatConfig);
+        this.emit("media-config-updated", this.mediaConfig);
         return `Restored Streamer Kit backup (exported ${String(obj.exported_at || "unknown")}).` as T;
       }
 
       case "save_backup_to_folder": {
-        const folder = String(a.folderPath ?? a.folder_path ?? this.botEngine.config.auto_backup_folder ?? "").trim();
-        if (!folder) {
-          throw new Error("Enter your Google Drive / OneDrive sync folder path first.");
-        }
+        const folder = validateBackupFolderPath(
+          String(a.folderPath ?? a.folder_path ?? this.appSettings.auto_backup_folder ?? "")
+        );
         return `${folder.replace(/[\\/]+$/, "")}\\streamer-kit-backup.json (saved in Desktop app; use Download .json in browser preview)` as T;
       }
 

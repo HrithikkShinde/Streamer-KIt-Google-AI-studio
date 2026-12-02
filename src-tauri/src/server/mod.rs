@@ -678,7 +678,7 @@ async fn now_playing_overlay_html() -> Html<&'static str> {
     tpos.textContent = fmt(livePos);
     tdur.textContent = fmt(liveDur);
   }
-  setInterval(renderProgress, 500);
+  const progressTimer = setInterval(renderProgress, 500);
 
   const ALLOWED_THEMES = { glass: true, pill: true, vinyl: true };
   const ALLOWED_PLATS = { spotify: true, ytmusic: true, other: true };
@@ -750,6 +750,7 @@ async fn now_playing_overlay_html() -> Html<&'static str> {
     };
   }
   window.addEventListener('beforeunload', () => {
+    clearInterval(progressTimer);
     if (reconnectTimer !== null) clearTimeout(reconnectTimer);
     if (activeWs) { try { activeWs.close(); } catch (_e) {} }
   });

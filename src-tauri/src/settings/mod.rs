@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+const MAX_BACKUP_BYTES: usize = 8 * 1024 * 1024;
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -46,6 +48,8 @@ pub struct AppGlobalSettings {
     pub streamer_mode_auto_detect_obs_meld: bool,
     #[serde(default = "default_true")]
     pub streamer_mode_ensure_mic: bool,
+    #[serde(default)]
+    pub auto_backup_folder: String,
 }
 
 impl Default for AppGlobalSettings {
@@ -64,6 +68,7 @@ impl Default for AppGlobalSettings {
             streamer_mode_discord_hotkey: default_discord_hotkey(),
             streamer_mode_auto_detect_obs_meld: false,
             streamer_mode_ensure_mic: true,
+            auto_backup_folder: String::new(),
         }
     }
 }
@@ -178,6 +183,10 @@ impl AppSettingsManager {
         if parse_discord_hotkey_vks(&next.streamer_mode_discord_hotkey).is_none() {
             next.streamer_mode_discord_hotkey = default_discord_hotkey();
         }
+        next.auto_backup_folder = next.auto_backup_folder.trim().to_string();
+        if !next.auto_backup_folder.is_empty() {
+            let _ = validate_backup_folder_path(&next.auto_backup_folder)?;
+        }
         let prev_launch = self
             .inner
             .lock()
@@ -202,6 +211,86 @@ impl AppSettingsManager {
             }
         }
     }
+}
+
+/// Versioned full-app JSON backup snapshot for Streamer Kit configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullBackupBundle {
+    pub schema_version: u32,
+    pub exported_at: String,
+    pub app_version: String,
+    pub app_settings: AppGlobalSettings,
+    pub mic_profile: crate::mic::PersistedMicProfile,
+    pub router_config: crate::router::RouterPersistedConfig,
+    pub chat_config: crate::chat::ChatConfig,
+    pub media_config: crate::media::MediaConfig,
+}
+
+pub fn parse_backup_json(raw_json: &str) -> Result<FullBackupBundle, String> {
+    if raw_json.len() > MAX_BACKUP_BYTES {
+        return Err("Backup file exceeds the 8 MB safety limit.".into());
+    }
+    let bundle: FullBackupBundle = serde_json::from_str(raw_json)
+        .map_err(|e| format!("Invalid Streamer Kit backup JSON: {e}"))?;
+    if bundle.schema_version == 0 || bundle.schema_version > 5 {
+        return Err(format!(
+            "Unsupported backup schema version {}.",
+            bundle.schema_version
+        ));
+    }
+    Ok(bundle)
+}
+
+/// Strictly validates a local backup directory path, rejecting relative paths, parent-directory
+/// traversal (`..`), control characters, and Windows UNC/device paths (`\\server\share`).
+pub fn validate_backup_folder_path(folder_path: &str) -> Result<PathBuf, String> {
+    let trimmed = folder_path.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Set a backup folder path first (for example, your Google Drive or OneDrive sync folder)."
+                .into(),
+        );
+    }
+    if trimmed.len() > 260 || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Backup folder path contains invalid characters or exceeds 260 characters.".into());
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(
+            "Network UNC paths are not allowed for auto-backup. Choose a local or synced drive folder (e.g. G:\\My Drive\\StreamerKit)."
+                .into(),
+        );
+    }
+    if trimmed
+        .split(['\\', '/'])
+        .any(|segment| segment == "..")
+    {
+        return Err("Backup folder path cannot contain '..' traversal segments.".into());
+    }
+    let dir = Path::new(trimmed);
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(
+            "Please enter a full local folder path (for example: G:\\My Drive\\StreamerKit)."
+                .into(),
+        );
+    }
+    Ok(dir.to_path_buf())
+}
+
+/// Atomically writes `streamer-kit-backup.json` into a user-selected local/Google Drive/OneDrive folder.
+pub fn write_backup_to_folder(folder_path: &str, bundle: &FullBackupBundle) -> Result<String, String> {
+    let dir = validate_backup_folder_path(folder_path)?;
+    if dir.exists() && !dir.is_dir() {
+        return Err("The chosen path points to a file instead of a folder.".into());
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Could not access backup folder '{}': {e}", dir.display()))?;
+    let target = dir.join("streamer-kit-backup.json");
+    atomic_write_json(&target, bundle)?;
+    Ok(target.display().to_string())
 }
 
 fn is_virtual_capture_name(name: &str) -> bool {
@@ -724,6 +813,23 @@ mod tests {
         assert!(parse_discord_hotkey_vks("Ctrl+Shift").is_none(), "must require a primary key");
         assert!(parse_discord_hotkey_vks("Ctrl+F25").is_none(), "out of range F-key");
         assert!(parse_discord_hotkey_vks("Ctrl+A+B").is_none(), "reject multiple primary keys");
+    }
+
+    #[test]
+    fn backup_folder_validator_rejects_unc_and_traversal() {
+        assert!(validate_backup_folder_path("").is_err());
+        assert!(validate_backup_folder_path("relative/folder").is_err());
+        assert!(validate_backup_folder_path("\\\\attacker\\share\\kit").is_err());
+        assert!(validate_backup_folder_path("//attacker/share/kit").is_err());
+        assert!(validate_backup_folder_path("/tmp/streamerkit/../etc").is_err());
+        assert!(validate_backup_folder_path("/tmp/streamerkit\0bad").is_err());
+        assert!(validate_backup_folder_path("/tmp/streamerkit").is_ok());
+    }
+
+    #[test]
+    fn parse_backup_json_rejects_invalid_and_unsupported_versions() {
+        assert!(parse_backup_json("not json").is_err());
+        assert!(parse_backup_json(r#"{"schema_version":99}"#).is_err());
     }
 }
 

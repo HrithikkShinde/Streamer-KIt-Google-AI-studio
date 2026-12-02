@@ -4,6 +4,8 @@ import {
   parseTwitchIrcLine,
   isChatMessageBlocked,
   getWebSandboxRuntime,
+  validateBackupBundleJson,
+  validateBackupFolderPath,
 } from "../webRuntime";
 import {
   isDirectMentionOrSuperChat,
@@ -11,11 +13,6 @@ import {
   ensureReadableAuthorColor,
 } from "../chatAudio";
 import { preloadGlobalEmotes, renderTextWithEmotes } from "../emotes";
-import {
-  SandboxBotEngine,
-  evaluateBotTemplate,
-  validateBackupBundleJson,
-} from "../botEngine";
 import type { ChatConfig, ChatMessage, MicDspSettings, RouterState, UpdateCheckResult } from "../../types";
 
 function makeMsg(overrides: Partial<ChatMessage> = {}): ChatMessage {
@@ -231,119 +228,7 @@ describe("Emote preload validation", () => {
   });
 });
 
-function makeNowPlaying(overrides: Partial<{ title: string; artist: string; is_playing: boolean }> = {}) {
-  return {
-    title: overrides.title ?? "Nothing Playing",
-    artist: overrides.artist ?? "",
-    album: "",
-    source_app: "Spotify.exe",
-    platform: "spotify",
-    is_playing: overrides.is_playing ?? false,
-    position_secs: 0,
-    duration_secs: 180,
-    thumbnail_data_url: null,
-  };
-}
-
-describe("Unified Bot Engine, Loyalty & Backup validation", () => {
-  it("evaluates template variables and increments counters safely", () => {
-    const out = evaluateBotTemplate(
-      "Hey $(user)! Playing $(nowplaying) | Count: $(count +1) | Arg: $(1) | Rest: $(query)",
-      {
-        user: "AceViewer",
-        args: ["Valorant", "Ranked", "Grind"],
-        platform: "twitch",
-        nowPlaying: makeNowPlaying({
-          title: "Harder Better Faster Stronger",
-          artist: "Daft Punk",
-          is_playing: true,
-        }),
-        uptimeSecs: 4320,
-        viewerPoints: 120,
-        currencyName: "Coins",
-        cmdList: "!uptime, !song",
-        counter: 7,
-      }
-    );
-    expect(out.counter).toBe(8);
-    expect(out.rendered).toBe(
-      "Hey AceViewer! Playing Harder Better Faster Stronger - Daft Punk | Count: 8 | Arg: Valorant | Rest: Valorant Ranked Grind"
-    );
-  });
-
-  it("enforces moderator permissions on !addcom / !delcom and executes custom commands", () => {
-    const engine = new SandboxBotEngine();
-    const song = makeNowPlaying({ title: "Midnight City", artist: "M83", is_playing: true });
-
-    const viewerTry = engine.handleChatMessage(
-      makeMsg({ author: "RegularViewer", text: "!addcom !specs RTX 4080 + Ryzen 9", badges: [] }),
-      song,
-      "Hrithik"
-    );
-    expect(viewerTry.config_changed).toBe(false);
-    expect(viewerTry.reply?.toLowerCase()).toContain("moderator");
-
-    const modAdd = engine.handleChatMessage(
-      makeMsg({ author: "ModHelper", text: "!addcom !specs RTX 4080 + Ryzen 9", badges: ["moderator"] }),
-      song,
-      "Hrithik"
-    );
-    expect(modAdd.matched).toBe(true);
-    expect(modAdd.config_changed).toBe(true);
-    expect(modAdd.reply).toContain("!specs");
-
-    const runCmd = engine.handleChatMessage(
-      makeMsg({ author: "RegularViewer", text: "!specs", badges: [] }),
-      song,
-      "Hrithik"
-    );
-    expect(runCmd.matched).toBe(true);
-    expect(runCmd.reply).toBe("RTX 4080 + Ryzen 9");
-
-    const modDel = engine.handleChatMessage(
-      makeMsg({ author: "ModHelper", text: "!delcom !specs", badges: ["moderator"] }),
-      song,
-      "Hrithik"
-    );
-    expect(modDel.matched).toBe(true);
-    expect(modDel.config_changed).toBe(true);
-  });
-
-  it("handles loyalty wallet points, insufficient balance checks, and !redeem actions", () => {
-    const engine = new SandboxBotEngine();
-    const song = makeNowPlaying();
-
-    // Viewer starts with 0 points, chatting grants passive loyalty points (5 default)
-    engine.handleChatMessage(makeMsg({ author: "LoyalFan", text: "first message!" }), song, "Hrithik");
-    const balCheck = engine.handleChatMessage(
-      makeMsg({ author: "LoyalFan", text: "!points" }),
-      song,
-      "Hrithik"
-    );
-    expect(balCheck.reply).toContain("5");
-
-    // Trying to redeem a 500-point mute reward fails cleanly
-    const tooPoor = engine.handleChatMessage(
-      makeMsg({ author: "LoyalFan", text: "!redeem mute" }),
-      song,
-      "Hrithik"
-    );
-    expect(tooPoor.matched).toBe(true);
-    expect(tooPoor.action).toBeUndefined();
-    expect(tooPoor.reply).toContain("need");
-
-    // Grant points and redeem successfully
-    engine.adjustPoints("LoyalFan", 1000, "twitch");
-    const redeemed = engine.handleChatMessage(
-      makeMsg({ author: "LoyalFan", text: "!redeem mute" }),
-      song,
-      "Hrithik"
-    );
-    expect(redeemed.matched).toBe(true);
-    expect(redeemed.action?.action_type).toBe("mute_mic");
-    expect(redeemed.redemption_entry?.status).toBe("fulfilled");
-  });
-
+describe("Backup bundle validation & roundtrip", () => {
   it("validates FullBackupBundle JSON and rejects malformed or unsupported versions", () => {
     expect(() => validateBackupBundleJson("not json")).toThrow();
     expect(() => validateBackupBundleJson(JSON.stringify({ schema_version: 99 }))).toThrow();
@@ -354,148 +239,56 @@ describe("Unified Bot Engine, Loyalty & Backup validation", () => {
         schema_version: 1,
         exported_at: "2026-12-01T00:00:00.000Z",
         app_version: "0.1.0",
-        app_settings: { close_to_tray: true },
+        app_settings: { close_to_tray: true, auto_backup_folder: "G:\\My Drive\\StreamerKit" },
         mic_profile: { settings: {} },
         router_config: { strips: [] },
         chat_config: { twitch_channel: "demo" },
         media_config: { filter_mode: "all" },
-        bot_config: { enabled: true, commands: [], timers: [], rewards: [] },
-        loyalty_balances: {},
       })
     );
     expect(valid.schema_version).toBe(1);
     expect(valid.app_version).toBe("0.1.0");
   });
 
-  it("triggers skip_song and sound_alert rewards and blocks paused rewards from redemption", () => {
-    const engine = new SandboxBotEngine();
-    const song = makeNowPlaying({ title: "Midnight City", artist: "M83", is_playing: true });
-
-    const skipTest = engine.triggerRewardTest("rew-skip-song", "DJViewer", "", song);
-    expect(skipTest.matched).toBe(true);
-    expect(skipTest.action?.action_type).toBe("skip_song");
-
-    const firstTest = engine.triggerRewardTest("rew-first", "EarlyBird", "", song);
-    expect(firstTest.matched).toBe(true);
-    expect(firstTest.action?.action_type).toBe("sound_alert");
-    expect(firstTest.action?.target).toBe("fanfare");
-
-    // Pausing a reward prevents redemption until resumed
-    engine.adjustPoints("EarlyBird", 5000, "twitch");
-    engine.updateConfig({
-      ...engine.config,
-      rewards: engine.config.rewards.map((r) =>
-        r.id === "rew-first" ? { ...r, is_paused: true } : r
-      ),
-    });
-    const pausedTry = engine.handleChatMessage(
-      makeMsg({ author: "EarlyBird", text: "!redeem first" }),
-      song,
-      "Hrithik"
-    );
-    expect(pausedTry.action).toBeUndefined();
-    expect(pausedTry.reply?.toLowerCase()).toContain("unknown reward");
-  });
-
-  it("imports Twitch Channel Points rewards without duplicating existing tiles and normalizes timer targets", () => {
-    const engine = new SandboxBotEngine();
-    const initialCount = engine.config.rewards.length;
-
-    const touched = engine.importTwitchRewards([
-      {
-        id: "tw-100",
-        title: "Skip Current Song",
-        cost: 750,
-        prompt: "Updated cost from Twitch",
-        is_enabled: true,
-        is_paused: false,
-        is_user_input_required: false,
-        global_cooldown_seconds: 90,
-        max_per_stream: 5,
-        max_per_user_per_stream: 2,
-        background_color: "#5C0A34",
-      },
-      {
-        id: "tw-200",
-        title: "Pick My Hero",
-        cost: 5000,
-        prompt: "Choose my next agent!",
-        is_enabled: true,
-        is_paused: false,
-        is_user_input_required: true,
-        global_cooldown_seconds: 300,
-        max_per_stream: 2,
-        max_per_user_per_stream: 1,
-        background_color: "#EC4899",
-      },
-    ]);
-
-    expect(touched).toBe(2);
-    expect(engine.config.rewards.length).toBe(initialCount + 1);
-    const updatedSkip = engine.config.rewards.find((r) => r.twitch_reward_id === "tw-100");
-    expect(updatedSkip?.cost).toBe(750);
-    expect(updatedSkip?.max_per_stream).toBe(5);
-    expect(updatedSkip?.action_type).toBe("skip_song");
-
-    const importedHero = engine.config.rewards.find((r) => r.twitch_reward_id === "tw-200");
-    expect(importedHero?.title).toBe("Pick My Hero");
-    expect(importedHero?.require_input).toBe(true);
-
-    // Timer target_platforms filters invalid entries and defaults safely
-    const normalized = engine.updateConfig({
-      ...engine.config,
-      timers: [
-        {
-          id: "t-iso",
-          name: "YT Only",
-          message: "Subscribe on YouTube!",
-          interval_mins: 20,
-          min_chat_lines: 5,
-          enabled: true,
-          target_platforms: ["yt-h", "yt-v", "invalid-platform"],
-        },
-        {
-          id: "t-empty",
-          name: "Fallback Twitch",
-          message: "Follow on Twitch!",
-          interval_mins: 15,
-          min_chat_lines: 3,
-          enabled: true,
-          target_platforms: [],
-        },
-      ],
-    });
-    expect(normalized.timers[0].target_platforms).toEqual(["yt-h", "yt-v"]);
-    expect(normalized.timers[1].target_platforms).toEqual(["twitch"]);
-  });
-
-  it("supports YouTube single-account connect, broadcast updates, and Twitch reward import in WebSandboxRuntime", async () => {
+  it("exports and restores backup JSON via WebSandboxRuntime without bot state", async () => {
     const rt = getWebSandboxRuntime();
-    const ytStatus = await rt.invoke<{ connected: boolean; quota_used_today: number }>(
-      "youtube_connect_oauth",
-      { clientId: "1234567890-demo.apps.googleusercontent.com" }
+    const exported = await rt.invoke<string>("export_full_backup");
+    const parsed = validateBackupBundleJson(exported);
+    expect(parsed.bot_config).toBeUndefined();
+    expect(parsed.loyalty_balances).toBeUndefined();
+
+    const msg = await rt.invoke<string>("import_full_backup", { backupJson: exported });
+    expect(msg).toContain("Restored Streamer Kit backup");
+  });
+
+  it("rejects UNC network shares, traversal segments, control chars, and relative paths for auto-backup", async () => {
+    expect(() => validateBackupFolderPath("")).toThrow();
+    expect(() => validateBackupFolderPath("relative\\folder")).toThrow();
+    expect(() => validateBackupFolderPath("\\\\attacker\\share\\kit")).toThrow();
+    expect(() => validateBackupFolderPath("//attacker/share/kit")).toThrow();
+    expect(() => validateBackupFolderPath("G:\\My Drive\\..\\Windows")).toThrow();
+    expect(() => validateBackupFolderPath("G:\\My Drive\\bad\0path")).toThrow();
+    expect(validateBackupFolderPath("  G:\\My Drive\\StreamerKit  ")).toBe(
+      "G:\\My Drive\\StreamerKit"
     );
-    expect(ytStatus.connected).toBe(true);
 
-    const bcasts = await rt.invoke<{ id: string; title: string }[]>("youtube_list_broadcasts");
-    expect(bcasts.length).toBeGreaterThanOrEqual(2);
+    const rt = getWebSandboxRuntime();
+    await expect(
+      rt.invoke("save_backup_to_folder", { folderPath: "\\\\evil\\share" })
+    ).rejects.toThrow(/UNC/i);
 
-    await rt.invoke("youtube_update_broadcast", {
-      broadcastId: bcasts[0].id,
-      title: "Updated Ranked Stream Title",
-      description: "Testing live update",
-    });
-    const afterBcasts = await rt.invoke<{ id: string; title: string }[]>("youtube_list_broadcasts");
-    expect(afterBcasts[0].title).toBe("Updated Ranked Stream Title");
-
-    const importedSnap = await rt.invoke<{ config: { rewards: { title: string }[] } }>(
-      "twitch_import_rewards"
-    );
-    expect(importedSnap.config.rewards.some((r) => r.title === "Pick My Hero")).toBe(true);
-
-    const disconnected = await rt.invoke<{ connected: boolean }>("youtube_disconnect");
-    expect(disconnected.connected).toBe(false);
+    const seenEvents: string[] = [];
+    const u1 = await rt.listen("mic-settings-updated", () => seenEvents.push("mic"));
+    const u2 = await rt.listen("chat-config-updated", () => seenEvents.push("chat"));
+    const u3 = await rt.listen("media-config-updated", () => seenEvents.push("media"));
+    try {
+      const exported = await rt.invoke<string>("export_full_backup");
+      await rt.invoke("import_full_backup", { backupJson: exported });
+      expect(seenEvents).toEqual(["mic", "chat", "media"]);
+    } finally {
+      u1();
+      u2();
+      u3();
+    }
   });
 });
-
-

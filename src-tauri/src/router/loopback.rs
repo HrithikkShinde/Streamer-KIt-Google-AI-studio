@@ -218,10 +218,9 @@ fn run_process_loopback_thread(
             Some(prop_ptr),
             &handler,
         );
-        if op_res.is_err() {
+        let Ok(_async_op) = op_res else {
             return;
-        }
-        let _async_op = op_res.unwrap();
+        };
 
         let Ok(SendClient(Ok(audio_client))) =
             rx.recv_timeout(std::time::Duration::from_millis(2500))

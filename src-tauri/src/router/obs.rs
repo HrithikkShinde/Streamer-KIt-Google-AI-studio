@@ -131,49 +131,6 @@ async fn obs_req(
     }
 }
 
-/// Switches the active OBS program scene and returns the previously active scene name
-/// (so timed rewards/commands can restore it cleanly).
-pub async fn switch_obs_scene(
-    obs_port: u16,
-    password: Option<String>,
-    target_scene: &str,
-) -> Result<String, String> {
-    let clean_target = target_scene.trim();
-    if clean_target.is_empty() {
-        return Err("Target OBS scene name is empty.".into());
-    }
-    let mut ws = connect_obs_ws(obs_port, password).await?;
-    let cur_resp = obs_req(&mut ws, "bot-get-scene", "GetCurrentProgramScene", json!({})).await?;
-    let prev_scene = cur_resp
-        .pointer("/d/responseData/currentProgramSceneName")
-        .or_else(|| cur_resp.pointer("/d/responseData/sceneName"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let set_resp = obs_req(
-        &mut ws,
-        "bot-set-scene",
-        "SetCurrentProgramScene",
-        json!({ "sceneName": clean_target }),
-    )
-    .await?;
-    let _ = ws.close(None).await;
-
-    if set_resp
-        .pointer("/d/requestStatus/result")
-        .and_then(|b| b.as_bool())
-        == Some(false)
-    {
-        let reason = set_resp
-            .pointer("/d/requestStatus/comment")
-            .and_then(|v| v.as_str())
-            .unwrap_or("OBS could not find or switch to that scene");
-        return Err(format!("Failed to switch OBS scene to '{clean_target}': {reason}"));
-    }
-    Ok(prev_scene)
-}
-
 pub async fn auto_configure_obs(
     obs_port: u16,
     password: Option<String>,

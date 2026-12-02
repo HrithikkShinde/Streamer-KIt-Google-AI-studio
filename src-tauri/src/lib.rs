@@ -1,4 +1,3 @@
-mod bot;
 mod chat;
 mod media;
 mod mic;
@@ -8,20 +7,9 @@ mod settings;
 mod sha256;
 mod updater;
 
-use bot::{
-    load_obs_ws_password, parse_backup_json, save_obs_ws_password,
-    twitch::{
-        TwitchAuthStatus, TwitchCategoryOption, TwitchChannelInfo, TwitchCustomReward,
-        TwitchDeviceAuthStart,
-    },
-    write_backup_to_folder,
-    youtube::{YouTubeAuthStatus, YouTubeBroadcastInfo},
-    BotActionRequest, BotActivityEvent, BotConfig, BotEngine, BotProcessResult, BotSnapshot,
-    BotSoundEvent, BotTtsEvent, FullBackupBundle, ViewerBalance,
-};
 use chat::{ChatAggregator, ChatConfig, ChatMessage, ChatOverlayState, ChatStatus};
 use chrono::Utc;
-use media::{skip_next_track, MediaConfig, MediaMonitor, NowPlayingInfo};
+use media::{MediaConfig, MediaMonitor, NowPlayingInfo};
 use mic::{
     AudioDeviceInfo, MicDspSettings, MicEngine, MicMeterSnapshot, PersistedMicProfile,
     SonarMicPreset,
@@ -31,13 +19,14 @@ use router::{
         open_url_in_browser, open_windows_sound_panel, rename_virtual_cable_endpoints,
         repair_virtual_cable_sync, run_bundled_driver_provisioner,
     },
-    obs::{auto_configure_obs, switch_obs_scene},
+    obs::auto_configure_obs,
     AudioRouter, RouterMeterSnapshot, RouterState, StripConfig,
 };
 use server::{start_overlay_server, OverlayServerState};
 use settings::{
-    detect_streaming_processes, get_or_set_physical_mic_volume, send_discord_streamer_keybind,
-    AppGlobalSettings, AppSettingsManager, HwMicStatus,
+    detect_streaming_processes, get_or_set_physical_mic_volume, parse_backup_json,
+    send_discord_streamer_keybind, write_backup_to_folder, AppGlobalSettings, AppSettingsManager,
+    FullBackupBundle, HwMicStatus,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -54,14 +43,11 @@ use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
 
-static EVENTSUB_LOOP_ACTIVE: AtomicBool = AtomicBool::new(false);
-
 pub struct AppState {
     pub mic: Arc<MicEngine>,
     pub router: Arc<AudioRouter>,
     pub chat: Arc<ChatAggregator>,
     pub media: Arc<MediaMonitor>,
-    pub bot: Arc<BotEngine>,
     pub app_settings: Arc<AppSettingsManager>,
     pub streamer_mode_active: Arc<AtomicBool>,
     pub discord_toggled_by_us: Arc<AtomicBool>,
@@ -1467,561 +1453,7 @@ fn get_overlay_urls(state: State<'_, AppState>) -> (String, String) {
     )
 }
 
-// --- Unified Bot, Rewards, Stream Control & Full Backup Commands ---
-
-async fn execute_bot_action(
-    app: AppHandle,
-    mic: Arc<MicEngine>,
-    bot: Arc<BotEngine>,
-    action: BotActionRequest,
-) -> Result<(), String> {
-    match action.action_type.as_str() {
-        "mute_mic" => {
-            let secs = action.duration_secs.clamp(1, 300);
-            let was_muted = mic.is_muted();
-            mic.set_muted(true);
-            let _ = app.emit("mic-mute-changed", true);
-            if !was_muted {
-                let mic_unmute = mic.clone();
-                let app_unmute = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-                    mic_unmute.set_muted(false);
-                    let _ = app_unmute.emit("mic-mute-changed", false);
-                });
-            }
-            Ok(())
-        }
-        "tts_alert" => {
-            let text = if action.tts_text.trim().is_empty() {
-                format!("{} redeemed {}", action.user, action.reward_title)
-            } else {
-                action.tts_text
-            };
-            let _ = app.emit(
-                "bot-tts-event",
-                BotTtsEvent {
-                    user: action.user,
-                    text,
-                    reward_title: action.reward_title,
-                    timestamp: Utc::now().to_rfc3339(),
-                },
-            );
-            Ok(())
-        }
-        "obs_scene" => {
-            let scene = action.target.trim().to_string();
-            if scene.is_empty() {
-                return Err("OBS scene target is empty.".into());
-            }
-            let obs_port = bot.get_config().obs_ws_port;
-            let obs_pw = load_obs_ws_password();
-            let prev_scene = switch_obs_scene(obs_port, obs_pw.clone(), &scene).await?;
-            let secs = action.duration_secs.min(300);
-            if secs > 0 && !prev_scene.is_empty() && prev_scene != scene {
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-                    let _ = switch_obs_scene(obs_port, obs_pw, &prev_scene).await;
-                });
-            }
-            Ok(())
-        }
-        "skip_song" => {
-            tokio::task::spawn_blocking(skip_next_track)
-                .await
-                .map_err(|e| format!("Skip song worker failed: {e}"))??;
-            Ok(())
-        }
-        "sound_alert" => {
-            let sound = if action.target.trim().is_empty() {
-                "chime".to_string()
-            } else {
-                action.target.trim().to_lowercase()
-            };
-            let _ = app.emit(
-                "bot-sound-event",
-                BotSoundEvent {
-                    sound,
-                    user: action.user,
-                    reward_title: action.reward_title,
-                    timestamp: Utc::now().to_rfc3339(),
-                },
-            );
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn ensure_twitch_eventsub_running(
-    app: AppHandle,
-    bot: Arc<BotEngine>,
-    mic: Arc<MicEngine>,
-    media: Arc<MediaMonitor>,
-) {
-    if !bot.twitch.is_connected() {
-        return;
-    }
-    if EVENTSUB_LOOP_ACTIVE
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-
-    tauri::async_runtime::spawn(async move {
-        struct ResetFlag;
-        impl Drop for ResetFlag {
-            fn drop(&mut self) {
-                EVENTSUB_LOOP_ACTIVE.store(false, Ordering::SeqCst);
-            }
-        }
-        let _guard = ResetFlag;
-
-        let twitch_client = bot.twitch.clone();
-        let app_ev = app.clone();
-        let bot_ev = bot.clone();
-        let mic_ev = mic.clone();
-        let media_ev = media.clone();
-
-        twitch_client
-            .run_eventsub_loop(move |ev| {
-                let app_h = app_ev.clone();
-                let bot_h = bot_ev.clone();
-                let mic_h = mic_ev.clone();
-                let media_h = media_ev.clone();
-                tauri::async_runtime::spawn(async move {
-                    let np = media_h
-                        .current
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
-                    let res = bot_h.handle_twitch_redemption(&ev, &np);
-                    let log_id = res.redemption_entry.as_ref().map(|e| e.id.clone());
-                    let mut fulfilled = true;
-
-                    if let Some(action) = res.action {
-                        if let Err(err) =
-                            execute_bot_action(app_h.clone(), mic_h.clone(), bot_h.clone(), action)
-                                .await
-                        {
-                            fulfilled = false;
-                            if let Some(ref lid) = log_id {
-                                bot_h.update_redemption_log_status(
-                                    lid,
-                                    "refunded",
-                                    &format!("Auto-refunded: {err}"),
-                                );
-                            }
-                            let _ = app_h.emit(
-                                "bot-activity-event",
-                                BotActivityEvent {
-                                    kind: "error".into(),
-                                    text: format!(
-                                        "Reward '{}' failed ({err}) — auto-refunded to {}",
-                                        ev.reward_title, ev.user_name
-                                    ),
-                                    platform: "twitch".into(),
-                                    timestamp: Utc::now().to_rfc3339(),
-                                },
-                            );
-                        }
-                    }
-
-                    if !ev.reward_id.is_empty() && !ev.redemption_id.is_empty() && res.matched {
-                        let _ = bot_h
-                            .twitch
-                            .update_redemption_status(&ev.reward_id, &ev.redemption_id, fulfilled)
-                            .await;
-                    }
-
-                    if fulfilled {
-                        if let Some(reply) = res.reply {
-                            let _ = app_h.emit(
-                                "bot-activity-event",
-                                BotActivityEvent {
-                                    kind: "redemption".into(),
-                                    text: reply.clone(),
-                                    platform: "twitch".into(),
-                                    timestamp: Utc::now().to_rfc3339(),
-                                },
-                            );
-                            if bot_h.get_config().auto_reply_twitch && bot_h.twitch.is_connected() {
-                                let _ = bot_h.twitch.send_chat_message(&reply).await;
-                            }
-                        }
-                    }
-                    let _ = app_h.emit("bot-updated", ());
-                });
-            })
-            .await;
-    });
-}
-
-#[tauri::command]
-fn get_bot_snapshot(state: State<'_, AppState>) -> BotSnapshot {
-    state.bot.snapshot()
-}
-
-#[tauri::command]
-fn update_bot_config(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    config: BotConfig,
-) -> Result<BotSnapshot, String> {
-    let _ = state.bot.update_config(config)?;
-    let snap = state.bot.snapshot();
-    let _ = app.emit("bot-updated", ());
-    Ok(snap)
-}
-
-#[tauri::command]
-fn save_bot_obs_password(password: String) -> Result<String, String> {
-    save_obs_ws_password(&password)?;
-    if password.trim().is_empty() {
-        Ok("OBS WebSocket password cleared.".into())
-    } else {
-        Ok("OBS WebSocket password encrypted locally via Windows DPAPI.".into())
-    }
-}
-
-#[tauri::command]
-async fn simulate_bot_chat(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    author: String,
-    text: String,
-    role: String,
-    platform: Option<String>,
-) -> Result<BotProcessResult, String> {
-    let badges = match role.trim().to_lowercase().as_str() {
-        "broadcaster" => vec!["broadcaster".into()],
-        "mod" => vec!["mod".into()],
-        "vip" => vec!["vip".into()],
-        "sub" => vec!["subscriber".into()],
-        _ => vec![],
-    };
-    let msg = ChatMessage {
-        id: format!("sim-{}", Utc::now().timestamp_millis()),
-        platform: platform.unwrap_or_else(|| "twitch".into()),
-        author: if author.trim().is_empty() {
-            "TestViewer".into()
-        } else {
-            author.trim().to_string()
-        },
-        color: "#818cf8".into(),
-        text,
-        badges,
-        timestamp: Utc::now().to_rfc3339(),
-    };
-    let np = state
-        .media
-        .current
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let streamer_name = state
-        .chat
-        .config
-        .lock()
-        .map(|c| c.streamer_name.clone())
-        .unwrap_or_default();
-    let res = state.bot.handle_chat_message(&msg, &np, &streamer_name);
-    if let Some(ref action) = res.action {
-        let _ = execute_bot_action(
-            app.clone(),
-            state.mic.clone(),
-            state.bot.clone(),
-            action.clone(),
-        )
-        .await;
-    }
-    if res.config_changed || res.redemption_entry.is_some() {
-        let _ = app.emit("bot-updated", ());
-    }
-    Ok(res)
-}
-
-#[tauri::command]
-async fn trigger_bot_reward_test(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    reward_id: String,
-    test_user: Option<String>,
-    test_input: Option<String>,
-) -> Result<BotProcessResult, String> {
-    let np = state
-        .media
-        .current
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let res = state.bot.trigger_reward_test(
-        &reward_id,
-        test_user.as_deref().unwrap_or("TestViewer"),
-        test_input.as_deref().unwrap_or("Hello from Streamer Kit!"),
-        &np,
-    )?;
-    if let Some(ref action) = res.action {
-        execute_bot_action(
-            app.clone(),
-            state.mic.clone(),
-            state.bot.clone(),
-            action.clone(),
-        )
-        .await?;
-    }
-    let _ = app.emit("bot-updated", ());
-    Ok(res)
-}
-
-#[tauri::command]
-fn adjust_viewer_points(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    username: String,
-    delta: i64,
-    platform: Option<String>,
-) -> Result<ViewerBalance, String> {
-    let updated =
-        state
-            .bot
-            .adjust_viewer_points(&username, delta, platform.as_deref().unwrap_or("twitch"))?;
-    let _ = app.emit("bot-updated", ());
-    Ok(updated)
-}
-
-#[tauri::command]
-fn reset_bot_counters(app: AppHandle, state: State<'_, AppState>) -> Result<BotSnapshot, String> {
-    let _ = state.bot.reset_counters()?;
-    let _ = app.emit("bot-updated", ());
-    Ok(state.bot.snapshot())
-}
-
-#[tauri::command]
-fn get_twitch_auth_status(state: State<'_, AppState>) -> TwitchAuthStatus {
-    state.bot.twitch.status()
-}
-
-#[tauri::command]
-async fn twitch_start_device_auth(
-    state: State<'_, AppState>,
-    client_id: String,
-) -> Result<TwitchDeviceAuthStart, String> {
-    state.bot.twitch.start_device_auth(&client_id).await
-}
-
-#[tauri::command]
-async fn twitch_poll_device_auth(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    client_id: String,
-    device_code: String,
-) -> Result<Option<TwitchAuthStatus>, String> {
-    let res = state
-        .bot
-        .twitch
-        .poll_device_auth(&client_id, &device_code)
-        .await?;
-    if res.is_some() {
-        ensure_twitch_eventsub_running(
-            app.clone(),
-            state.bot.clone(),
-            state.mic.clone(),
-            state.media.clone(),
-        );
-        let _ = app.emit("bot-updated", ());
-    }
-    Ok(res)
-}
-
-#[tauri::command]
-fn twitch_disconnect(app: AppHandle, state: State<'_, AppState>) -> TwitchAuthStatus {
-    state.bot.twitch.disconnect();
-    let _ = app.emit("bot-updated", ());
-    state.bot.twitch.status()
-}
-
-#[tauri::command]
-async fn twitch_get_channel_info(state: State<'_, AppState>) -> Result<TwitchChannelInfo, String> {
-    state.bot.twitch.get_channel_info().await
-}
-
-#[tauri::command]
-async fn twitch_search_categories(
-    state: State<'_, AppState>,
-    query: String,
-) -> Result<Vec<TwitchCategoryOption>, String> {
-    state.bot.twitch.search_categories(&query).await
-}
-
-#[tauri::command]
-async fn twitch_update_channel_info(
-    state: State<'_, AppState>,
-    title: Option<String>,
-    game_id: Option<String>,
-) -> Result<(), String> {
-    state
-        .bot
-        .twitch
-        .update_channel_info(title.as_deref(), game_id.as_deref())
-        .await
-}
-
-#[tauri::command]
-async fn twitch_list_custom_rewards(
-    state: State<'_, AppState>,
-) -> Result<Vec<TwitchCustomReward>, String> {
-    state.bot.twitch.list_custom_rewards().await
-}
-
-#[tauri::command]
-async fn twitch_sync_reward(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    reward_id: String,
-) -> Result<TwitchCustomReward, String> {
-    let cfg = state.bot.get_config();
-    let rew = cfg
-        .rewards
-        .into_iter()
-        .find(|r| r.id == reward_id)
-        .ok_or("Reward not found.")?;
-    let synced = state
-        .bot
-        .twitch
-        .create_or_update_custom_reward(
-            rew.twitch_reward_id.as_deref(),
-            &rew.title,
-            rew.cost,
-            &rew.prompt,
-            rew.enabled,
-            rew.is_paused,
-            rew.require_input,
-            rew.cooldown_secs,
-            rew.max_per_stream,
-            rew.max_per_user_per_stream,
-            &rew.background_color,
-        )
-        .await?;
-    state
-        .bot
-        .link_twitch_reward_id(&reward_id, Some(synced.id.clone()));
-    let _ = app.emit("bot-updated", ());
-    Ok(synced)
-}
-
-#[tauri::command]
-async fn twitch_import_rewards(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<BotSnapshot, String> {
-    let remote = state.bot.twitch.list_custom_rewards().await?;
-    let _count = state.bot.import_twitch_rewards(remote);
-    let _ = app.emit("bot-updated", ());
-    Ok(state.bot.snapshot())
-}
-
-#[tauri::command]
-async fn twitch_delete_reward(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    reward_id: String,
-    twitch_reward_id: String,
-) -> Result<(), String> {
-    state.bot.twitch.delete_custom_reward(&twitch_reward_id).await?;
-    state.bot.link_twitch_reward_id(&reward_id, None);
-    let _ = app.emit("bot-updated", ());
-    Ok(())
-}
-
-#[tauri::command]
-async fn twitch_send_test_message(
-    state: State<'_, AppState>,
-    message: String,
-) -> Result<(), String> {
-    state.bot.twitch.send_chat_message(&message).await
-}
-
-#[tauri::command]
-fn get_youtube_auth_status(state: State<'_, AppState>) -> YouTubeAuthStatus {
-    state.bot.youtube.status()
-}
-
-#[tauri::command]
-async fn youtube_connect_oauth(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    client_id: String,
-    client_secret: Option<String>,
-) -> Result<YouTubeAuthStatus, String> {
-    let status = state
-        .bot
-        .youtube
-        .connect_loopback_pkce(&client_id, client_secret.as_deref(), |url| {
-            open_url_in_browser(url);
-        })
-        .await?;
-    let _ = app.emit("bot-updated", ());
-    Ok(status)
-}
-
-#[tauri::command]
-fn youtube_disconnect(app: AppHandle, state: State<'_, AppState>) -> YouTubeAuthStatus {
-    state.bot.youtube.disconnect();
-    let _ = app.emit("bot-updated", ());
-    state.bot.youtube.status()
-}
-
-#[tauri::command]
-async fn youtube_list_broadcasts(
-    state: State<'_, AppState>,
-) -> Result<Vec<YouTubeBroadcastInfo>, String> {
-    state.bot.youtube.list_active_broadcasts().await
-}
-
-#[tauri::command]
-async fn youtube_update_broadcast(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    broadcast_id: String,
-    title: String,
-    description: Option<String>,
-) -> Result<(), String> {
-    state
-        .bot
-        .youtube
-        .update_broadcast_info(&broadcast_id, &title, description.as_deref())
-        .await?;
-    let _ = app.emit("bot-updated", ());
-    Ok(())
-}
-
-#[tauri::command]
-async fn youtube_send_test_message(
-    state: State<'_, AppState>,
-    platform_tag: String,
-    message: String,
-) -> Result<(), String> {
-    let tag = if platform_tag == "yt-v" { "yt-v" } else { "yt-h" };
-    let url = state
-        .chat
-        .config
-        .lock()
-        .map(|c| {
-            if tag == "yt-v" {
-                c.yt_vertical_url.clone()
-            } else {
-                c.yt_horizontal_url.clone()
-            }
-        })
-        .unwrap_or_default();
-    state
-        .bot
-        .youtube
-        .send_chat_message(tag, &url, &message)
-        .await
-}
+// --- Full Backup & Folder Sync Commands ---
 
 fn build_backup_bundle_from_parts(
     app_settings: &AppSettingsManager,
@@ -2029,7 +1461,6 @@ fn build_backup_bundle_from_parts(
     router: &AudioRouter,
     chat: &ChatAggregator,
     media: &MediaMonitor,
-    bot: &BotEngine,
 ) -> FullBackupBundle {
     let router_config = router
         .config
@@ -2050,8 +1481,6 @@ fn build_backup_bundle_from_parts(
         router_config,
         chat_config,
         media_config: media.get_config(),
-        bot_config: bot.get_config(),
-        loyalty_balances: bot.export_loyalty_map(),
     }
 }
 
@@ -2062,7 +1491,6 @@ fn build_backup_bundle(state: &AppState) -> FullBackupBundle {
         &state.router,
         &state.chat,
         &state.media,
-        &state.bot,
     )
 }
 
@@ -2072,13 +1500,12 @@ fn flush_auto_backup_on_exit(
     router: &AudioRouter,
     chat: &ChatAggregator,
     media: &MediaMonitor,
-    bot: &BotEngine,
 ) {
-    let folder = bot.get_config().auto_backup_folder;
+    let folder = app_settings.get().auto_backup_folder;
     if folder.trim().is_empty() {
         return;
     }
-    let bundle = build_backup_bundle_from_parts(app_settings, mic, router, chat, media, bot);
+    let bundle = build_backup_bundle_from_parts(app_settings, mic, router, chat, media);
     if let Err(e) = write_backup_to_folder(&folder, &bundle) {
         eprintln!("[StreamerKit] Auto-backup on exit skipped: {e}");
     }
@@ -2099,19 +1526,18 @@ fn import_full_backup(
 ) -> Result<String, String> {
     let bundle = parse_backup_json(&backup_json)?;
     let _ = state.app_settings.try_update(bundle.app_settings)?;
+    let mic_settings = bundle.mic_profile.settings.clone();
     state.mic.import_profile(bundle.mic_profile);
     let _ = state.router.import_persisted_config(bundle.router_config);
     let chat_cfg = bundle.chat_config;
     state.chat.save_config(chat_cfg.clone());
     let media_cfg = state.media.update_config(bundle.media_config);
-    let _ = state.bot.update_config(bundle.bot_config)?;
-    state.bot.import_loyalty_map(bundle.loyalty_balances);
     let _ = app.emit("app-settings-updated", ());
+    let _ = app.emit("mic-settings-updated", &mic_settings);
     let _ = app.emit("chat-config-updated", &chat_cfg);
     let _ = app.emit("media-config-updated", &media_cfg);
-    let _ = app.emit("bot-updated", ());
     Ok(format!(
-        "Restored Streamer Kit backup (exported {}). Your OAuth tokens remain safely on this PC.",
+        "Restored Streamer Kit backup (exported {}).",
         bundle.exported_at
     ))
 }
@@ -2124,7 +1550,7 @@ fn save_backup_to_folder(
     let target_folder = folder_path
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| state.bot.get_config().auto_backup_folder);
+        .unwrap_or_else(|| state.app_settings.get().auto_backup_folder);
     let bundle = build_backup_bundle(&state);
     write_backup_to_folder(&target_folder, &bundle)
 }
@@ -2148,7 +1574,6 @@ pub fn run() {
     let router = AudioRouter::new(mic.clone());
     let chat = Arc::new(ChatAggregator::new());
     let media = Arc::new(MediaMonitor::new());
-    let bot = BotEngine::new();
     let server_port = 17890_u16;
 
     media.start_polling();
@@ -2163,7 +1588,6 @@ pub fn run() {
         router: router.clone(),
         chat: chat.clone(),
         media: media.clone(),
-        bot: bot.clone(),
         app_settings: app_settings.clone(),
         streamer_mode_active: streamer_mode_active.clone(),
         discord_toggled_by_us: discord_toggled_by_us.clone(),
@@ -2177,8 +1601,6 @@ pub fn run() {
     let mic_win_evt = mic.clone();
     let chat_win_evt = chat.clone();
     let media_win_evt = media.clone();
-    let bot_win_evt = bot.clone();
-    let bot_setup = bot.clone();
     let mic_setup = mic.clone();
     let router_win_evt = router.clone();
     let router_setup = router.clone();
@@ -2207,9 +1629,7 @@ pub fn run() {
                             &router_win_evt,
                             &chat_win_evt,
                             &media_win_evt,
-                            &bot_win_evt,
                         );
-                        bot_win_evt.stop_all();
                         media_win_evt.stop_polling();
                         chat_win_evt.stop_all();
                         mic_win_evt.set_user_stopped();
@@ -2337,7 +1757,6 @@ pub fn run() {
             let router_for_menu = router_setup.clone();
             let chat_for_menu = chat.clone();
             let media_for_menu = media.clone();
-            let bot_for_menu = bot_setup.clone();
             let sm_for_menu = sm_active_setup.clone();
             let dt_for_menu = disc_toggled_setup.clone();
             let dr_for_menu = disc_running_setup.clone();
@@ -2410,9 +1829,7 @@ pub fn run() {
                             &router_for_menu,
                             &chat_for_menu,
                             &media_for_menu,
-                            &bot_for_menu,
                         );
-                        bot_for_menu.stop_all();
                         media_for_menu.stop_polling();
                         chat_for_menu.stop_all();
                         mic_for_menu.set_user_stopped();
@@ -2475,13 +1892,10 @@ pub fn run() {
                 start_overlay_server(server_state, server_port).await;
             });
 
-            // 2. Bridge Chat broadcast -> spam/blacklist filter -> recent buffer + Tauri events + Unified Bot
+            // 2. Bridge Chat broadcast -> spam/blacklist filter -> recent buffer + Tauri events
             let mut chat_rx = chat.tx.subscribe();
             let handle_chat = handle.clone();
             let chat_recent_ref = chat.clone();
-            let bot_chat_ref = bot_setup.clone();
-            let media_chat_ref = media.clone();
-            let mic_chat_ref = mic_setup.clone();
             tauri::async_runtime::spawn(async move {
                 use tokio::sync::broadcast::error::RecvError;
                 loop {
@@ -2493,109 +1907,6 @@ pub fn run() {
                             }
                             chat_recent_ref.record_recent(msg.clone());
                             let _ = handle_chat.emit("chat-message", &msg);
-
-                            let np = media_chat_ref
-                                .current
-                                .lock()
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
-                            let streamer_name = chat_recent_ref
-                                .config
-                                .lock()
-                                .map(|c| c.streamer_name.clone())
-                                .unwrap_or_default();
-                            let bot_res =
-                                bot_chat_ref.handle_chat_message(&msg, &np, &streamer_name);
-
-                            if let Some(action) = bot_res.action {
-                                let app_a = handle_chat.clone();
-                                let mic_a = mic_chat_ref.clone();
-                                let bot_a = bot_chat_ref.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    if let Err(e) =
-                                        execute_bot_action(app_a.clone(), mic_a, bot_a, action)
-                                            .await
-                                    {
-                                        let _ = app_a.emit(
-                                            "bot-activity-event",
-                                            BotActivityEvent {
-                                                kind: "error".into(),
-                                                text: format!("Reward action failed: {e}"),
-                                                platform: "local".into(),
-                                                timestamp: Utc::now().to_rfc3339(),
-                                            },
-                                        );
-                                    }
-                                });
-                            }
-
-                            if let Some(reply) = bot_res.reply {
-                                let _ = handle_chat.emit(
-                                    "bot-activity-event",
-                                    BotActivityEvent {
-                                        kind: "reply".into(),
-                                        text: reply.clone(),
-                                        platform: msg.platform.clone(),
-                                        timestamp: Utc::now().to_rfc3339(),
-                                    },
-                                );
-                                // Strict per-platform reply isolation:
-                                // Twitch -> Twitch ONLY | YT Horizontal -> YT Horizontal ONLY | YT Shorts -> YT Shorts ONLY
-                                let bot_cfg = bot_chat_ref.get_config();
-                                match msg.platform.as_str() {
-                                    "twitch" => {
-                                        if bot_cfg.auto_reply_twitch
-                                            && bot_chat_ref.twitch.is_connected()
-                                        {
-                                            let tw = bot_chat_ref.twitch.clone();
-                                            tauri::async_runtime::spawn(async move {
-                                                let _ = tw.send_chat_message(&reply).await;
-                                            });
-                                        }
-                                    }
-                                    "yt-h" => {
-                                        if bot_cfg.auto_reply_youtube
-                                            && bot_chat_ref.youtube.is_connected()
-                                        {
-                                            let yt = bot_chat_ref.youtube.clone();
-                                            let url = chat_recent_ref
-                                                .config
-                                                .lock()
-                                                .map(|c| c.yt_horizontal_url.clone())
-                                                .unwrap_or_default();
-                                            let app_yt = handle_chat.clone();
-                                            tauri::async_runtime::spawn(async move {
-                                                let _ =
-                                                    yt.send_chat_message("yt-h", &url, &reply).await;
-                                                let _ = app_yt.emit("bot-updated", ());
-                                            });
-                                        }
-                                    }
-                                    "yt-v" => {
-                                        if bot_cfg.auto_reply_youtube
-                                            && bot_chat_ref.youtube.is_connected()
-                                        {
-                                            let yt = bot_chat_ref.youtube.clone();
-                                            let url = chat_recent_ref
-                                                .config
-                                                .lock()
-                                                .map(|c| c.yt_vertical_url.clone())
-                                                .unwrap_or_default();
-                                            let app_yt = handle_chat.clone();
-                                            tauri::async_runtime::spawn(async move {
-                                                let _ =
-                                                    yt.send_chat_message("yt-v", &url, &reply).await;
-                                                let _ = app_yt.emit("bot-updated", ());
-                                            });
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-
-                            if bot_res.config_changed || bot_res.redemption_entry.is_some() {
-                                let _ = handle_chat.emit("bot-updated", ());
-                            }
                         }
                         Err(RecvError::Lagged(skipped)) => {
                             eprintln!("[StreamerKit] Chat bridge lagged by {skipped} messages; continuing.");
@@ -2605,92 +1916,6 @@ pub fn run() {
                     }
                 }
             });
-
-            // 2b. Unified Bot Smart Timer Loop (10s) + Batched Loyalty Flush (30s) + Twitch EventSub Listener
-            {
-                let bot_bg = bot_setup.clone();
-                let media_bg = media.clone();
-                let chat_bg = chat.clone();
-                let handle_bg = handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut ticks: u64 = 0;
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                        if bot_bg.shutdown.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        ticks = ticks.wrapping_add(1);
-                        let np = media_bg
-                            .current
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
-                        if let Some((timer_msg, targets)) = bot_bg.poll_due_timer(&np) {
-                            let bot_cfg = bot_bg.get_config();
-                            let (yt_h_url, yt_v_url) = chat_bg
-                                .config
-                                .lock()
-                                .map(|c| (c.yt_horizontal_url.clone(), c.yt_vertical_url.clone()))
-                                .unwrap_or_default();
-
-                            for target in targets {
-                                let _ = handle_bg.emit(
-                                    "bot-activity-event",
-                                    BotActivityEvent {
-                                        kind: "timer".into(),
-                                        text: timer_msg.clone(),
-                                        platform: target.clone(),
-                                        timestamp: Utc::now().to_rfc3339(),
-                                    },
-                                );
-                                match target.as_str() {
-                                    "twitch" => {
-                                        if bot_cfg.auto_reply_twitch
-                                            && bot_bg.twitch.is_connected()
-                                        {
-                                            let _ =
-                                                bot_bg.twitch.send_chat_message(&timer_msg).await;
-                                        }
-                                    }
-                                    "yt-h" => {
-                                        if bot_cfg.auto_reply_youtube
-                                            && bot_bg.youtube.is_connected()
-                                        {
-                                            let _ = bot_bg
-                                                .youtube
-                                                .send_chat_message("yt-h", &yt_h_url, &timer_msg)
-                                                .await;
-                                            let _ = handle_bg.emit("bot-updated", ());
-                                        }
-                                    }
-                                    "yt-v" => {
-                                        if bot_cfg.auto_reply_youtube
-                                            && bot_bg.youtube.is_connected()
-                                        {
-                                            let _ = bot_bg
-                                                .youtube
-                                                .send_chat_message("yt-v", &yt_v_url, &timer_msg)
-                                                .await;
-                                            let _ = handle_bg.emit("bot-updated", ());
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if ticks % 3 == 0 {
-                            bot_bg.flush_loyalty_if_dirty();
-                        }
-                    }
-                });
-
-                ensure_twitch_eventsub_running(
-                    handle.clone(),
-                    bot_setup.clone(),
-                    mic_setup.clone(),
-                    media.clone(),
-                );
-            }
 
             // 3. Bridge Media broadcast -> Tauri events
             let mut media_rx = media.tx.subscribe();
@@ -3300,31 +2525,6 @@ pub fn run() {
             update_media_config,
             set_media_filter,
             get_overlay_urls,
-            get_bot_snapshot,
-            update_bot_config,
-            save_bot_obs_password,
-            simulate_bot_chat,
-            trigger_bot_reward_test,
-            adjust_viewer_points,
-            reset_bot_counters,
-            get_twitch_auth_status,
-            twitch_start_device_auth,
-            twitch_poll_device_auth,
-            twitch_disconnect,
-            twitch_get_channel_info,
-            twitch_search_categories,
-            twitch_update_channel_info,
-            twitch_list_custom_rewards,
-            twitch_sync_reward,
-            twitch_import_rewards,
-            twitch_delete_reward,
-            twitch_send_test_message,
-            get_youtube_auth_status,
-            youtube_connect_oauth,
-            youtube_disconnect,
-            youtube_list_broadcasts,
-            youtube_update_broadcast,
-            youtube_send_test_message,
             export_full_backup,
             import_full_backup,
             save_backup_to_folder,
