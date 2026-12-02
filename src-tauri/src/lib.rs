@@ -237,8 +237,7 @@ async fn install_release_version(
         expected_sha256.as_deref(),
     )
     .await?;
-    // Cleanly stop bot/chat/mic/media and restore Windows per-app session volumes before Inno Setup replaces StreamerKit.exe
-    state.bot.stop_all();
+    // Cleanly stop chat/mic/media and restore Windows per-app session volumes before Inno Setup replaces StreamerKit.exe
     state.media.stop_polling();
     state.chat.stop_all();
     state.mic.set_user_stopped();
