@@ -1524,7 +1524,7 @@ impl BotEngine {
         // Check reward cooldown
         let now = Instant::now();
         {
-            let mut rcd = self.reward_cd.lock().unwrap_or_else(|e| e.into_inner());
+            let rcd = self.reward_cd.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&last) = rcd.get(&reward.id) {
                 let elapsed = now.duration_since(last).as_secs();
                 if elapsed < reward.cooldown_secs {
