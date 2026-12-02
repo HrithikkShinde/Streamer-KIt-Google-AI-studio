@@ -15,6 +15,11 @@ streamer_kit_router.json
 streamer_kit_chat.json
 streamer_kit_media.json
 streamer_kit_app_settings.json
+streamer_kit_bot.json
+streamer_kit_loyalty.json
+streamer_kit_obs_pw.dat
+streamer_kit_twitch_auth.dat
+streamer_kit_youtube_auth.dat
 portable.flag
 
 # OS & editor junk
