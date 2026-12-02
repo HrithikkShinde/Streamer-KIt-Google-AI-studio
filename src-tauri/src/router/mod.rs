@@ -465,14 +465,38 @@ impl AudioRouter {
             next.strips = default_strips();
             next.manual_v2 = true;
         }
+        for s in &mut next.strips {
+            s.monitor_volume = sanitize_volume(s.monitor_volume, 0.0, 1.0, 1.0);
+            s.stream_volume = sanitize_volume(s.stream_volume, 0.0, 1.25, 1.0);
+        }
+        next.monitor_master_volume = sanitize_volume(next.monitor_master_volume, 0.0, 1.0, 1.0);
+        next.stream_master_volume = sanitize_volume(next.stream_master_volume, 0.0, 1.25, 1.0);
         next.app_assignments
             .retain(|_, strip_id| STRIP_IDS.contains(&strip_id.as_str()));
-        {
+
+        let removed_keys: Vec<String> = {
             let mut g = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = g
+                .app_assignments
+                .keys()
+                .filter(|k| !next.app_assignments.contains_key(*k))
+                .cloned()
+                .collect();
             *g = next;
+            removed
+        };
+
+        if !removed_keys.is_empty() {
+            let mut restore_keys = HashMap::new();
+            for key in removed_keys {
+                restore_keys.insert(key, (1.0_f32, false));
+            }
+            apply_windows_session_volumes(&HashMap::new(), &restore_keys);
         }
+
         self.cable_version.fetch_add(1, Ordering::SeqCst);
         self.save_config();
+        self.sync_windows_sessions_now();
         self.get_state_instant()
     }
 
@@ -501,6 +525,14 @@ impl AudioRouter {
             .clone();
         let preview = self.preview_mode.load(Ordering::Relaxed);
         let mut vol_targets: HashMap<u32, (f32, bool)> = HashMap::new();
+        let mut app_key_targets: HashMap<String, (f32, bool)> = HashMap::new();
+
+        for (app_key, strip_id) in &cfg.app_assignments {
+            if let Some(strip) = cfg.strips.iter().find(|s| &s.id == strip_id) {
+                let target = compute_applied_monitor_volume(strip, &cfg, preview);
+                app_key_targets.insert(app_key.clone(), target);
+            }
+        }
 
         for app in &apps {
             if !app.has_audio_session {
@@ -508,29 +540,13 @@ impl AudioRouter {
             }
             if let Some(ref strip_id) = app.assigned_strip {
                 if let Some(strip) = cfg.strips.iter().find(|s| &s.id == strip_id) {
-                    let want_stream = !cfg.stream_privacy_shield
-                        && !strip.stream_muted
-                        && strip.stream_volume > 0.005;
-                    let mon_muted = strip.monitor_muted
-                        || cfg.monitor_master_muted
-                        || strip.monitor_volume <= 0.005;
-                    let (applied_win_vol, applied_mute) = if preview || mon_muted {
-                        if want_stream {
-                            (0.008_f32, false)
-                        } else {
-                            (0.0, true)
-                        }
-                    } else {
-                        let target =
-                            (strip.monitor_volume * cfg.monitor_master_volume).clamp(0.01, 1.0);
-                        (target, false)
-                    };
-                    vol_targets.insert(app.pid, (applied_win_vol, applied_mute));
+                    let target = compute_applied_monitor_volume(strip, &cfg, preview);
+                    vol_targets.insert(app.pid, target);
                 }
             }
         }
-        if !vol_targets.is_empty() {
-            apply_windows_session_volumes(&vol_targets);
+        if !vol_targets.is_empty() || !app_key_targets.is_empty() {
+            apply_windows_session_volumes(&vol_targets, &app_key_targets);
         }
     }
 
@@ -539,7 +555,9 @@ impl AudioRouter {
         self.get_state()
     }
 
-    pub fn update_strip(&self, updated: StripConfig, persist: bool) -> RouterState {
+    pub fn update_strip(&self, mut updated: StripConfig, persist: bool) -> RouterState {
+        updated.monitor_volume = sanitize_volume(updated.monitor_volume, 0.0, 1.0, 1.0);
+        updated.stream_volume = sanitize_volume(updated.stream_volume, 0.0, 1.25, 1.0);
         {
             let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(st) = cfg.strips.iter_mut().find(|s| s.id == updated.id) {
@@ -568,18 +586,18 @@ impl AudioRouter {
             }
         };
 
-        // If user removed an app from the mixer, restore all its PIDs back to normal 100% unmuted Windows volume!
+        // If user removed an app from the mixer, restore all its PIDs & sessions back to normal 100% unmuted Windows volume!
         if removed {
             let discovered = discover_windows_apps();
             let mut restore_targets = HashMap::new();
+            let mut restore_keys = HashMap::new();
+            restore_keys.insert(clean_key.clone(), (1.0_f32, false));
             for (pid, key, _, _, has_audio) in discovered {
                 if has_audio && key == clean_key {
                     restore_targets.insert(pid, (1.0_f32, false));
                 }
             }
-            if !restore_targets.is_empty() {
-                apply_windows_session_volumes(&restore_targets);
-            }
+            apply_windows_session_volumes(&restore_targets, &restore_keys);
         }
 
         self.save_config();
@@ -599,14 +617,28 @@ impl AudioRouter {
     ) -> RouterState {
         {
             let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
-            cfg.monitor_master_volume = monitor_master_volume.clamp(0.0, 1.0);
-            cfg.stream_master_volume = stream_master_volume.clamp(0.0, 1.25);
+            cfg.monitor_master_volume =
+                sanitize_volume(monitor_master_volume, 0.0, 1.0, cfg.monitor_master_volume);
+            cfg.stream_master_volume =
+                sanitize_volume(stream_master_volume, 0.0, 1.25, cfg.stream_master_volume);
             cfg.monitor_master_muted = monitor_master_muted;
             cfg.stream_privacy_shield = stream_privacy_shield;
             cfg.auto_duck_enabled = auto_duck_enabled;
         }
-        self.preview_mode
-            .store(preview_stream_in_headphones, Ordering::SeqCst);
+        let was_preview = self
+            .preview_mode
+            .swap(preview_stream_in_headphones, Ordering::SeqCst);
+        if !was_preview && preview_stream_in_headphones {
+            // Pre-fill 30ms silence cushion so headphone preview turns on without an initial underrun click
+            if let Ok(mut pq) = self.preview_ring.lock() {
+                pq.clear();
+                pq.resize(1440, (0.0, 0.0));
+            }
+        } else if was_preview && !preview_stream_in_headphones {
+            if let Ok(mut pq) = self.preview_ring.lock() {
+                pq.clear();
+            }
+        }
         if persist {
             self.save_config();
         }
@@ -657,25 +689,26 @@ impl AudioRouter {
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let discovered = discover_windows_apps();
         let mut restore_targets = HashMap::new();
+        let mut restore_keys = HashMap::new();
+        for (app_key, strip_id) in &cfg.app_assignments {
+            if let Some(st) = cfg.strips.iter().find(|s| &s.id == strip_id) {
+                let eff = (st.monitor_volume * cfg.monitor_master_volume).clamp(0.0, 1.0);
+                let muted = st.monitor_muted || cfg.monitor_master_muted || eff <= 0.005;
+                let normal_vol = if muted { 0.0 } else { (eff * eff).clamp(0.0, 1.0) };
+                restore_keys.insert(app_key.clone(), (normal_vol, muted));
+            }
+        }
         for (pid, key, _, _, has_audio) in discovered {
             if !has_audio {
                 continue;
             }
             // ONLY touch apps the user explicitly added!
-            if let Some(strip_id) = cfg.app_assignments.get(&key) {
-                if let Some(st) = cfg.strips.iter().find(|s| &s.id == strip_id) {
-                    let muted = st.monitor_muted || cfg.monitor_master_muted;
-                    let normal_vol = if muted {
-                        0.0
-                    } else {
-                        (st.monitor_volume * cfg.monitor_master_volume).clamp(0.0, 1.0)
-                    };
-                    restore_targets.insert(pid, (normal_vol, muted));
-                }
+            if let Some(&target) = restore_keys.get(&key) {
+                restore_targets.insert(pid, target);
             }
         }
-        if !restore_targets.is_empty() {
-            apply_windows_session_volumes(&restore_targets);
+        if !restore_targets.is_empty() || !restore_keys.is_empty() {
+            apply_windows_session_volumes(&restore_targets, &restore_keys);
         }
     }
 
@@ -686,6 +719,16 @@ impl AudioRouter {
 
         let mut list = Vec::new();
         let mut vol_targets: HashMap<u32, (f32, bool)> = HashMap::new();
+        let mut app_key_targets: HashMap<String, (f32, bool)> = HashMap::new();
+
+        for (app_key, strip_id) in &cfg.app_assignments {
+            if let Some(strip) = cfg.strips.iter().find(|s| &s.id == strip_id) {
+                app_key_targets.insert(
+                    app_key.clone(),
+                    compute_applied_monitor_volume(strip, &cfg, preview),
+                );
+            }
+        }
 
         for (pid, key, proc_name, display_name, has_audio_session) in discovered {
             let assigned_strip = cfg.app_assignments.get(&key).cloned();
@@ -694,27 +737,10 @@ impl AudioRouter {
             if has_audio_session {
                 if let Some(ref strip_id) = assigned_strip {
                     if let Some(strip) = cfg.strips.iter().find(|s| &s.id == strip_id) {
-                        let want_stream = !cfg.stream_privacy_shield
-                            && !strip.stream_muted
-                            && strip.stream_volume > 0.005;
-
-                        let mon_muted = strip.monitor_muted
-                            || cfg.monitor_master_muted
-                            || strip.monitor_volume <= 0.005;
-
-                        let (applied_win_vol, applied_mute) = if preview || mon_muted {
-                            if want_stream {
-                                (0.008_f32, false) // Whisper floor keeps Windows Process Loopback alive
-                            } else {
-                                (0.0, true)
-                            }
-                        } else {
-                            let target =
-                                (strip.monitor_volume * cfg.monitor_master_volume).clamp(0.01, 1.0);
-                            (target, false)
-                        };
-
-                        vol_targets.insert(pid, (applied_win_vol, applied_mute));
+                        vol_targets.insert(
+                            pid,
+                            compute_applied_monitor_volume(strip, &cfg, preview),
+                        );
                     }
                 }
             }
@@ -729,8 +755,8 @@ impl AudioRouter {
             });
         }
 
-        if !vol_targets.is_empty() {
-            apply_windows_session_volumes(&vol_targets);
+        if !vol_targets.is_empty() || !app_key_targets.is_empty() {
+            apply_windows_session_volumes(&vol_targets, &app_key_targets);
         }
 
         if let Ok(mut g) = self.discovered_apps.lock() {
@@ -1338,47 +1364,41 @@ impl AudioRouter {
                     };
                     let strip = &cfg.strips[strip_idx];
 
-                    let want_stream = !cfg.stream_privacy_shield
-                        && !strip.stream_muted
-                        && strip.stream_volume > 0.005;
-
-                    let mon_muted = strip.monitor_muted
-                        || cfg.monitor_master_muted
-                        || strip.monitor_volume <= 0.005;
-
-                    let applied_win_vol = if is_preview || mon_muted {
-                        if want_stream { 0.008 } else { 0.0 }
-                    } else {
-                        (strip.monitor_volume * cfg.monitor_master_volume).clamp(0.01, 1.0)
-                    };
+                    let (applied_win_vol, applied_mute) =
+                        compute_applied_monitor_volume(strip, &cfg, is_preview);
 
                     let target_inv_comp = if !app.has_audio_session {
                         1.0
-                    } else if applied_win_vol >= 0.005 {
-                        (1.0 / applied_win_vol).min(130.0)
+                    } else if !applied_mute && applied_win_vol >= MONITOR_WHISPER_FLOOR * 0.5 {
+                        (1.0 / applied_win_vol).min(MAX_INV_COMP_GAIN)
                     } else {
                         0.0
                     };
 
-                    // Prevent 125x clipping spike on queued 40ms frames when monitor mute toggles:
-                    // drop instantaneously when gain decreases, and ramp smoothly over ~60ms when rising!
-                    let prev_ic = *smooth_inv_comp.get(&app.pid).unwrap_or(&1.0);
-                    let inv_comp = if target_inv_comp < prev_ic {
-                        target_inv_comp
-                    } else {
-                        prev_ic + 0.15 * (target_inv_comp - prev_ic)
-                    };
-                    smooth_inv_comp.insert(app.pid, inv_comp);
-
                     if let Some(tap) = taps.get(&app.pid) {
+                        let mut hop_raw = [(0.0_f32, 0.0_f32); HOP];
+                        let mut hop_count = 0usize;
+                        let mut hop_peak = 0.0_f32;
                         if let Ok(mut q) = tap.stereo_ring.lock() {
                             for f in 0..HOP {
                                 if let Some((l, r)) = q.pop_front() {
-                                    strip_bufs[strip_idx][f].0 += (l * inv_comp).clamp(-1.5, 1.5);
-                                    strip_bufs[strip_idx][f].1 += (r * inv_comp).clamp(-1.5, 1.5);
+                                    hop_raw[f] = (l, r);
+                                    hop_peak = hop_peak.max(l.abs().max(r.abs()));
+                                    hop_count = f + 1;
                                 } else {
                                     break;
                                 }
+                            }
+                        }
+                        if hop_count > 0 {
+                            let prev_ic = *smooth_inv_comp.get(&app.pid).unwrap_or(&1.0);
+                            let inv_comp =
+                                compute_safe_inv_comp(prev_ic, target_inv_comp, hop_peak);
+                            smooth_inv_comp.insert(app.pid, inv_comp);
+                            for f in 0..hop_count {
+                                let (l, r) = hop_raw[f];
+                                strip_bufs[strip_idx][f].0 += (l * inv_comp).clamp(-1.5, 1.5);
+                                strip_bufs[strip_idx][f].1 += (r * inv_comp).clamp(-1.5, 1.5);
                             }
                         }
                     }
@@ -1515,6 +1535,67 @@ impl AudioRouter {
             }
         });
     }
+}
+
+/// Minimum non-zero linear Windows session volume (`-80 dBFS`, 80x quieter than legacy 0.008)
+/// used when an app is muted for the user ("You" = 0% or muted) while still active on Stream.
+/// Keeps Windows 11 Process Loopback (32-bit IEEE float) alive with zero audible bleed in headphones.
+const MONITOR_WHISPER_FLOOR: f32 = 0.0001;
+const MAX_INV_COMP_GAIN: f32 = 10_500.0;
+
+fn compute_applied_monitor_volume(
+    strip: &StripConfig,
+    cfg: &RouterPersistedConfig,
+    preview: bool,
+) -> (f32, bool) {
+    let want_stream = !cfg.stream_privacy_shield
+        && !strip.stream_muted
+        && strip.stream_volume > 0.005
+        && cfg.stream_master_volume > 0.005;
+
+    let effective_mon = (strip.monitor_volume * cfg.monitor_master_volume).clamp(0.0, 1.0);
+    let mon_muted = strip.monitor_muted
+        || cfg.monitor_master_muted
+        || effective_mon <= 0.005;
+
+    if preview || mon_muted {
+        if want_stream {
+            (MONITOR_WHISPER_FLOOR, false)
+        } else {
+            (0.0, true)
+        }
+    } else {
+        // Perceptual audio taper (x^2.0) so low fader percentages feel natural while remaining
+        // strictly invertible for lossless Stream recovery via `1.0 / applied_win_vol`.
+        let tapered = (effective_mon * effective_mon).clamp(MONITOR_WHISPER_FLOOR, 1.0);
+        (tapered, false)
+    }
+}
+
+#[inline]
+fn sanitize_volume(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
+}
+
+/// Safely transitions inverse monitor-volume compensation without clipping queued pre-change frames.
+/// Always enforces a strict peak ceiling (`hop_peak * gain <= 1.25`) whenever gain > 1.0 so neither
+/// rapid volume drops nor empty-hop timing jitter can ever cause a pre-change distortion blast.
+fn compute_safe_inv_comp(prev_ic: f32, target_inv_comp: f32, hop_peak: f32) -> f32 {
+    let mut next_ic = if target_inv_comp <= prev_ic {
+        target_inv_comp
+    } else if hop_peak > 1e-6 && hop_peak * target_inv_comp > 1.25 {
+        prev_ic.min(1.25 / hop_peak)
+    } else {
+        target_inv_comp
+    };
+    if hop_peak > 1e-6 && next_ic > 1.0 && hop_peak * next_ic > 1.25 {
+        next_ic = (1.25 / hop_peak).min(next_ic);
+    }
+    next_ic
 }
 
 #[inline]
@@ -1716,24 +1797,15 @@ impl Drop for ComMtaGuard {
 }
 
 #[cfg(windows)]
-fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
-    use windows::core::{Interface, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
-    use windows::Win32::Media::Audio::{
-        eRender, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2,
-        IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
-    };
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+fn resolve_exe_name(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId,
-        IsWindowVisible,
-    };
 
-    unsafe fn resolve_exe_name(pid: u32) -> Option<String> {
+    unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
@@ -1756,6 +1828,21 @@ fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
             Some(name.to_string())
         }
     }
+}
+
+#[cfg(windows)]
+fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::Media::Audio::{
+        eRender, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId,
+        IsWindowVisible,
+    };
 
     unsafe extern "system" fn enum_top_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 {
@@ -2017,18 +2104,24 @@ fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
 }
 
 /// Applies per-process Windows session volumes across ALL active `eRender` playback devices in a single pass.
+/// Matches both cached PIDs and canonical `app_key` names so multi-process apps (Spotify, Chrome, Discord)
+/// and newly spawned audio sessions are silenced/adjusted immediately with zero delay.
 #[cfg(windows)]
-fn apply_windows_session_volumes(targets: &HashMap<u32, (f32, bool)>) {
+fn apply_windows_session_volumes(
+    targets: &HashMap<u32, (f32, bool)>,
+    app_key_targets: &HashMap<String, (f32, bool)>,
+) {
     use windows::core::Interface;
     use windows::Win32::Media::Audio::{
-        eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-        ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+        eRender, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
-    if targets.is_empty() {
+    if targets.is_empty() && app_key_targets.is_empty() {
         return;
     }
+    let self_pid = std::process::id();
 
     unsafe {
         let _com_guard = ComMtaGuard::init();
@@ -2060,13 +2153,27 @@ fn apply_windows_session_volumes(targets: &HashMap<u32, (f32, bool)>) {
                 let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
                     continue;
                 };
+                if ctrl2.GetState().ok() == Some(AudioSessionStateExpired) {
+                    continue;
+                }
                 let pid = ctrl2.GetProcessId().unwrap_or(0);
-                if let Some(&(volume, muted)) = targets.get(&pid) {
+                if pid == 0 || pid == self_pid {
+                    continue;
+                }
+                let matched = targets.get(&pid).copied().or_else(|| {
+                    if app_key_targets.is_empty() {
+                        return None;
+                    }
+                    let exe = resolve_exe_name(pid)?;
+                    let (app_key, _) = canonical_app_info(&exe)?;
+                    app_key_targets.get(&app_key).copied()
+                });
+                if let Some((volume, muted)) = matched {
                     if let Ok(sav) = ctrl.cast::<ISimpleAudioVolume>() {
                         let cur_v = sav.GetMasterVolume().unwrap_or(-1.0);
                         let cur_m = sav.GetMute().map(|b| b.as_bool()).unwrap_or(!muted);
                         let clamped = volume.clamp(0.0, 1.0);
-                        if (cur_v - clamped).abs() > 0.004 {
+                        if (cur_v - clamped).abs() > 1e-5 {
                             let _ = sav.SetMasterVolume(clamped, std::ptr::null());
                         }
                         if cur_m != muted {
@@ -2080,7 +2187,11 @@ fn apply_windows_session_volumes(targets: &HashMap<u32, (f32, bool)>) {
 }
 
 #[cfg(not(windows))]
-fn apply_windows_session_volumes(_targets: &HashMap<u32, (f32, bool)>) {}
+fn apply_windows_session_volumes(
+    _targets: &HashMap<u32, (f32, bool)>,
+    _app_key_targets: &HashMap<String, (f32, bool)>,
+) {
+}
 
 #[cfg(test)]
 mod tests {
@@ -2124,5 +2235,62 @@ mod tests {
         let first = g.next_pair(&mut resumed);
         assert!(first.0.abs() < 0.05 && first.1.abs() < 0.05);
     }
+
+    #[test]
+    fn monitor_zero_uses_inaudible_whisper_floor_and_safe_inv_comp_prevents_clipping() {
+        let mut cfg = RouterPersistedConfig::default();
+        let mut strip = cfg.strips[2].clone(); // Music
+        strip.monitor_volume = 0.0;
+        strip.monitor_muted = false;
+        strip.stream_volume = 0.77;
+        strip.stream_muted = false;
+
+        // YOU = 0%, STREAM = 77%: uses -80 dB inaudible floor (not -42 dB 0.008) so loopback stays alive
+        let (vol, muted) = compute_applied_monitor_volume(&strip, &cfg, false);
+        assert!(!muted);
+        assert!((vol - MONITOR_WHISPER_FLOOR).abs() < 1e-7);
+
+        // YOU = 0%, STREAM = 0%: true Windows OS mute
+        strip.stream_volume = 0.0;
+        let (vol_both_off, muted_both_off) = compute_applied_monitor_volume(&strip, &cfg, false);
+        assert_eq!(vol_both_off, 0.0);
+        assert!(muted_both_off);
+
+        // Master YOU = 0%, Strip YOU = 80%, STREAM = 77%: also drops to inaudible whisper floor
+        strip.monitor_volume = 0.8;
+        strip.stream_volume = 0.77;
+        cfg.monitor_master_volume = 0.0;
+        let (vol_master_zero, muted_master_zero) =
+            compute_applied_monitor_volume(&strip, &cfg, false);
+        assert!(!muted_master_zero);
+        assert!((vol_master_zero - MONITOR_WHISPER_FLOOR).abs() < 1e-7);
+
+        // Peak-guarded inverse gain transition prevents clipping on pre-change buffered frames
+        let target_ic = 1.0 / MONITOR_WHISPER_FLOOR; // 10,000x
+        // While old loud frames (peak 0.5) are still draining, keep prev_ic (1.0) -> ZERO clip!
+        let ic_before_arrival = compute_safe_inv_comp(1.0, target_ic, 0.5);
+        assert!(ic_before_arrival * 0.5 <= 1.25);
+        assert!((ic_before_arrival - 1.0).abs() < 1e-6);
+
+        // The instant attenuated frames arrive (peak 0.00005), snap cleanly to 10,000x -> recovers 0.5!
+        let ic_after_arrival = compute_safe_inv_comp(ic_before_arrival, target_ic, 0.00005);
+        assert!((ic_after_arrival - target_ic).abs() < 1e-3);
+        assert!((ic_after_arrival * 0.00005 - 0.5).abs() < 1e-4);
+
+        // Unmuting (target_ic drops back to 1.0) drops instantaneously -> ZERO clip!
+        assert_eq!(compute_safe_inv_comp(target_ic, 1.0, 0.00005), 1.0);
+
+        // Even if prev_ic already equals target_ic (e.g. after a silent gap), a sudden loud
+        // pre-change packet (peak 0.5) must still be peak-capped <= 1.25 -> ZERO distortion blast!
+        let ic_same_target_loud = compute_safe_inv_comp(target_ic, target_ic, 0.5);
+        assert!(ic_same_target_loud * 0.5 <= 1.2501);
+
+        // Non-finite volumes (NaN / Inf) must fall back cleanly instead of poisoning the mixer
+        assert_eq!(sanitize_volume(f32::NAN, 0.0, 1.0, 0.8), 0.8);
+        assert_eq!(sanitize_volume(f32::INFINITY, 0.0, 1.25, 1.0), 1.0);
+        assert_eq!(sanitize_volume(-0.5, 0.0, 1.0, 1.0), 0.0);
+        assert_eq!(sanitize_volume(2.0, 0.0, 1.25, 1.0), 1.25);
+    }
 }
+
 

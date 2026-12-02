@@ -318,7 +318,7 @@ export default function MicPanel() {
     input_db: -90,
     output_db: -90,
     noise_floor_db: -70,
-    gate_open: true,
+    gate_open: false,
     gain_reduction_db: 0,
     deesser_gr_db: 0,
     agc_gain_db: 0,
@@ -345,18 +345,48 @@ export default function MicPanel() {
   const [repairingCable, setRepairingCable] = useState(false);
   const [cableRepairNote, setCableRepairNote] = useState<{ ok: boolean; msg: string } | null>(null);
   const [resyncingAudio, setResyncingAudio] = useState(false);
+  const [togglingRun, setTogglingRun] = useState(false);
+  const [togglingMonitor, setTogglingMonitor] = useState(false);
   const [recoveryNotice, setRecoveryNotice] = useState<AudioRecoveryEvent | null>(null);
   const recoveryNoticeTimerRef = useRef<number | null>(null);
+  const hwMicVolTimerRef = useRef<number | null>(null);
+  const pendingHwMicVolRef = useRef<number | null>(null);
 
   const handleSetHwMicVol = async (pct: number, lock?: boolean) => {
+    pendingHwMicVolRef.current = null;
+    if (hwMicVolTimerRef.current !== null) {
+      clearTimeout(hwMicVolTimerRef.current);
+      hwMicVolTimerRef.current = null;
+    }
     try {
       const st = await invoke<HwMicStatus>("set_hw_mic_volume", {
         volumePct: pct,
         lockVolume: lock ?? null,
       });
       setHwMic(st);
-    } catch {
-      // ignore
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const scheduleHwMicVol = (pct: number) => {
+    setHwMic((prev) => (prev ? { ...prev, volume_pct: pct, target_pct: pct } : prev));
+    pendingHwMicVolRef.current = pct;
+    if (hwMicVolTimerRef.current !== null) {
+      clearTimeout(hwMicVolTimerRef.current);
+    }
+    hwMicVolTimerRef.current = window.setTimeout(() => {
+      hwMicVolTimerRef.current = null;
+      const target = pendingHwMicVolRef.current;
+      if (target !== null) {
+        void handleSetHwMicVol(target);
+      }
+    }, 150);
+  };
+
+  const flushHwMicVol = () => {
+    if (pendingHwMicVolRef.current !== null) {
+      void handleSetHwMicVol(pendingHwMicVolRef.current);
     }
   };
 
@@ -565,6 +595,15 @@ export default function MicPanel() {
         pendingSettingsRef.current = null;
         invoke("update_mic_settings", { settings: pending, persist: true }).catch(() => {});
       }
+      if (hwMicVolTimerRef.current !== null) {
+        clearTimeout(hwMicVolTimerRef.current);
+        hwMicVolTimerRef.current = null;
+      }
+      const pendingHw = pendingHwMicVolRef.current;
+      if (pendingHw !== null) {
+        pendingHwMicVolRef.current = null;
+        invoke("set_hw_mic_volume", { volumePct: pendingHw, lockVolume: null }).catch(() => {});
+      }
     };
   }, []);
 
@@ -664,15 +703,13 @@ export default function MicPanel() {
   };
 
   const handleToggleRun = async () => {
+    if (togglingRun) return;
+    setTogglingRun(true);
     setError(null);
-    if (meters.running) {
-      try {
+    try {
+      if (meters.running) {
         await invoke("stop_mic_engine");
-      } catch (e) {
-        setError(String(e));
-      }
-    } else {
-      try {
+      } else {
         persistPrefs(selectedInput, selectedOutput, autoStartMic, favorites);
         await invoke("start_mic_engine", {
           inputDevice: selectedInput || null,
@@ -684,13 +721,17 @@ export default function MicPanel() {
             setOutputs(outs);
           })
           .catch(() => {});
-      } catch (e) {
-        setError(String(e));
       }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setTogglingRun(false);
     }
   };
 
   const handleToggleMonitor = async () => {
+    if (togglingMonitor) return;
+    setTogglingMonitor(true);
     setError(null);
     try {
       if (!meters.running && !meters.monitoring) {
@@ -702,6 +743,8 @@ export default function MicPanel() {
       await invoke("toggle_mic_monitor");
     } catch (e) {
       setError(String(e));
+    } finally {
+      setTogglingMonitor(false);
     }
   };
 
@@ -958,7 +1001,9 @@ export default function MicPanel() {
             max={100}
             step={1}
             value={hwMic?.volume_pct ?? 80}
-            onChange={(e) => handleSetHwMicVol(parseInt(e.target.value, 10))}
+            onChange={(e) => scheduleHwMicVol(parseInt(e.target.value, 10))}
+            onPointerUp={flushHwMicVol}
+            onKeyUp={flushHwMicVol}
             className="w-28 accent-emerald-400"
           />
           <span

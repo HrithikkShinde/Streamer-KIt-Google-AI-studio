@@ -488,6 +488,7 @@ async fn run_twitch_irc(
     const IDLE_PING_SECS: u64 = 180;
     const PONG_TIMEOUT_SECS: u64 = 30;
     let url = "wss://irc-ws.chat.twitch.tv:443";
+    let mut retry_delay_secs: u64 = 3;
 
     loop {
         let connect_res = tokio::time::timeout(
@@ -522,6 +523,7 @@ async fn run_twitch_irc(
                         .is_ok();
 
                 if init_ok {
+                    retry_delay_secs = 3;
                     if let Ok(mut st) = status.lock() {
                         st.twitch_connected = true;
                         st.last_error = None;
@@ -601,7 +603,8 @@ async fn run_twitch_irc(
         if let Ok(mut st) = status.lock() {
             st.twitch_connected = false;
         }
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(retry_delay_secs)).await;
+        retry_delay_secs = (retry_delay_secs * 2).min(15);
     }
 }
 
@@ -660,12 +663,17 @@ fn parse_twitch_privmsg(line: &str) -> Option<ChatMessage> {
         }
     }
 
+    let trimmed_text = text.trim();
+    if trimmed_text.is_empty() {
+        return None;
+    }
+
     Some(ChatMessage {
         id,
         platform: "twitch".into(),
         author,
         color,
-        text: text.trim().to_string(),
+        text: trimmed_text.to_string(),
         badges,
         timestamp: Utc::now().to_rfc3339(),
     })
@@ -1304,5 +1312,8 @@ mod tests {
         assert_eq!(parsed.author, "coolviewer");
         assert_eq!(parsed.text, "gg wp!");
         assert_eq!(parsed.badges, vec!["moderator".to_string()]);
+
+        let blank_line = "@badge-info=;badges=;color=#FFFFFF;display-name=User;id=msg-2 :user!user@user.tmi.twitch.tv PRIVMSG #streamer :   ";
+        assert!(parse_twitch_privmsg(blank_line).is_none());
     }
 }

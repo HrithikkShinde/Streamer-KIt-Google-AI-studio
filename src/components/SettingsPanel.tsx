@@ -433,16 +433,18 @@ export default function SettingsPanel() {
         volumePct: pct,
         lockVolume: lock ?? null,
       });
+      hwMicCache = status;
       setHwMic(status);
-      setCfg((prev) =>
-        prev
-          ? {
-              ...prev,
-              hw_mic_target_pct: status.target_pct,
-              lock_hw_mic_volume: status.locked,
-            }
-          : prev
-      );
+      setCfg((prev) => {
+        if (!prev) return prev;
+        const next = {
+          ...prev,
+          hw_mic_target_pct: status.target_pct,
+          lock_hw_mic_volume: status.locked,
+        };
+        settingsCache = next;
+        return next;
+      });
     } catch (e) {
       setErrorBanner(String(e));
     }

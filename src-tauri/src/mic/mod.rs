@@ -1577,6 +1577,7 @@ pub struct MicEngine {
     monitor_stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     monitor_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     monitor_gen: Arc<AtomicU64>,
+    monitor_lock: Mutex<()>,
     lifecycle_lock: Mutex<()>,
 }
 
@@ -1723,6 +1724,7 @@ impl MicEngine {
             monitor_stop_tx: Mutex::new(None),
             monitor_join: Mutex::new(None),
             monitor_gen: Arc::new(AtomicU64::new(0)),
+            monitor_lock: Mutex::new(()),
             lifecycle_lock: Mutex::new(()),
         };
 
@@ -1993,7 +1995,7 @@ impl MicEngine {
         }
     }
 
-    pub fn stop_monitor(&self) {
+    fn stop_monitor_unlocked(&self) {
         self.monitor_gen.fetch_add(1, Ordering::SeqCst);
         self.monitoring.store(false, Ordering::SeqCst);
         if let Ok(mut tx) = self.monitor_stop_tx.lock() {
@@ -2011,14 +2013,20 @@ impl MicEngine {
         }
     }
 
+    pub fn stop_monitor(&self) {
+        let _mon_guard = self.monitor_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_monitor_unlocked();
+    }
+
     /// Live Mic Hearing (Sidetone): plays the real-time processed 48 kHz AI Mic stream
     /// straight to the user's default headphones/speakers with zero extra DSP overhead.
     pub fn toggle_monitor(&self) -> Result<bool, String> {
+        let _mon_guard = self.monitor_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.monitoring.load(Ordering::Relaxed) {
-            self.stop_monitor();
+            self.stop_monitor_unlocked();
             return Ok(false);
         }
-        self.stop_monitor();
+        self.stop_monitor_unlocked();
         if !self.running.load(Ordering::Relaxed) {
             return Err("Start the Mic Engine first to hear your live processed mic.".into());
         }
@@ -2237,6 +2245,16 @@ impl MicEngine {
         self.algo_latency_ms_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.output_buffer_ms_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.total_latency_ms_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.input_db_bits.store((-90.0_f32).to_bits(), Ordering::Relaxed);
+        self.output_db_bits.store((-90.0_f32).to_bits(), Ordering::Relaxed);
+        self.gain_reduction_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.deesser_gr_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.agc_gain_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.lufs_bits.store((-60.0_f32).to_bits(), Ordering::Relaxed);
+        self.vad_prob_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.lsnr_db_bits.store((-15.0_f32).to_bits(), Ordering::Relaxed);
+        self.primary_prob_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.gate_open.store(false, Ordering::Relaxed);
         if let Ok(mut st) = self.route_status.lock() {
             *st = "Stopped".into();
         }
@@ -3739,5 +3757,26 @@ mod dsp_probe {
         assert!(!detect_sleep_wake_jump(520, 500));
         assert!(!detect_sleep_wake_jump(4500, 500));
         assert!(detect_sleep_wake_jump(9200, 500));
+    }
+
+    #[test]
+    fn stop_resets_stale_meters_and_gate_state() {
+        let engine = MicEngine::new();
+        engine.running.store(true, Ordering::Relaxed);
+        engine.gate_open.store(true, Ordering::Relaxed);
+        engine.input_db_bits.store((-12.0_f32).to_bits(), Ordering::Relaxed);
+        engine.output_db_bits.store((-14.0_f32).to_bits(), Ordering::Relaxed);
+        engine.vad_prob_bits.store(0.95_f32.to_bits(), Ordering::Relaxed);
+        engine.gain_reduction_bits.store(6.5_f32.to_bits(), Ordering::Relaxed);
+
+        engine.stop();
+        let snap = engine.get_meters();
+        assert!(!snap.running);
+        assert!(!snap.gate_open);
+        assert_eq!(snap.input_db, -90.0);
+        assert_eq!(snap.output_db, -90.0);
+        assert_eq!(snap.vad_prob, 0.0);
+        assert_eq!(snap.gain_reduction_db, 0.0);
+        assert!(!engine.is_voice_active());
     }
 }

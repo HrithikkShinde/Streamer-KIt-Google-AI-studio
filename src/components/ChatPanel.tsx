@@ -149,6 +149,7 @@ export default function ChatPanel() {
   const atBottomRef = useRef<boolean>(true);
   const saveTimerRef = useRef<number | null>(null);
   const pendingConfigRef = useRef<ChatConfig | null>(null);
+  const configRef = useRef<ChatConfig>(DEFAULT_CFG);
   const copyTimerRef = useRef<number | null>(null);
 
   const inDesktopRuntime = isInteractiveRuntime();
@@ -159,7 +160,10 @@ export default function ChatPanel() {
     if (!inDesktopRuntime) return;
     invoke<ChatConfig>("get_chat_config")
       .then((c) => {
-        if (!cancelled) setConfig(c);
+        if (!cancelled) {
+          configRef.current = c;
+          setConfig(c);
+        }
       })
       .catch(() => {});
     invoke<ChatStatus>("get_chat_status")
@@ -212,6 +216,7 @@ export default function ChatPanel() {
 
     const unlistenCfg = listen<ChatConfig>("chat-config-updated", (ev) => {
       if (!cancelled && saveTimerRef.current === null) {
+        configRef.current = ev.payload;
         setConfig(ev.payload);
       }
     });
@@ -290,19 +295,21 @@ export default function ChatPanel() {
   };
 
   const patchConfig = (partial: Partial<ChatConfig>) => {
-    setConfig((prev) => {
-      const next = { ...prev, ...partial };
-      pendingConfigRef.current = next;
-      if (saveTimerRef.current !== null) {
-        clearTimeout(saveTimerRef.current);
+    const next = { ...configRef.current, ...partial };
+    configRef.current = next;
+    setConfig(next);
+    pendingConfigRef.current = next;
+    if (saveTimerRef.current !== null) {
+      clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      const toSave = pendingConfigRef.current;
+      pendingConfigRef.current = null;
+      if (toSave) {
+        invoke<ChatConfig>("update_chat_config", { config: toSave }).catch(() => {});
       }
-      saveTimerRef.current = window.setTimeout(() => {
-        saveTimerRef.current = null;
-        pendingConfigRef.current = null;
-        invoke<ChatConfig>("update_chat_config", { config: next }).catch(() => {});
-      }, 250);
-      return next;
-    });
+    }, 250);
   };
 
   const handleConnect = async () => {
