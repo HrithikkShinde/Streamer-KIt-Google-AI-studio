@@ -760,17 +760,10 @@ class WebSandboxRuntime {
   private fallbackGateOpen = false;
   private fallbackGateHoldUntil = 0;
   private micProcessedDest: MediaStreamAudioDestinationNode | null = null;
+  private micMonitorGainNode: GainNode | null = null;
   private micTimeBuf = new Float32Array(512);
   private micOutBuf = new Float32Array(512);
-  private micRecorder: MediaRecorder | null = null;
-  private micRecordedChunks: BlobPart[] = [];
-  private micRecordedUrl: string | null = null;
-  private micPlaybackAudio: HTMLAudioElement | null = null;
-  private micRecordingTest = false;
-  private micPlayingTest = false;
-  private micHasTestClip = false;
-  private micTestClipSecs = 0;
-  private micRecordStartedAt = 0;
+  private micMonitoring = false;
   private micSynthPhase = 0;
   private micLastVoiceActive = false;
   private micUnderrunCount = 0;
@@ -1065,6 +1058,8 @@ class WebSandboxRuntime {
       const outAnalyser = ctx.createAnalyser();
       outAnalyser.fftSize = 512;
       const processedDest = ctx.createMediaStreamDestination();
+      const monitorGain = ctx.createGain();
+      monitorGain.gain.value = chosenOut === BROWSER_MONITOR_OUT ? 1.0 : 0.0;
 
       let workletNode: AudioWorkletNode | null = null;
       if (typeof ctx.audioWorklet !== "undefined" && typeof AudioWorkletNode !== "undefined") {
@@ -1107,9 +1102,8 @@ class WebSandboxRuntime {
       comp.connect(gateGain);
       gateGain.connect(outAnalyser);
       outAnalyser.connect(processedDest);
-      if (chosenOut === BROWSER_MONITOR_OUT) {
-        outAnalyser.connect(ctx.destination);
-      }
+      outAnalyser.connect(monitorGain);
+      monitorGain.connect(ctx.destination);
 
       this.micContext = ctx;
       this.micStream = stream;
@@ -1125,6 +1119,8 @@ class WebSandboxRuntime {
       this.fallbackGateOpen = false;
       this.fallbackGateHoldUntil = 0;
       this.micProcessedDest = processedDest;
+      this.micMonitorGainNode = monitorGain;
+      this.micMonitoring = false;
       this.applyWebAudioDspSettings();
       this.micRunning = true;
       const liveTrackName = stream.getAudioTracks()[0]?.label || chosenIn;
@@ -1135,15 +1131,24 @@ class WebSandboxRuntime {
       return;
     }
 
+    this.micMonitoring = false;
     this.micRunning = true;
     this.micRouteStatus = `${chosenIn} (48 kHz Web DSP Sandbox) → ${chosenOut}`;
   }
 
   private async stopWebMic(): Promise<void> {
-    this.stopTestRecordInternal();
-    this.stopTestPlaybackInternal();
+    this.micMonitoring = false;
     this.micRunning = false;
     this.micLastVoiceActive = false;
+    if (this.micMonitorGainNode) {
+      try {
+        this.micMonitorGainNode.gain.value = 0;
+        this.micMonitorGainNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.micMonitorGainNode = null;
+    }
     if (this.micWorkletNode) {
       try {
         this.micWorkletNode.port.onmessage = null;
@@ -1179,106 +1184,20 @@ class WebSandboxRuntime {
     this.micRouteStatus = "Stopped";
   }
 
-  private startTestRecordInternal(): void {
-    this.stopTestPlaybackInternal();
-    this.micRecordingTest = true;
-    this.micRecordStartedAt = Date.now();
-    this.micRecordedChunks = [];
-
-    const recordStream = this.micProcessedDest?.stream ?? this.micStream;
-    if (recordStream && typeof MediaRecorder !== "undefined") {
-      try {
-        const rec = new MediaRecorder(recordStream);
-        rec.ondataavailable = (ev) => {
-          if (ev.data.size > 0) this.micRecordedChunks.push(ev.data);
-        };
-        rec.onstop = () => {
-          if (this.micRecordedChunks.length > 0) {
-            if (this.micRecordedUrl) URL.revokeObjectURL(this.micRecordedUrl);
-            const blob = new Blob(this.micRecordedChunks, { type: rec.mimeType || "audio/webm" });
-            this.micRecordedUrl = URL.createObjectURL(blob);
-            this.micHasTestClip = true;
-            this.micTestClipSecs = Math.max(0.5, (Date.now() - this.micRecordStartedAt) / 1000);
-          }
-        };
-        rec.start();
-        this.micRecorder = rec;
-      } catch {
-        this.micRecorder = null;
-      }
+  private toggleMicMonitorInternal(): boolean {
+    if (!this.micRunning) {
+      throw new Error("Start the Mic Engine first to hear your live processed mic.");
     }
+    this.micMonitoring = !this.micMonitoring;
+    if (this.micMonitorGainNode && this.micContext) {
+      const alwaysOn = this.micProfile.selected_output === BROWSER_MONITOR_OUT;
+      const targetGain = this.micMonitoring || alwaysOn ? 1.0 : 0.0;
+      this.micMonitorGainNode.gain.setTargetAtTime(targetGain, this.micContext.currentTime, 0.015);
+    }
+    return this.micMonitoring;
   }
 
-  private stopTestRecordInternal(): void {
-    if (!this.micRecordingTest) return;
-    this.micRecordingTest = false;
-    if (this.micRecorder && this.micRecorder.state !== "inactive") {
-      try {
-        this.micRecorder.stop();
-      } catch {
-        // ignore
-      }
-      this.micRecorder = null;
-    } else {
-      this.micHasTestClip = true;
-      this.micTestClipSecs = Math.max(1.0, Math.min(10.0, (Date.now() - this.micRecordStartedAt) / 1000));
-    }
-  }
 
-  private stopTestPlaybackInternal(): void {
-    this.micPlayingTest = false;
-    if (this.micPlaybackAudio) {
-      this.micPlaybackAudio.pause();
-      this.micPlaybackAudio.currentTime = 0;
-      this.micPlaybackAudio = null;
-    }
-  }
-
-  private toggleTestPlaybackInternal(): boolean {
-    if (this.micPlayingTest) {
-      this.stopTestPlaybackInternal();
-      return false;
-    }
-    if (!this.micHasTestClip) {
-      throw new Error("Record a voice test clip first.");
-    }
-    this.micPlayingTest = true;
-    if (this.micRecordedUrl) {
-      const audio = new Audio(this.micRecordedUrl);
-      audio.onended = () => {
-        this.micPlayingTest = false;
-        this.micPlaybackAudio = null;
-      };
-      audio.play().catch(() => {
-        this.micPlayingTest = false;
-      });
-      this.micPlaybackAudio = audio;
-    } else {
-      // Synthesize a pleasant vocal-formant test chime playback when using Studio Voice Test Generator
-      try {
-        const ctx = new AudioContext();
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = "triangle";
-        osc.frequency.setValueAtTime(196, ctx.currentTime);
-        osc.frequency.linearRampToValueAtTime(246.94, ctx.currentTime + 0.35);
-        osc.frequency.linearRampToValueAtTime(220, ctx.currentTime + 0.75);
-        gain.gain.setValueAtTime(0.08, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 1.1);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start();
-        osc.stop(ctx.currentTime + 1.15);
-        window.setTimeout(() => {
-          this.micPlayingTest = false;
-          ctx.close().catch(() => {});
-        }, 1200);
-      } catch {
-        this.micPlayingTest = false;
-      }
-    }
-    return true;
-  }
 
   private computeMicMeters(): MicMeterSnapshot {
     const s = this.micProfile.settings;
@@ -1358,9 +1277,6 @@ class WebSandboxRuntime {
     }
 
     this.micLastVoiceActive = this.micRunning && !this.micMuted && gateOpen && vadProb > 0.5;
-    if (this.micRecordingTest && Date.now() - this.micRecordStartedAt >= 8000) {
-      this.stopTestRecordInternal();
-    }
 
     const lat = this.computeMicLatency();
 
@@ -1378,10 +1294,7 @@ class WebSandboxRuntime {
       vad_prob: Number(vadProb.toFixed(2)),
       lsnr_db: this.micLastVoiceActive ? 18.5 : 2.1,
       primary_speaker_prob: this.micLastVoiceActive ? 0.94 : 0.05,
-      recording_test: this.micRecordingTest,
-      playing_test: this.micPlayingTest,
-      has_test_clip: this.micHasTestClip,
-      test_clip_secs: Number(this.micTestClipSecs.toFixed(1)),
+      monitoring: this.micMonitoring,
       route_status: this.micRouteStatus,
       latency_total_ms: lat.total,
       latency_input_ms: lat.input,
@@ -1416,7 +1329,7 @@ class WebSandboxRuntime {
         ? this.micContext.outputLatency * 1000
         : 0;
     const jitter = Math.sin(this.micSynthPhase * 0.7) * 0.6;
-    const input = Number((baseCtxMs > 0 ? Math.max(4, baseCtxMs) : (lowLat ? 10.2 : 16.5) + jitter * 0.4).toFixed(1));
+    const input = Number((baseCtxMs > 0 ? Math.max(4, baseCtxMs) : (lowLat ? 9.2 : 12.5) + jitter * 0.4).toFixed(1));
     const dsp = Number((s.bypass ? 0.3 : 1.7 + Math.abs(jitter) * 0.35).toFixed(2));
     const algo = s.bypass
       ? 0
@@ -1424,11 +1337,13 @@ class WebSandboxRuntime {
     const hasOut =
       Boolean(this.micProfile.selected_output) && this.micProfile.selected_output !== "None (Metering Only)";
     const output = hasOut
-      ? Number((outCtxMs > 0 ? Math.max(8, outCtxMs) : (lowLat ? 24.5 : 38.0) + jitter * 0.5).toFixed(1))
+      ? Number((outCtxMs > 0 ? Math.max(8, outCtxMs) : (lowLat ? 15.5 : 23.0) + jitter * 0.5).toFixed(1))
       : 0;
     const total = Number((input + dsp + algo + output).toFixed(1));
+    const warnMs = lowLat ? 75 : 90;
+    const criticalMs = lowLat ? 105 : 120;
     const health: "healthy" | "warn" | "critical" =
-      total >= 95 || dsp >= 8.5 ? "critical" : total >= 68 || dsp >= 6 ? "warn" : "healthy";
+      total >= criticalMs || dsp >= 8.5 ? "critical" : total >= warnMs || dsp >= 6 ? "warn" : "healthy";
     return { input, dsp, algo, output, total, health };
   }
 
@@ -2084,16 +1999,8 @@ class WebSandboxRuntime {
         return msg as T;
       }
 
-      case "start_mic_test_record":
-        this.startTestRecordInternal();
-        return undefined as T;
-
-      case "stop_mic_test_record":
-        this.stopTestRecordInternal();
-        return undefined as T;
-
-      case "toggle_mic_test_playback":
-        return this.toggleTestPlaybackInternal() as T;
+      case "toggle_mic_monitor":
+        return this.toggleMicMonitorInternal() as T;
 
       // --- Router ---
       case "get_router_state_instant":

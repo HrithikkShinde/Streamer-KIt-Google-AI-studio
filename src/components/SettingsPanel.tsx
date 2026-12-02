@@ -860,7 +860,7 @@ export default function SettingsPanel() {
                 Ultra-Low Latency WASAPI Buffer &amp; Anti-Drift Engine
               </div>
               <div className="text-xs text-zinc-400 mt-0.5">
-                Locks the output ring to ~14 ms with Silence-Snap zero-artifact drift resetting and proportional resampling so voice delay stays green and never creeps up over long streams.
+                Automatically adapts the output cushion to your mic&apos;s WASAPI burst interval with Silence-Snap &amp; Silence-Refill so voice delay stays tight without underruns. Turn off for extra jitter headroom on high-load games.
               </div>
             </div>
           </div>

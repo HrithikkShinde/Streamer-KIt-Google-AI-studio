@@ -95,10 +95,7 @@ export interface MicMeterSnapshot {
   vad_prob: number;
   lsnr_db: number;
   primary_speaker_prob: number;
-  recording_test: boolean;
-  playing_test: boolean;
-  has_test_clip: boolean;
-  test_clip_secs: number;
+  monitoring: boolean;
   route_status: string;
   latency_total_ms?: number;
   latency_input_ms?: number;

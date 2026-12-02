@@ -292,3 +292,80 @@ describe("Backup bundle validation & roundtrip", () => {
     }
   });
 });
+
+describe("Mic latency telemetry modes", () => {
+  it("reports healthy live latency in both Ultra-Low Latency and Safe modes", async () => {
+    const rt = getWebSandboxRuntime();
+    const initialSettings = await rt.invoke<Record<string, unknown>>("get_app_settings");
+    try {
+      await rt.invoke("start_mic_engine", {
+        inputDevice: "Studio Voice Test Generator (Browser Sandbox)",
+        outputDevice: "CABLE Input (VB-Audio Virtual Cable)",
+      });
+
+      await rt.invoke("update_app_settings", {
+        cfg: { ...initialSettings, ultra_low_latency: true },
+      });
+      const lowLatMeters = await rt.invoke<{
+        running: boolean;
+        latency_total_ms?: number;
+        latency_health?: string;
+      }>("get_mic_meters");
+      expect(lowLatMeters.running).toBe(true);
+      expect(lowLatMeters.latency_health).toBe("healthy");
+
+      await rt.invoke("update_app_settings", {
+        cfg: { ...initialSettings, ultra_low_latency: false },
+      });
+      const safeMeters = await rt.invoke<{
+        running: boolean;
+        latency_total_ms?: number;
+        latency_health?: string;
+      }>("get_mic_meters");
+      expect(safeMeters.running).toBe(true);
+      expect(safeMeters.latency_health).toBe("healthy");
+      expect((safeMeters.latency_total_ms ?? 0)).toBeGreaterThan(
+        lowLatMeters.latency_total_ms ?? 0
+      );
+    } finally {
+      await rt.invoke("stop_mic_engine");
+      await rt.invoke("update_app_settings", { cfg: initialSettings });
+    }
+  });
+
+  it("toggles live mic sidetone monitoring safely and resets on stop", async () => {
+    const rt = getWebSandboxRuntime();
+    await rt.invoke("stop_mic_engine");
+    await expect(rt.invoke("toggle_mic_monitor")).rejects.toThrow(/Start the Mic Engine/i);
+
+    try {
+      await rt.invoke("start_mic_engine", {
+        inputDevice: "Studio Voice Test Generator (Browser Sandbox)",
+        outputDevice: "CABLE Input (VB-Audio Virtual Cable)",
+      });
+
+      const on = await rt.invoke<boolean>("toggle_mic_monitor");
+      expect(on).toBe(true);
+      const metersOn = await rt.invoke<{ monitoring: boolean }>("get_mic_meters");
+      expect(metersOn.monitoring).toBe(true);
+
+      const off = await rt.invoke<boolean>("toggle_mic_monitor");
+      expect(off).toBe(false);
+      const metersOff = await rt.invoke<{ monitoring: boolean }>("get_mic_meters");
+      expect(metersOff.monitoring).toBe(false);
+
+      // Turn back on and verify stopping the mic engine automatically disables monitoring
+      expect(await rt.invoke<boolean>("toggle_mic_monitor")).toBe(true);
+      await rt.invoke("stop_mic_engine");
+      const metersStopped = await rt.invoke<{ running: boolean; monitoring: boolean }>(
+        "get_mic_meters"
+      );
+      expect(metersStopped.running).toBe(false);
+      expect(metersStopped.monitoring).toBe(false);
+    } finally {
+      await rt.invoke("stop_mic_engine");
+    }
+  });
+});
+
+

@@ -307,11 +307,23 @@ fn run_process_loopback_thread(
                                 q.push_back((pair[0], pair[1]));
                             }
                         }
-                        // Cap ring at ~40 ms (1920 frames) so lag never accumulates
-                        if q.len() > 1920 {
+                        // Cap ring at ~50 ms (2400 frames) so lag never accumulates while leaving
+                        // headroom for normal 20ms WASAPI loopback bursts + 10ms mixer ticks.
+                        // Crossfade over 32 samples at the splice point so trims never pop.
+                        if q.len() > 2400 {
+                            let anchor = q.front().copied().unwrap_or((0.0, 0.0));
                             let drop_n = q.len().saturating_sub(960);
                             for _ in 0..drop_n {
                                 q.pop_front();
+                            }
+                            let fade_len = 32.min(q.len());
+                            for i in 0..fade_len {
+                                let t = (i + 1) as f32 / (fade_len as f32 + 1.0);
+                                let cur = q[i];
+                                q[i] = (
+                                    anchor.0 * (1.0 - t) + cur.0 * t,
+                                    anchor.1 * (1.0 - t) + cur.1 * t,
+                                );
                             }
                         }
                     }

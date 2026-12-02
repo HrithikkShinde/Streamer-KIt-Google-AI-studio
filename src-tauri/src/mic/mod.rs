@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Arc, Condvar, Mutex,
 };
 
@@ -187,10 +187,8 @@ pub struct MicMeterSnapshot {
     pub vad_prob: f32,
     pub lsnr_db: f32,
     pub primary_speaker_prob: f32,
-    pub recording_test: bool,
-    pub playing_test: bool,
-    pub has_test_clip: bool,
-    pub test_clip_secs: f32,
+    #[serde(default)]
+    pub monitoring: bool,
     pub route_status: String,
     #[serde(default)]
     pub latency_total_ms: f32,
@@ -1153,54 +1151,179 @@ impl LinearResampler {
     }
 }
 
-/// Smooth bidirectional clock-drift compensation for the decoupled WASAPI output ring buffer.
-/// Keeps steady-state output cushion tightly locked (~14ms low-lat / ~24ms safe) using:
-/// 1. Silence-Snap: during quiet/gated pauses (<-55 dBFS), instantly snaps any drift back to target_len
-///    with zero audible artifact and zero drift-trim penalty.
-/// 2. Proportional Resampling: smoothly shrinks (-5/-12 smp) or stretches (+5 smp) active speech frames.
-/// 3. Click-Free Hard Ceiling: crossfades over 32 samples if an extreme OS stall ever exceeds hard_cap_len.
+const LOW_LAT_TROUGH_MARGIN_MS: f32 = 8.0;
+const SAFE_TROUGH_MARGIN_MS: f32 = 14.0;
+const LOW_LAT_MIN_POST_TARGET_MS: f32 = 14.0;
+const LOW_LAT_MAX_POST_TARGET_MS: f32 = 38.0;
+const SAFE_MIN_POST_TARGET_MS: f32 = 24.0;
+const SAFE_MAX_POST_TARGET_MS: f32 = 50.0;
+const MAX_TRACKED_BURST_MS: f32 = 30.0;
+const SILENCE_PEAK_THRESHOLD: f32 = 0.0018;
+const ADAPTIVE_PAD_STEP_MS: f32 = 4.0;
+const ADAPTIVE_PAD_MAX_MS: f32 = 16.0;
+const ADAPTIVE_PAD_DECAY_FRAMES: u32 = 3000;
+const STARTUP_UNDERRUN_WARMUP_FRAMES: u32 = 10;
+const LOW_LAT_WARN_MS: f32 = 75.0;
+const LOW_LAT_CRITICAL_MS: f32 = 105.0;
+const SAFE_WARN_MS: f32 = 90.0;
+const SAFE_CRITICAL_MS: f32 = 120.0;
+const DSP_WARN_MS: f32 = 6.0;
+const DSP_CRITICAL_MS: f32 = 8.5;
+
+/// Tracks transient underruns and temporarily expands the output ring safety cushion,
+/// then gently decays it back down after sustained zero-underrun operation.
+struct AdaptiveUnderrunPad {
+    pad_ms: f32,
+    last_underruns: u32,
+    frames_seen: u32,
+    clean_frames: u32,
+}
+
+impl AdaptiveUnderrunPad {
+    fn new(initial_underruns: u32) -> Self {
+        Self {
+            pad_ms: 0.0,
+            last_underruns: initial_underruns,
+            frames_seen: 0,
+            clean_frames: 0,
+        }
+    }
+
+    fn update(&mut self, current_underruns: u32) -> f32 {
+        self.frames_seen = self.frames_seen.saturating_add(1);
+        if current_underruns < self.last_underruns {
+            // User reset telemetry counters: keep the learned hardware cushion intact.
+            self.last_underruns = current_underruns;
+            return self.pad_ms;
+        }
+        if current_underruns > self.last_underruns {
+            let delta = current_underruns - self.last_underruns;
+            self.last_underruns = current_underruns;
+            if self.frames_seen >= STARTUP_UNDERRUN_WARMUP_FRAMES {
+                let bump = (delta.min(2) as f32) * ADAPTIVE_PAD_STEP_MS;
+                self.pad_ms = (self.pad_ms + bump).min(ADAPTIVE_PAD_MAX_MS);
+            }
+            self.clean_frames = 0;
+        } else if self.pad_ms > 0.0 {
+            self.clean_frames = self.clean_frames.saturating_add(1);
+            if self.clean_frames >= ADAPTIVE_PAD_DECAY_FRAMES {
+                self.clean_frames = 0;
+                self.pad_ms = (self.pad_ms - 1.0).max(0.0);
+            }
+        }
+        self.pad_ms
+    }
+
+    fn reset(&mut self, current_underruns: u32) {
+        self.pad_ms = 0.0;
+        self.last_underruns = current_underruns;
+        self.clean_frames = 0;
+    }
+}
+
+/// Computes the desired post-push output ring buffer depth so the pre-push trough
+/// always retains a safe jitter margin above the hardware's actual WASAPI burst size
+/// (e.g. 10 ms vs 18-20 ms USB mics) plus any adaptive underrun pad.
+fn compute_target_post_push_samples(
+    out_sr: usize,
+    low_lat: bool,
+    observed_burst_samples: usize,
+    adaptive_pad_ms: f32,
+) -> usize {
+    let sr = out_sr.max(8000);
+    let burst_ms = ((observed_burst_samples as f32 / sr as f32) * 1000.0)
+        .clamp(0.0, MAX_TRACKED_BURST_MS);
+    let pad_ms = adaptive_pad_ms.clamp(0.0, ADAPTIVE_PAD_MAX_MS);
+    let target_ms = if low_lat {
+        (burst_ms + LOW_LAT_TROUGH_MARGIN_MS + pad_ms)
+            .clamp(LOW_LAT_MIN_POST_TARGET_MS, LOW_LAT_MAX_POST_TARGET_MS)
+    } else {
+        (burst_ms + SAFE_TROUGH_MARGIN_MS + pad_ms)
+            .clamp(SAFE_MIN_POST_TARGET_MS, SAFE_MAX_POST_TARGET_MS)
+    };
+    ((sr as f32 * target_ms / 1000.0).round() as usize).max(1)
+}
+
+/// Smooth burst-aware bidirectional clock-drift compensation for the decoupled WASAPI output ring.
+/// Anchors the post-push peak to `observed_burst + trough_margin + adaptive_pad` using:
+/// 1. Symmetric Silence-Snap & Silence-Refill: during quiet/gated pauses (<-55 dBFS), sheds excess
+///    drift from the silent tail without clipping speech AND refills starved rings back to target.
+/// 2. Proportional Resampling: smoothly shrinks or stretches active speech frames scaled to chunk size.
+/// 3. Click-Free Hard Ceiling: crossfades over 32 samples if an extreme OS stall exceeds hard_cap.
 /// Returns `true` only if the emergency hard ceiling trimmed excess active speech audio.
-fn push_with_drift_compensation(
+fn push_with_drift_compensation_adaptive(
     q: &mut VecDeque<f32>,
     out_final: &[f32],
     out_sr: usize,
     low_lat: bool,
     frame_peak: f32,
+    observed_burst_samples: usize,
+    adaptive_pad_ms: f32,
 ) -> bool {
-    let target_len = if low_lat {
-        (out_sr * 14 / 1000).max(672) // ~14 ms steady cushion @ 48 kHz
-    } else {
-        (out_sr * 24 / 1000).max(1152) // ~24 ms steady cushion @ 48 kHz
-    };
-    let low_water_len = if low_lat {
-        (out_sr * 8 / 1000).max(384) // ~8 ms safety floor
-    } else {
-        (out_sr * 14 / 1000).max(672) // ~14 ms safety floor
-    };
-    let silence_snap_len = target_len + (out_sr * 2 / 1000).max(96); // +2 ms above target
-    let soft_drift_len = target_len + (out_sr * 5 / 1000).max(240); // +5 ms above target (~19ms / ~29ms)
-    let fast_drift_len = target_len + (out_sr * 12 / 1000).max(576); // +12 ms above target (~26ms / ~36ms)
-    let hard_cap_len = target_len + (out_sr * 20 / 1000).max(960); // ~34 ms / ~44 ms strict ceiling
-
-    // 1. Silence-Snap: on natural speech pauses or gated silence (<-55 dBFS), immediately shed any
-    //    accumulated clock drift back to target_len with zero clicks and zero pitch shift.
-    if frame_peak < 0.0018 && q.len() > silence_snap_len {
-        q.extend(out_final.iter().copied());
-        let drop_n = q.len().saturating_sub(target_len);
-        for _ in 0..drop_n {
-            q.pop_front();
-        }
+    if out_final.is_empty() {
         return false;
     }
+    let sr = out_sr.max(8000);
+    let effective_burst = observed_burst_samples.max(out_final.len());
+    let target_post_len =
+        compute_target_post_push_samples(sr, low_lat, effective_burst, adaptive_pad_ms);
+    let low_water_margin = if low_lat {
+        (sr * 2 / 1000).max(96) // trigger stretch if trough dips >2ms below target
+    } else {
+        (sr * 3 / 1000).max(144)
+    };
+    let critical_margin = if low_lat {
+        (sr * 5 / 1000).max(240)
+    } else {
+        (sr * 7 / 1000).max(336)
+    };
+    let low_water_post = target_post_len.saturating_sub(low_water_margin);
+    let critical_low_post = target_post_len.saturating_sub(critical_margin);
+    let silence_snap_post = target_post_len + (sr * 2 / 1000).max(96);
+    let soft_drift_post = target_post_len + (sr * 5 / 1000).max(240);
+    let fast_drift_post = target_post_len + (sr * 12 / 1000).max(576);
+    let hard_cap_post = target_post_len + (sr * 22 / 1000).max(1056);
 
-    // 2. Proportional bidirectional resampling during active speech
+    let projected_post_len = q.len() + out_final.len();
+
+    // 1. Symmetric Silence-Snap & Silence-Refill on natural pauses / gated silence (<-55 dBFS).
+    if frame_peak < SILENCE_PEAK_THRESHOLD {
+        if projected_post_len > silence_snap_post {
+            q.extend(out_final.iter().copied());
+            let drop_n = q.len().saturating_sub(target_post_len);
+            // Prefer dropping from the freshly-pushed silent tail so preceding vocal endings are never clipped.
+            let drop_tail = drop_n.min(out_final.len());
+            for _ in 0..drop_tail {
+                q.pop_back();
+            }
+            let drop_head = drop_n.saturating_sub(drop_tail);
+            for _ in 0..drop_head {
+                q.pop_front();
+            }
+            return false;
+        }
+        if projected_post_len < low_water_post {
+            q.extend(out_final.iter().copied());
+            let pad_n = target_post_len.saturating_sub(q.len());
+            for _ in 0..pad_n {
+                q.push_back(0.0);
+            }
+            return false;
+        }
+    }
+
+    // 2. Proportional bidirectional resampling during active speech (scaled to chunk duration)
+    let nominal_frame = (sr / 100).max(1);
+    let chunk_scale = ((out_final.len() + nominal_frame / 2) / nominal_frame).clamp(1, 2) as isize;
     let resample_delta: isize = if out_final.len() >= 120 {
-        if q.len() > fast_drift_len {
-            -12 // Fast catch-up (~2.5% rate trim, pulls 10ms drift down in ~400ms)
-        } else if q.len() > soft_drift_len {
-            -5 // Gentle catch-up (~1.0% rate trim, completely transparent)
-        } else if q.len() < low_water_len {
-            5 // Gentle stretch (+1.0%, prevents underruns when cable clock runs faster than USB mic)
+        if projected_post_len > fast_drift_post {
+            -12 * chunk_scale
+        } else if projected_post_len > soft_drift_post {
+            -5 * chunk_scale
+        } else if projected_post_len < critical_low_post {
+            9 * chunk_scale
+        } else if projected_post_len < low_water_post {
+            5 * chunk_scale
         } else {
             0
         }
@@ -1223,9 +1346,9 @@ fn push_with_drift_compensation(
     }
 
     // 3. Emergency hard ceiling with 32-sample linear crossfade at the splice point (zero click!)
-    if q.len() > hard_cap_len {
+    if q.len() > hard_cap_post {
         let anchor = q.front().copied().unwrap_or(0.0);
-        let drop_n = q.len().saturating_sub(target_len);
+        let drop_n = q.len().saturating_sub(target_post_len);
         for _ in 0..drop_n {
             q.pop_front();
         }
@@ -1237,6 +1360,17 @@ fn push_with_drift_compensation(
         return true;
     }
     false
+}
+
+#[cfg(test)]
+fn push_with_drift_compensation(
+    q: &mut VecDeque<f32>,
+    out_final: &[f32],
+    out_sr: usize,
+    low_lat: bool,
+    frame_peak: f32,
+) -> bool {
+    push_with_drift_compensation_adaptive(q, out_final, out_sr, low_lat, frame_peak, out_final.len(), 0.0)
 }
 
 /// Estimates algorithmic lookahead + STFT framing latency (ms) of the currently active DSP chain.
@@ -1257,12 +1391,14 @@ pub fn estimate_algo_latency_ms(cfg: &MicDspSettings) -> f32 {
     lookahead_ms + ai_ms
 }
 
-/// Classifies real-time mic pipeline health for the Live Latency Monitor.
-pub fn classify_latency_health(
+/// Classifies real-time mic pipeline health for the Live Latency Monitor, calibrated to the
+/// selected latency mode so Safe Mode's intentional extra cushion does not false-alarm as Elevated.
+pub fn classify_latency_health_for_mode(
     running: bool,
     recovering: bool,
     total_ms: f32,
     dsp_frame_ms: f32,
+    low_lat: bool,
 ) -> &'static str {
     if recovering {
         return "recovering";
@@ -1270,13 +1406,28 @@ pub fn classify_latency_health(
     if !running {
         return "stopped";
     }
-    if total_ms >= 95.0 || dsp_frame_ms >= 8.5 {
+    let (warn_ms, critical_ms) = if low_lat {
+        (LOW_LAT_WARN_MS, LOW_LAT_CRITICAL_MS)
+    } else {
+        (SAFE_WARN_MS, SAFE_CRITICAL_MS)
+    };
+    if total_ms >= critical_ms || dsp_frame_ms >= DSP_CRITICAL_MS {
         "critical"
-    } else if total_ms >= 68.0 || dsp_frame_ms >= 6.0 {
+    } else if total_ms >= warn_ms || dsp_frame_ms >= DSP_WARN_MS {
         "warn"
     } else {
         "healthy"
     }
+}
+
+/// Classifies real-time mic pipeline health using Ultra-Low Latency thresholds.
+pub fn classify_latency_health(
+    running: bool,
+    recovering: bool,
+    total_ms: f32,
+    dsp_frame_ms: f32,
+) -> &'static str {
+    classify_latency_health_for_mode(running, recovering, total_ms, dsp_frame_ms, true)
 }
 
 /// Returns `true` when wall-clock time jumped significantly past a dedicated sleep interval,
@@ -1286,18 +1437,31 @@ pub fn detect_sleep_wake_jump(wall_elapsed_ms: i64, expected_interval_ms: i64) -
 }
 
 /// Trims stale excess input samples if a transient OS/game stall backed up the raw queue,
-/// ensuring live voice latency snaps straight back instead of drifting seconds behind.
-fn trim_stale_input_backlog(q: &mut VecDeque<f32>, in_sr: usize, low_lat: bool) -> usize {
-    let max_fresh = if low_lat {
-        (in_sr * 30 / 1000).max(1440) // 30 ms trigger
+/// while respecting the hardware's observed WASAPI capture burst size so normal 18-20ms
+/// USB bursts are never dropped.
+fn trim_stale_input_backlog(
+    q: &mut VecDeque<f32>,
+    in_sr: usize,
+    low_lat: bool,
+    observed_in_burst_samples: usize,
+) -> usize {
+    let sr = in_sr.max(8000);
+    let burst = observed_in_burst_samples.min((sr * 30 / 1000).max(1440));
+    let base_max = if low_lat {
+        (sr * 36 / 1000).max(1728)
     } else {
-        (in_sr * 50 / 1000).max(2400) // 50 ms trigger
+        (sr * 60 / 1000).max(2880)
     };
-    let keep_fresh = if low_lat {
-        (in_sr * 12 / 1000).max(576) // snap down to 12 ms
+    let burst_max = burst.saturating_mul(2) + (sr * 16 / 1000).max(768);
+    let max_fresh = base_max.max(burst_max);
+
+    let base_keep = if low_lat {
+        (sr * 12 / 1000).max(576)
     } else {
-        (in_sr * 20 / 1000).max(960) // snap down to 20 ms
+        (sr * 20 / 1000).max(960)
     };
+    let keep_fresh = base_keep.max(burst);
+
     if q.len() > max_fresh {
         let drop_n = q.len().saturating_sub(keep_fresh);
         for _ in 0..drop_n {
@@ -1405,14 +1569,14 @@ pub struct MicEngine {
     primary_prob_bits: Arc<AtomicU32>,
     gate_open: Arc<AtomicBool>,
     route_status: Arc<Mutex<String>>,
-    recording_test: Arc<AtomicBool>,
-    playing_test: Arc<AtomicBool>,
-    test_clip_48k: Arc<Mutex<Vec<f32>>>,
+    monitoring: Arc<AtomicBool>,
+    monitor_ring: Arc<Mutex<VecDeque<f32>>>,
+    monitor_pull_samples: Arc<AtomicUsize>,
     stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     worker_join: Mutex<Option<std::thread::JoinHandle<()>>>,
-    test_play_stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    test_play_join: Mutex<Option<std::thread::JoinHandle<()>>>,
-    test_play_gen: Arc<AtomicU64>,
+    monitor_stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    monitor_join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    monitor_gen: Arc<AtomicU64>,
     lifecycle_lock: Mutex<()>,
 }
 
@@ -1551,14 +1715,14 @@ impl MicEngine {
             primary_prob_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             gate_open: Arc::new(AtomicBool::new(false)),
             route_status: Arc::new(Mutex::new("Stopped".into())),
-            recording_test: Arc::new(AtomicBool::new(false)),
-            playing_test: Arc::new(AtomicBool::new(false)),
-            test_clip_48k: Arc::new(Mutex::new(Vec::new())),
+            monitoring: Arc::new(AtomicBool::new(false)),
+            monitor_ring: Arc::new(Mutex::new(VecDeque::with_capacity(9600))),
+            monitor_pull_samples: Arc::new(AtomicUsize::new(480)),
             stop_tx: Mutex::new(None),
             worker_join: Mutex::new(None),
-            test_play_stop_tx: Mutex::new(None),
-            test_play_join: Mutex::new(None),
-            test_play_gen: Arc::new(AtomicU64::new(0)),
+            monitor_stop_tx: Mutex::new(None),
+            monitor_join: Mutex::new(None),
+            monitor_gen: Arc::new(AtomicU64::new(0)),
             lifecycle_lock: Mutex::new(()),
         };
 
@@ -1764,7 +1928,6 @@ impl MicEngine {
     }
 
     pub fn get_meters(&self) -> MicMeterSnapshot {
-        let clip_len = self.test_clip_48k.lock().map(|v| v.len()).unwrap_or(0);
         let is_running = self.running.load(Ordering::Relaxed);
         let is_recovering = self.recovering.load(Ordering::Relaxed);
         let lat_in = if is_running {
@@ -1792,7 +1955,9 @@ impl MicEngine {
         } else {
             0.0
         };
-        let health = classify_latency_health(is_running, is_recovering, lat_total, lat_dsp);
+        let low_lat = self.ultra_low_latency.load(Ordering::Relaxed);
+        let health =
+            classify_latency_health_for_mode(is_running, is_recovering, lat_total, lat_dsp, low_lat);
 
         MicMeterSnapshot {
             running: is_running,
@@ -1808,10 +1973,7 @@ impl MicEngine {
             vad_prob: f32::from_bits(self.vad_prob_bits.load(Ordering::Relaxed)),
             lsnr_db: f32::from_bits(self.lsnr_db_bits.load(Ordering::Relaxed)),
             primary_speaker_prob: f32::from_bits(self.primary_prob_bits.load(Ordering::Relaxed)),
-            recording_test: self.recording_test.load(Ordering::Relaxed),
-            playing_test: self.playing_test.load(Ordering::Relaxed),
-            has_test_clip: clip_len > 4800,
-            test_clip_secs: clip_len as f32 / DSP_SAMPLE_RATE,
+            monitoring: self.monitoring.load(Ordering::Relaxed),
             route_status: self.route_status.lock().map(|g| g.clone()).unwrap_or_default(),
             latency_total_ms: lat_total,
             latency_input_ms: lat_in,
@@ -1831,72 +1993,49 @@ impl MicEngine {
         }
     }
 
-    pub fn start_test_record(&self) -> Result<(), String> {
-        if !self.running.load(Ordering::Relaxed) {
-            return Err("Start the Mic Engine first before recording a test clip.".into());
-        }
-        self.stop_test_playback();
-        if let Ok(mut clip) = self.test_clip_48k.lock() {
-            clip.clear();
-        }
-        self.recording_test.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-
-    pub fn stop_test_record(&self) {
-        self.recording_test.store(false, Ordering::SeqCst);
-    }
-
-    pub fn stop_test_playback(&self) {
-        self.test_play_gen.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut tx) = self.test_play_stop_tx.lock() {
+    pub fn stop_monitor(&self) {
+        self.monitor_gen.fetch_add(1, Ordering::SeqCst);
+        self.monitoring.store(false, Ordering::SeqCst);
+        if let Ok(mut tx) = self.monitor_stop_tx.lock() {
             if let Some(sender) = tx.take() {
                 let _ = sender.send(());
             }
         }
-        if let Ok(mut j) = self.test_play_join.lock() {
+        if let Ok(mut j) = self.monitor_join.lock() {
             if let Some(handle) = j.take() {
                 let _ = handle.join();
             }
         }
-        self.playing_test.store(false, Ordering::SeqCst);
+        if let Ok(mut q) = self.monitor_ring.lock() {
+            q.clear();
+        }
     }
 
-    /// Decoupled Test Playback: dedicated DSP producer thread feeds a deep ring buffer so WASAPI never crackles!
-    pub fn toggle_test_playback(&self) -> Result<bool, String> {
-        if self.playing_test.load(Ordering::Relaxed) {
-            self.stop_test_playback();
+    /// Live Mic Hearing (Sidetone): plays the real-time processed 48 kHz AI Mic stream
+    /// straight to the user's default headphones/speakers with zero extra DSP overhead.
+    pub fn toggle_monitor(&self) -> Result<bool, String> {
+        if self.monitoring.load(Ordering::Relaxed) {
+            self.stop_monitor();
             return Ok(false);
         }
-        // Ensure any previous finished/stopping playback thread is fully joined first
-        self.stop_test_playback();
-        self.recording_test.store(false, Ordering::SeqCst);
-        let clip_copy = self
-            .test_clip_48k
-            .lock()
-            .map(|v| v.clone())
-            .unwrap_or_default();
-        if clip_copy.len() < FRAME_SIZE {
-            return Err("Record a short test clip first using the red Record button.".into());
+        self.stop_monitor();
+        if !self.running.load(Ordering::Relaxed) {
+            return Err("Start the Mic Engine first to hear your live processed mic.".into());
+        }
+
+        // Pre-fill 24ms silence cushion so initial WASAPI callbacks start click-free
+        if let Ok(mut q) = self.monitor_ring.lock() {
+            q.clear();
+            q.resize(1152, 0.0);
         }
 
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let my_gen = self.test_play_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let play_gen_arc = self.test_play_gen.clone();
-
-        let settings = self.settings.clone();
-        let settings_version = self.settings_version.clone();
-        let playing_flag = self.playing_test.clone();
-        let out_bits = self.output_db_bits.clone();
-        let gr_bits = self.gain_reduction_bits.clone();
-        let ds_bits = self.deesser_gr_bits.clone();
-        let agc_bits = self.agc_gain_bits.clone();
-        let lufs_bits = self.lufs_bits.clone();
-        let vad_bits = self.vad_prob_bits.clone();
-        let lsnr_bits = self.lsnr_db_bits.clone();
-        let prim_bits = self.primary_prob_bits.clone();
-        let gate_open = self.gate_open.clone();
+        let my_gen = self.monitor_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_arc = self.monitor_gen.clone();
+        let monitoring_flag = self.monitoring.clone();
+        let ring_cb = self.monitor_ring.clone();
+        let pull_cb = self.monitor_pull_samples.clone();
 
         let join_handle = std::thread::spawn(move || {
             let host = cpal::default_host();
@@ -1905,104 +2044,134 @@ impl MicEngine {
                 return;
             };
             let Ok(out_cfg) = out_dev.default_output_config() else {
-                let _ = ready_tx.send(Err("Failed to read default output config".into()));
+                let _ = ready_tx.send(Err("Failed to read default headphone/speaker config".into()));
                 return;
             };
 
             let out_sr = out_cfg.sample_rate().0;
             let out_ch = out_cfg.channels() as usize;
             let fmt = out_cfg.sample_format();
+            let ch = out_ch.max(1);
+            let ratio = 48000.0_f64 / (out_sr.max(8000) as f64);
 
-            let out_ring: Arc<Mutex<VecDeque<f32>>> =
-                Arc::new(Mutex::new(VecDeque::with_capacity(24000)));
-            let out_ring_cb = out_ring.clone();
-            let stop_dsp = Arc::new(AtomicBool::new(false));
-            let stop_dsp_worker = stop_dsp.clone();
+            let mut frac_pos = 0.0_f64;
+            let mut cur_s = 0.0_f32;
+            let mut next_s = 0.0_f32;
+            let mut underrun_guard = OutputUnderrunGuard::new();
 
-            // Dedicated DSP Producer Thread for Test Loopback (keeps WASAPI callback 100% tiny & glitch-free!)
-            let dsp_join_handle = std::thread::spawn(move || {
-                let mut dsp = MicDspProcessor::new();
-                let mut resampler = LinearResampler::new(48000, out_sr);
-                let mut cursor: usize = 0;
-                while !stop_dsp_worker.load(Ordering::Relaxed) {
-                    let q_len = out_ring.lock().map(|q| q.len()).unwrap_or(0);
-                    if q_len > 9600 {
-                        std::thread::sleep(std::time::Duration::from_millis(4));
-                        continue;
-                    }
-                    let mut frame_in = [0.0_f32; FRAME_SIZE];
-                    for s in &mut frame_in {
-                        *s = clip_copy[cursor];
-                        cursor = (cursor + 1) % clip_copy.len();
-                    }
-                    let mut frame_out = [0.0_f32; FRAME_SIZE];
-                    let cfg = settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let ver = settings_version.load(Ordering::Relaxed);
-                    dsp.process_frame(&frame_in, &mut frame_out, &cfg, ver);
-
-                    let mut pk = 0.0_f32;
-                    for &s in &frame_out {
-                        pk = pk.max(s.abs());
-                    }
-                    out_bits.store((20.0 * (pk + 1e-6).log10()).to_bits(), Ordering::Relaxed);
-                    gr_bits.store(dsp.last_gain_reduction_db.to_bits(), Ordering::Relaxed);
-                    ds_bits.store(dsp.deess_gr_db.to_bits(), Ordering::Relaxed);
-                    agc_bits.store(dsp.agc_gain_db.to_bits(), Ordering::Relaxed);
-                    lufs_bits.store(dsp.last_lufs.to_bits(), Ordering::Relaxed);
-                    vad_bits.store(dsp.last_vad_prob.to_bits(), Ordering::Relaxed);
-                    lsnr_bits.store(dsp.last_lsnr_db.to_bits(), Ordering::Relaxed);
-                    prim_bits.store(dsp.last_primary_prob.to_bits(), Ordering::Relaxed);
-                    gate_open.store(dsp.last_gate_open, Ordering::Relaxed);
-
-                    let mut resampled = Vec::with_capacity(FRAME_SIZE + 64);
-                    resampler.process(&frame_out, &mut resampled);
-                    if let Ok(mut q) = out_ring.lock() {
-                        q.extend(resampled);
-                    }
+            let mut next_sample_from = move |q: &mut VecDeque<f32>| -> f32 {
+                if (ratio - 1.0).abs() < 1e-6 {
+                    return underrun_guard.next_sample(q).0;
                 }
-            });
+                while frac_pos >= 1.0 {
+                    cur_s = next_s;
+                    next_s = underrun_guard.next_sample(q).0;
+                    frac_pos -= 1.0;
+                }
+                let f = frac_pos as f32;
+                let out = cur_s + (next_s - cur_s) * f;
+                frac_pos += ratio;
+                out
+            };
 
+            let sc: cpal::StreamConfig = out_cfg.into();
             let stream = match fmt {
                 SampleFormat::F32 => out_dev.build_output_stream(
-                    &out_cfg.into(),
+                    &sc,
                     move |data: &mut [f32], _| {
-                        if let Ok(mut q) = out_ring_cb.lock() {
-                            for frame in data.chunks_mut(out_ch.max(1)) {
-                                let s = q.pop_front().unwrap_or(0.0);
-                                for ch in frame.iter_mut() {
-                                    *ch = s;
+                        let n_frames = data.len() / ch;
+                        if n_frames > 0 {
+                            let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                            pull_cb.store(eq_48k.max(1), Ordering::Relaxed);
+                        }
+                        if let Ok(mut q) = ring_cb.lock() {
+                            for frame in data.chunks_mut(ch) {
+                                let s = next_sample_from(&mut q);
+                                for ch_s in frame.iter_mut() {
+                                    *ch_s = s;
                                 }
                             }
                         } else {
                             data.fill(0.0);
                         }
                     },
-                    |e| eprintln!("Test playback error: {e}"),
+                    |e| eprintln!("Live mic monitor output error: {e}"),
                     None,
                 ),
                 SampleFormat::I16 => out_dev.build_output_stream(
-                    &out_cfg.into(),
+                    &sc,
                     move |data: &mut [i16], _| {
-                        if let Ok(mut q) = out_ring_cb.lock() {
-                            for frame in data.chunks_mut(out_ch.max(1)) {
-                                let s = (q.pop_front().unwrap_or(0.0) * 32767.0)
+                        let n_frames = data.len() / ch;
+                        if n_frames > 0 {
+                            let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                            pull_cb.store(eq_48k.max(1), Ordering::Relaxed);
+                        }
+                        if let Ok(mut q) = ring_cb.lock() {
+                            for frame in data.chunks_mut(ch) {
+                                let s = (next_sample_from(&mut q) * 32767.0)
                                     .clamp(-32768.0, 32767.0)
                                     as i16;
-                                for ch in frame.iter_mut() {
-                                    *ch = s;
+                                for ch_s in frame.iter_mut() {
+                                    *ch_s = s;
                                 }
                             }
                         } else {
                             data.fill(0);
                         }
                     },
-                    |e| eprintln!("Test playback error: {e}"),
+                    |e| eprintln!("Live mic monitor output error: {e}"),
                     None,
                 ),
-                _ => {
-                    stop_dsp.store(true, Ordering::SeqCst);
-                    let _ = dsp_join_handle.join();
-                    let _ = ready_tx.send(Err(format!("Unsupported output format: {fmt:?}")));
+                SampleFormat::I32 => out_dev.build_output_stream(
+                    &sc,
+                    move |data: &mut [i32], _| {
+                        let n_frames = data.len() / ch;
+                        if n_frames > 0 {
+                            let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                            pull_cb.store(eq_48k.max(1), Ordering::Relaxed);
+                        }
+                        if let Ok(mut q) = ring_cb.lock() {
+                            for frame in data.chunks_mut(ch) {
+                                let s = (next_sample_from(&mut q) as f64 * 2_147_483_647.0)
+                                    .clamp(-2_147_483_648.0, 2_147_483_647.0)
+                                    as i32;
+                                for ch_s in frame.iter_mut() {
+                                    *ch_s = s;
+                                }
+                            }
+                        } else {
+                            data.fill(0);
+                        }
+                    },
+                    |e| eprintln!("Live mic monitor output error: {e}"),
+                    None,
+                ),
+                SampleFormat::U16 => out_dev.build_output_stream(
+                    &sc,
+                    move |data: &mut [u16], _| {
+                        let n_frames = data.len() / ch;
+                        if n_frames > 0 {
+                            let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                            pull_cb.store(eq_48k.max(1), Ordering::Relaxed);
+                        }
+                        if let Ok(mut q) = ring_cb.lock() {
+                            for frame in data.chunks_mut(ch) {
+                                let s = ((next_sample_from(&mut q) * 32767.0) + 32768.0)
+                                    .clamp(0.0, 65535.0)
+                                    as u16;
+                                for ch_s in frame.iter_mut() {
+                                    *ch_s = s;
+                                }
+                            }
+                        } else {
+                            data.fill(32768);
+                        }
+                    },
+                    |e| eprintln!("Live mic monitor output error: {e}"),
+                    None,
+                ),
+                other => {
+                    let _ = ready_tx.send(Err(format!("Unsupported monitor output format: {other:?}")));
                     return;
                 }
             };
@@ -2010,49 +2179,47 @@ impl MicEngine {
             let stream = match stream {
                 Ok(s) => s,
                 Err(e) => {
-                    stop_dsp.store(true, Ordering::SeqCst);
-                    let _ = dsp_join_handle.join();
-                    let _ = ready_tx.send(Err(format!("Test playback failed: {e}")));
+                    let _ = ready_tx.send(Err(format!("Failed to open headphone monitor: {e}")));
                     return;
                 }
             };
             if let Err(e) = stream.play() {
-                stop_dsp.store(true, Ordering::SeqCst);
-                let _ = dsp_join_handle.join();
-                let _ = ready_tx.send(Err(format!("Test playback start failed: {e}")));
+                let _ = ready_tx.send(Err(format!("Failed to start headphone monitor: {e}")));
                 return;
             }
-            playing_flag.store(true, Ordering::SeqCst);
+
+            monitoring_flag.store(true, Ordering::SeqCst);
             let _ = ready_tx.send(Ok(()));
             let _ = rx.recv();
-            stop_dsp.store(true, Ordering::SeqCst);
             drop(stream);
-            let _ = dsp_join_handle.join();
-            if play_gen_arc.load(Ordering::SeqCst) == my_gen {
-                playing_flag.store(false, Ordering::SeqCst);
+            if gen_arc.load(Ordering::SeqCst) == my_gen {
+                monitoring_flag.store(false, Ordering::SeqCst);
             }
         });
 
         let res = ready_rx
             .recv()
-            .unwrap_or_else(|_| Err("Test playback thread exited".into()));
+            .unwrap_or_else(|_| Err("Live monitor thread exited".into()));
         if res.is_ok() {
-            if let Ok(mut g) = self.test_play_stop_tx.lock() {
+            if let Ok(mut g) = self.monitor_stop_tx.lock() {
                 *g = Some(tx);
             }
-            if let Ok(mut j) = self.test_play_join.lock() {
+            if let Ok(mut j) = self.monitor_join.lock() {
                 *j = Some(join_handle);
             }
             Ok(true)
         } else {
+            self.monitoring.store(false, Ordering::SeqCst);
+            if let Ok(mut q) = self.monitor_ring.lock() {
+                q.clear();
+            }
             let _ = join_handle.join();
             Err(res.unwrap_err())
         }
     }
 
     fn stop_unlocked(&self) {
-        self.stop_test_record();
-        self.stop_test_playback();
+        self.stop_monitor();
         if let Ok(mut tx) = self.stop_tx.lock() {
             if let Some(sender) = tx.take() {
                 let _ = sender.send(());
@@ -2291,8 +2458,9 @@ impl MicEngine {
         let prim_bits = self.primary_prob_bits.clone();
         let gate_open = self.gate_open.clone();
         let route_status = self.route_status.clone();
-        let recording_test = self.recording_test.clone();
-        let test_clip_48k = self.test_clip_48k.clone();
+        let monitor_enabled_dsp = self.monitoring.clone();
+        let monitor_ring_dsp = self.monitor_ring.clone();
+        let monitor_pull_dsp = self.monitor_pull_samples.clone();
 
         let join_handle = std::thread::spawn(move || {
             let host = cpal::default_host();
@@ -2374,6 +2542,14 @@ impl MicEngine {
                 Arc::new(Mutex::new(VecDeque::with_capacity(24000)));
             let out_ring_dsp = out_ring.clone();
 
+            // Live hardware WASAPI burst-size telemetry (in device frames) so the ring cushion
+            // automatically adapts to 10ms, 18ms, or 20ms USB/virtual-cable callback intervals.
+            let in_burst_samples: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+            let out_pull_samples: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+            let in_burst_dsp = in_burst_samples.clone();
+            let out_pull_dsp = out_pull_samples.clone();
+            let underrun_cnt_dsp = underrun_cnt_arc.clone();
+
             let stop_worker = Arc::new(AtomicBool::new(false));
             let stop_worker_dsp = stop_worker.clone();
             let low_lat_dsp = low_lat_flag.clone();
@@ -2399,17 +2575,36 @@ impl MicEngine {
                 }
 
                 let _ = dsp_ready_tx.send(());
-                let mut accum_48k: VecDeque<f32> = VecDeque::with_capacity(2048);
-                let mut chunk_tmp: Vec<f32> = Vec::with_capacity(1024);
-                let mut buf_48k: Vec<f32> = Vec::with_capacity(1152);
-                let mut out_48k_all: Vec<f32> = Vec::with_capacity(2048);
-                let mut out_final: Vec<f32> = Vec::with_capacity(2176);
+                let max_chunk_in = ((in_sr as usize) * 25 / 1000).clamp(960, 4800);
+                let mut accum_48k: VecDeque<f32> = VecDeque::with_capacity(3072);
+                let mut chunk_tmp: Vec<f32> = Vec::with_capacity(max_chunk_in);
+                let mut buf_48k: Vec<f32> = Vec::with_capacity(2048);
+                let mut out_48k_all: Vec<f32> = Vec::with_capacity(2400);
+                let mut out_final: Vec<f32> = Vec::with_capacity(2560);
                 let mut dsp_ms_ema: f32 = 1.0;
+                let mut in_buf_ms_ema: f32 = -1.0;
+                let mut out_ring_ms_ema: f32 = -1.0;
+                let mut in_burst_env_raw: f32 = (in_sr as f32) * 0.010;
+                let mut burst_env_out_sr: f32 = (out_sr as f32) * 0.010;
+                let mut adaptive_pad =
+                    AdaptiveUnderrunPad::new(underrun_cnt_dsp.load(Ordering::Relaxed));
                 let has_out_device = out_setup_exists;
 
                 while !stop_worker_dsp.load(Ordering::Relaxed) {
                     chunk_tmp.clear();
                     let low_lat = low_lat_dsp.load(Ordering::Relaxed);
+                    let raw_in_burst = in_burst_dsp.load(Ordering::Relaxed);
+                    if raw_in_burst > 0 {
+                        let clamped_in = (raw_in_burst as f32)
+                            .min((in_sr as f32) * (MAX_TRACKED_BURST_MS / 1000.0));
+                        if clamped_in > in_burst_env_raw {
+                            in_burst_env_raw = clamped_in;
+                        } else {
+                            in_burst_env_raw = in_burst_env_raw * 0.998 + clamped_in * 0.002;
+                        }
+                    }
+                    let observed_in_burst_raw = in_burst_env_raw.round() as usize;
+
                     let raw_in_depth_samples: usize;
                     let do_flush: bool;
                     {
@@ -2426,7 +2621,9 @@ impl MicEngine {
                         }
                         do_flush = flush_flag_dsp.swap(false, Ordering::SeqCst);
                         if do_flush {
-                            let keep_in = ((in_sr as usize) * 10 / 1000).max(480);
+                            let keep_in = ((in_sr as usize) * 10 / 1000)
+                                .max(480)
+                                .max(observed_in_burst_raw);
                             if q.len() > keep_in {
                                 let drop_n = q.len() - keep_in;
                                 for _ in 0..drop_n {
@@ -2436,14 +2633,21 @@ impl MicEngine {
                             }
                         }
 
-                        // Snap back to live audio if an OS/game stall ever backed up raw input!
-                        if trim_stale_input_backlog(&mut q, in_sr as usize, low_lat) > 0 {
+                        // Snap back to live audio if an OS/game stall ever backed up raw input,
+                        // while never falsely trimming normal 18-20ms hardware capture bursts.
+                        if trim_stale_input_backlog(
+                            &mut q,
+                            in_sr as usize,
+                            low_lat,
+                            observed_in_burst_raw,
+                        ) > 0
+                        {
                             backlog_trim_arc.fetch_add(1, Ordering::Relaxed);
                         }
                         raw_in_depth_samples = q.len();
                         while let Some(s) = q.pop_front() {
                             chunk_tmp.push(s);
-                            if chunk_tmp.len() >= 960 {
+                            if chunk_tmp.len() >= max_chunk_in {
                                 break;
                             }
                         }
@@ -2452,6 +2656,7 @@ impl MicEngine {
                     // Non-destructive live buffer flush (e.g. after Windows wake):
                     // runs outside raw_pair_dsp lock so the WASAPI input callback is never stalled.
                     if do_flush {
+                        adaptive_pad.reset(underrun_cnt_dsp.load(Ordering::Relaxed));
                         if accum_48k.len() > FRAME_SIZE {
                             let drop_a = accum_48k.len() - FRAME_SIZE;
                             for _ in 0..drop_a {
@@ -2459,11 +2664,12 @@ impl MicEngine {
                             }
                         }
                         if let Ok(mut oq) = out_ring_dsp.lock() {
-                            let keep_out = if low_lat {
-                                ((out_sr as usize) * 14 / 1000).max(672)
-                            } else {
-                                ((out_sr as usize) * 24 / 1000).max(1152)
-                            };
+                            let keep_out = compute_target_post_push_samples(
+                                out_sr as usize,
+                                low_lat,
+                                burst_env_out_sr.round() as usize,
+                                0.0,
+                            );
                             if oq.len() > keep_out {
                                 let anchor = oq.front().copied().unwrap_or(0.0);
                                 let drop_o = oq.len() - keep_out;
@@ -2474,6 +2680,29 @@ impl MicEngine {
                                 for i in 0..fade_len {
                                     let t = (i + 1) as f32 / (fade_len as f32 + 1.0);
                                     oq[i] = anchor * (1.0 - t) + oq[i] * t;
+                                }
+                            }
+                        }
+                        if monitor_enabled_dsp.load(Ordering::Relaxed) {
+                            if let Ok(mut mq) = monitor_ring_dsp.lock() {
+                                let mon_pull = monitor_pull_dsp.load(Ordering::Relaxed);
+                                let keep_mon = compute_target_post_push_samples(
+                                    48000,
+                                    low_lat,
+                                    mon_pull.max(FRAME_SIZE),
+                                    0.0,
+                                );
+                                if mq.len() > keep_mon {
+                                    let anchor = mq.front().copied().unwrap_or(0.0);
+                                    let drop_m = mq.len() - keep_mon;
+                                    for _ in 0..drop_m {
+                                        mq.pop_front();
+                                    }
+                                    let fade_len = 32.min(mq.len());
+                                    for i in 0..fade_len {
+                                        let t = (i + 1) as f32 / (fade_len as f32 + 1.0);
+                                        mq[i] = anchor * (1.0 - t) + mq[i] * t;
+                                    }
                                 }
                             }
                         }
@@ -2492,19 +2721,10 @@ impl MicEngine {
                     buf_48k.clear();
                     in_resampler.process(&chunk_tmp, &mut buf_48k);
 
-                    if recording_test.load(Ordering::Relaxed) {
-                        if let Ok(mut clip) = test_clip_48k.lock() {
-                            if clip.len() < 48000 * 12 {
-                                clip.extend_from_slice(&buf_48k);
-                            } else {
-                                recording_test.store(false, Ordering::SeqCst);
-                            }
-                        }
-                    }
-
                     accum_48k.extend(buf_48k.iter().copied());
-                    // Prevent unbounded accumulation inside the 48kHz staging buffer
-                    let max_accum = FRAME_SIZE * 3;
+                    // Prevent unbounded accumulation inside the 48kHz staging buffer while allowing
+                    // normal 18-25ms bursts plus up to 10ms of framing remainder without false drops.
+                    let max_accum = FRAME_SIZE * 5;
                     if accum_48k.len() > max_accum {
                         let drop_n = accum_48k.len() - FRAME_SIZE;
                         for _ in 0..drop_n {
@@ -2564,35 +2784,97 @@ impl MicEngine {
                         out_final.clear();
                         out_resampler.process(&out_48k_all, &mut out_final);
 
-                        let mut out_ring_ms = 0.0_f32;
+                        // Track hardware burst envelope (max of resampled input burst & output pull)
+                        let in_burst_out = ((in_burst_env_raw as f64)
+                            * (out_sr.max(8000) as f64)
+                            / (in_sr.max(8000) as f64))
+                            as f32;
+                        let out_pull_now = out_pull_dsp.load(Ordering::Relaxed) as f32;
+                        let max_burst_samples =
+                            (out_sr.max(8000) as f32) * (MAX_TRACKED_BURST_MS / 1000.0);
+                        let instant_burst_out = in_burst_out
+                            .max(out_pull_now)
+                            .max(out_final.len() as f32)
+                            .min(max_burst_samples);
+                        if instant_burst_out > burst_env_out_sr {
+                            burst_env_out_sr = instant_burst_out;
+                        } else {
+                            burst_env_out_sr =
+                                burst_env_out_sr * 0.998 + instant_burst_out * 0.002;
+                        }
+                        let pad_ms = if has_out_device {
+                            adaptive_pad.update(underrun_cnt_dsp.load(Ordering::Relaxed))
+                        } else {
+                            0.0
+                        };
+
+                        let mut out_ring_instant_ms = 0.0_f32;
                         if let Ok(mut q) = out_ring_dsp.lock() {
-                            if push_with_drift_compensation(
+                            if push_with_drift_compensation_adaptive(
                                 &mut q,
                                 &out_final,
                                 out_sr as usize,
                                 low_lat,
                                 out_peak,
+                                burst_env_out_sr.round() as usize,
+                                pad_ms,
                             ) {
                                 backlog_trim_arc.fetch_add(1, Ordering::Relaxed);
                             }
                             if has_out_device {
                                 // Measure true sawtooth midpoint depth (not post-push peak) for accurate latency telemetry
                                 let mid_samples = q.len().saturating_sub(out_final.len() / 2);
-                                out_ring_ms =
+                                out_ring_instant_ms =
                                     (mid_samples as f32 / (out_sr.max(8000) as f32)) * 1000.0;
                             }
                         }
 
-                        let in_buf_ms = (raw_in_depth_samples as f32 / (in_sr.max(8000) as f32))
+                        // Feed live headphone sidetone directly from the processed 48 kHz stream
+                        if monitor_enabled_dsp.load(Ordering::Relaxed) {
+                            let mon_pull_48k = monitor_pull_dsp.load(Ordering::Relaxed);
+                            let in_burst_48k = ((in_burst_env_raw as f64) * 48000.0
+                                / (in_sr.max(8000) as f64))
+                                .round() as usize;
+                            let mon_burst = mon_pull_48k.max(in_burst_48k).max(out_48k_all.len());
+                            if let Ok(mut mq) = monitor_ring_dsp.lock() {
+                                let _ = push_with_drift_compensation_adaptive(
+                                    &mut mq,
+                                    &out_48k_all,
+                                    48000,
+                                    low_lat,
+                                    out_peak,
+                                    mon_burst,
+                                    0.0,
+                                );
+                            }
+                        }
+
+                        // Measure true average input queueing delay (excess backlog + half the fresh burst
+                        // + framing remainder) and smooth with an EMA so normal burst cadence doesn't spike.
+                        let excess_raw_samples =
+                            raw_in_depth_samples.saturating_sub(chunk_tmp.len());
+                        let in_mid_samples = excess_raw_samples + (chunk_tmp.len() / 2);
+                        let in_buf_instant_ms = (in_mid_samples as f32 / (in_sr.max(8000) as f32))
                             * 1000.0
                             + (accum_48k.len() as f32 / DSP_SAMPLE_RATE) * 1000.0;
-                        let algo_ms = estimate_algo_latency_ms(&cfg_snapshot);
-                        let total_ms = in_buf_ms + dsp_ms_ema + algo_ms + out_ring_ms;
+                        if in_buf_ms_ema < 0.0 {
+                            in_buf_ms_ema = in_buf_instant_ms;
+                        } else {
+                            in_buf_ms_ema = in_buf_ms_ema * 0.80 + in_buf_instant_ms * 0.20;
+                        }
+                        if out_ring_ms_ema < 0.0 || !has_out_device {
+                            out_ring_ms_ema = out_ring_instant_ms;
+                        } else {
+                            out_ring_ms_ema = out_ring_ms_ema * 0.80 + out_ring_instant_ms * 0.20;
+                        }
 
-                        in_buf_ms_bits.store(in_buf_ms.to_bits(), Ordering::Relaxed);
+                        let algo_ms = estimate_algo_latency_ms(&cfg_snapshot);
+                        let total_ms = in_buf_ms_ema + dsp_ms_ema + algo_ms + out_ring_ms_ema;
+
+                        in_buf_ms_bits.store(in_buf_ms_ema.to_bits(), Ordering::Relaxed);
                         dsp_ms_bits.store(dsp_ms_ema.to_bits(), Ordering::Relaxed);
                         algo_ms_bits.store(algo_ms.to_bits(), Ordering::Relaxed);
-                        out_buf_ms_bits.store(out_ring_ms.to_bits(), Ordering::Relaxed);
+                        out_buf_ms_bits.store(out_ring_ms_ema.to_bits(), Ordering::Relaxed);
                         total_lat_ms_bits.store(total_ms.to_bits(), Ordering::Relaxed);
                     }
                 }
@@ -2601,13 +2883,14 @@ impl MicEngine {
             // Wait until DeepFilterNet3 + Hush models are fully loaded & warmed up BEFORE starting WASAPI!
             let _ = dsp_ready_rx.recv();
 
-            // Pre-fill output ring with tight ~14ms (or ~24ms) steady cushion
+            // Pre-fill output ring with a burst-safe startup cushion (24ms low-lat / 32ms safe) so the
+            // first 1-2 WASAPI callbacks never underrun while waiting for the first 18-20ms mic burst.
             if let Ok(mut q) = out_ring.lock() {
                 let low_lat = low_lat_flag.load(Ordering::Relaxed);
                 let prefill = if low_lat {
-                    ((out_sr as usize) * 14 / 1000).clamp(672, 1440)
-                } else {
                     ((out_sr as usize) * 24 / 1000).clamp(1152, 2400)
+                } else {
+                    ((out_sr as usize) * 32 / 1000).clamp(1536, 3200)
                 };
                 q.resize(prefill, 0.0);
             }
@@ -2621,16 +2904,14 @@ impl MicEngine {
                 };
 
             let want_low_lat = low_lat_flag.load(Ordering::Relaxed);
-            // Tightly bounded raw input cap (45ms low-lat / 75ms safe) so input can NEVER accumulate delay!
-            let max_raw_in = if want_low_lat {
-                ((in_sr as usize) * 45 / 1000).max(2160)
-            } else {
-                ((in_sr as usize) * 75 / 1000).max(3600)
-            };
+            // Generous 85ms lock-free safety ceiling in the input callback; mode-aware live trimming
+            // is enforced dynamically by trim_stale_input_backlog in the DSP worker.
+            let max_raw_in = ((in_sr as usize) * 85 / 1000).max(4080);
 
             let in_err_flag = stream_err_flag.clone();
             let in_err_msg = last_stream_err.clone();
             let in_ticks_cb = in_ticks_arc.clone();
+            let in_burst_cb = in_burst_samples.clone();
 
             let in_stream = match in_fmt {
                 SampleFormat::F32 => {
@@ -2639,9 +2920,14 @@ impl MicEngine {
                         &make_stream_cfg(&in_cfg, want_low_lat),
                         move |data: &[f32], _| {
                             in_ticks_cb.fetch_add(1, Ordering::Relaxed);
+                            let ch = in_ch.max(1);
+                            let n_frames = data.len() / ch;
+                            if n_frames > 0 {
+                                in_burst_cb.store(n_frames, Ordering::Relaxed);
+                            }
                             let (lock, cvar) = &*pair;
                             if let Ok(mut q) = lock.lock() {
-                                for frame in data.chunks(in_ch.max(1)) {
+                                for frame in data.chunks(ch) {
                                     if q.len() >= max_raw_in {
                                         q.pop_front();
                                     }
@@ -2666,9 +2952,14 @@ impl MicEngine {
                         &make_stream_cfg(&in_cfg, want_low_lat),
                         move |data: &[i16], _| {
                             in_ticks_cb.fetch_add(1, Ordering::Relaxed);
+                            let ch = in_ch.max(1);
+                            let n_frames = data.len() / ch;
+                            if n_frames > 0 {
+                                in_burst_cb.store(n_frames, Ordering::Relaxed);
+                            }
                             let (lock, cvar) = &*pair;
                             if let Ok(mut q) = lock.lock() {
-                                for frame in data.chunks(in_ch.max(1)) {
+                                for frame in data.chunks(ch) {
                                     if q.len() >= max_raw_in {
                                         q.pop_front();
                                     }
@@ -2693,9 +2984,14 @@ impl MicEngine {
                         &make_stream_cfg(&in_cfg, want_low_lat),
                         move |data: &[i32], _| {
                             in_ticks_cb.fetch_add(1, Ordering::Relaxed);
+                            let ch = in_ch.max(1);
+                            let n_frames = data.len() / ch;
+                            if n_frames > 0 {
+                                in_burst_cb.store(n_frames, Ordering::Relaxed);
+                            }
                             let (lock, cvar) = &*pair;
                             if let Ok(mut q) = lock.lock() {
-                                for frame in data.chunks(in_ch.max(1)) {
+                                for frame in data.chunks(ch) {
                                     if q.len() >= max_raw_in {
                                         q.pop_front();
                                     }
@@ -2720,9 +3016,14 @@ impl MicEngine {
                         &make_stream_cfg(&in_cfg, want_low_lat),
                         move |data: &[u16], _| {
                             in_ticks_cb.fetch_add(1, Ordering::Relaxed);
+                            let ch = in_ch.max(1);
+                            let n_frames = data.len() / ch;
+                            if n_frames > 0 {
+                                in_burst_cb.store(n_frames, Ordering::Relaxed);
+                            }
                             let (lock, cvar) = &*pair;
                             if let Ok(mut q) = lock.lock() {
-                                for frame in data.chunks(in_ch.max(1)) {
+                                for frame in data.chunks(ch) {
                                     if q.len() >= max_raw_in {
                                         q.pop_front();
                                     }
@@ -2772,12 +3073,14 @@ impl MicEngine {
                 let out_err_msg = last_stream_err.clone();
                 let out_ticks_cb = out_ticks_arc.clone();
                 let underrun_cb = underrun_cnt_arc.clone();
+                let out_pull_cb = out_pull_samples.clone();
 
                 let built = match out_fmt {
                     SampleFormat::F32 => {
                         let r1 = ring_out.clone();
                         let t1 = out_ticks_cb.clone();
                         let u1 = underrun_cb.clone();
+                        let p1 = out_pull_cb.clone();
                         let ef1 = out_err_flag.clone();
                         let em1 = out_err_msg.clone();
                         let mut guard1 = OutputUnderrunGuard::new();
@@ -2785,14 +3088,19 @@ impl MicEngine {
                             &make_stream_cfg(&out_cfg, want_low_lat),
                             move |data: &mut [f32], _| {
                                 t1.fetch_add(1, Ordering::Relaxed);
+                                let ch = out_ch.max(1);
+                                let n_frames = data.len() / ch;
+                                if n_frames > 0 {
+                                    p1.store(n_frames, Ordering::Relaxed);
+                                }
                                 if let Ok(mut q) = r1.lock() {
-                                    for frame in data.chunks_mut(out_ch.max(1)) {
+                                    for frame in data.chunks_mut(ch) {
                                         let (s, ur) = guard1.next_sample(&mut q);
                                         if ur {
                                             u1.fetch_add(1, Ordering::Relaxed);
                                         }
-                                        for ch in frame.iter_mut() {
-                                            *ch = s;
+                                        for ch_s in frame.iter_mut() {
+                                            *ch_s = s;
                                         }
                                     }
                                 } else {
@@ -2815,14 +3123,19 @@ impl MicEngine {
                                 &make_stream_cfg(&out_cfg, false),
                                 move |data: &mut [f32], _| {
                                     out_ticks_cb.fetch_add(1, Ordering::Relaxed);
+                                    let ch = out_ch.max(1);
+                                    let n_frames = data.len() / ch;
+                                    if n_frames > 0 {
+                                        out_pull_cb.store(n_frames, Ordering::Relaxed);
+                                    }
                                     if let Ok(mut q) = r2.lock() {
-                                        for frame in data.chunks_mut(out_ch.max(1)) {
+                                        for frame in data.chunks_mut(ch) {
                                             let (s, ur) = guard2.next_sample(&mut q);
                                             if ur {
                                                 underrun_cb.fetch_add(1, Ordering::Relaxed);
                                             }
-                                            for ch in frame.iter_mut() {
-                                                *ch = s;
+                                            for ch_s in frame.iter_mut() {
+                                                *ch_s = s;
                                             }
                                         }
                                     } else {
@@ -2844,6 +3157,7 @@ impl MicEngine {
                         let r1 = ring_out.clone();
                         let t1 = out_ticks_cb.clone();
                         let u1 = underrun_cb.clone();
+                        let p1 = out_pull_cb.clone();
                         let ef1 = out_err_flag.clone();
                         let em1 = out_err_msg.clone();
                         let mut guard1 = OutputUnderrunGuard::new();
@@ -2851,15 +3165,20 @@ impl MicEngine {
                             &make_stream_cfg(&out_cfg, want_low_lat),
                             move |data: &mut [i16], _| {
                                 t1.fetch_add(1, Ordering::Relaxed);
+                                let ch = out_ch.max(1);
+                                let n_frames = data.len() / ch;
+                                if n_frames > 0 {
+                                    p1.store(n_frames, Ordering::Relaxed);
+                                }
                                 if let Ok(mut q) = r1.lock() {
-                                    for frame in data.chunks_mut(out_ch.max(1)) {
+                                    for frame in data.chunks_mut(ch) {
                                         let (fv, ur) = guard1.next_sample(&mut q);
                                         if ur {
                                             u1.fetch_add(1, Ordering::Relaxed);
                                         }
                                         let s = (fv * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                                        for ch in frame.iter_mut() {
-                                            *ch = s;
+                                        for ch_s in frame.iter_mut() {
+                                            *ch_s = s;
                                         }
                                     }
                                 } else {
@@ -2882,15 +3201,20 @@ impl MicEngine {
                                 &make_stream_cfg(&out_cfg, false),
                                 move |data: &mut [i16], _| {
                                     out_ticks_cb.fetch_add(1, Ordering::Relaxed);
+                                    let ch = out_ch.max(1);
+                                    let n_frames = data.len() / ch;
+                                    if n_frames > 0 {
+                                        out_pull_cb.store(n_frames, Ordering::Relaxed);
+                                    }
                                     if let Ok(mut q) = r2.lock() {
-                                        for frame in data.chunks_mut(out_ch.max(1)) {
+                                        for frame in data.chunks_mut(ch) {
                                             let (fv, ur) = guard2.next_sample(&mut q);
                                             if ur {
                                                 underrun_cb.fetch_add(1, Ordering::Relaxed);
                                             }
                                             let s = (fv * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                                            for ch in frame.iter_mut() {
-                                                *ch = s;
+                                            for ch_s in frame.iter_mut() {
+                                                *ch_s = s;
                                             }
                                         }
                                     } else {
@@ -2915,8 +3239,13 @@ impl MicEngine {
                             &make_stream_cfg(&out_cfg, want_low_lat),
                             move |data: &mut [i32], _| {
                                 out_ticks_cb.fetch_add(1, Ordering::Relaxed);
+                                let ch = out_ch.max(1);
+                                let n_frames = data.len() / ch;
+                                if n_frames > 0 {
+                                    out_pull_cb.store(n_frames, Ordering::Relaxed);
+                                }
                                 if let Ok(mut q) = r1.lock() {
-                                    for frame in data.chunks_mut(out_ch.max(1)) {
+                                    for frame in data.chunks_mut(ch) {
                                         let (fv, ur) = guard1.next_sample(&mut q);
                                         if ur {
                                             underrun_cb.fetch_add(1, Ordering::Relaxed);
@@ -2924,8 +3253,8 @@ impl MicEngine {
                                         let s = (fv as f64 * 2_147_483_647.0)
                                             .clamp(-2_147_483_648.0, 2_147_483_647.0)
                                             as i32;
-                                        for ch in frame.iter_mut() {
-                                            *ch = s;
+                                        for ch_s in frame.iter_mut() {
+                                            *ch_s = s;
                                         }
                                     }
                                 } else {
@@ -2949,8 +3278,13 @@ impl MicEngine {
                             &make_stream_cfg(&out_cfg, want_low_lat),
                             move |data: &mut [u16], _| {
                                 out_ticks_cb.fetch_add(1, Ordering::Relaxed);
+                                let ch = out_ch.max(1);
+                                let n_frames = data.len() / ch;
+                                if n_frames > 0 {
+                                    out_pull_cb.store(n_frames, Ordering::Relaxed);
+                                }
                                 if let Ok(mut q) = r1.lock() {
-                                    for frame in data.chunks_mut(out_ch.max(1)) {
+                                    for frame in data.chunks_mut(ch) {
                                         let (fv, ur) = guard1.next_sample(&mut q);
                                         if ur {
                                             underrun_cb.fetch_add(1, Ordering::Relaxed);
@@ -2958,8 +3292,8 @@ impl MicEngine {
                                         let s = ((fv * 32767.0) + 32768.0)
                                             .clamp(0.0, 65535.0)
                                             as u16;
-                                        for ch in frame.iter_mut() {
-                                            *ch = s;
+                                        for ch_s in frame.iter_mut() {
+                                            *ch_s = s;
                                         }
                                     }
                                 } else {
@@ -3212,7 +3546,8 @@ mod dsp_probe {
     #[test]
     fn bidirectional_clock_drift_prevents_underrun_and_overflow() {
         let mut q = VecDeque::with_capacity(8192);
-        q.resize(672, 0.0); // 14ms initial cushion at 48kHz
+        let expected_target = compute_target_post_push_samples(48000, true, 480, 0.0);
+        q.resize(expected_target - 480, 0.0); // 8ms pre-push trough at 48kHz
         let frame: Vec<f32> = (0..480)
             .map(|i| (2.0 * PI * 440.0 * i as f32 / 48000.0).sin() * 0.5)
             .collect();
@@ -3238,8 +3573,19 @@ mod dsp_probe {
         assert!(!hard_trimmed, "Silence-snap must not count as a hard-cap trim");
         assert_eq!(
             drifted.len(),
-            672,
-            "Silence-snap must reset output ring cleanly back to 14ms target (672 samples)"
+            expected_target,
+            "Silence-snap must reset output ring cleanly back to burst-aware target ({expected_target} samples)"
+        );
+
+        // Verify Symmetric Silence-Refill heals an empty post-underrun ring back to target immediately
+        let mut starved = VecDeque::new();
+        let trimmed_starved =
+            push_with_drift_compensation(&mut starved, &silent_frame, 48000, true, 0.0);
+        assert!(!trimmed_starved);
+        assert_eq!(
+            starved.len(),
+            expected_target,
+            "Silence-refill must restore starved ring back to target cushion immediately"
         );
 
         // Simulate an emergency stall underrun and verify smooth 32-sample crossfade (no step click)
@@ -3259,13 +3605,97 @@ mod dsp_probe {
 
         // Verify stale input backlog trims immediately back to 12ms (never stays 1-2s behind)
         let mut stale_in: VecDeque<f32> = VecDeque::from(vec![0.1_f32; 48000]); // 1.0s stall
-        let dropped = trim_stale_input_backlog(&mut stale_in, 48000, true);
+        let dropped = trim_stale_input_backlog(&mut stale_in, 48000, true, 480);
         assert!(dropped > 40000, "Must shed stale 1s backlog immediately");
         assert!(
             stale_in.len() <= 576,
             "Fresh input tail must snap back to <=12ms, got {}",
             stale_in.len()
         );
+    }
+
+    #[test]
+    fn bursty_wasapi_18ms_input_has_zero_underruns_and_no_false_trims() {
+        // Reproduces hardware delivering ~18-20ms WASAPI capture bursts (864-960 samples @ 48kHz)
+        // while the virtual cable output pulls continuously in 10ms (480-sample) chunks.
+        for low_lat in [true, false] {
+            let burst_len = 960; // 20ms bursts (2x 480-sample DSP frames)
+            let target = compute_target_post_push_samples(48000, low_lat, burst_len, 0.0);
+            let mut out_ring = VecDeque::with_capacity(8192);
+            let prefill = if low_lat { 1152 } else { 1536 }; // 24ms / 32ms startup pre-fill
+            out_ring.resize(prefill, 0.0);
+
+            let speech_burst: Vec<f32> = (0..burst_len)
+                .map(|i| (2.0 * PI * 320.0 * i as f32 / 48000.0).sin() * 0.4)
+                .collect();
+            let silent_burst = vec![0.0_f32; burst_len];
+            let mut guard = OutputUnderrunGuard::new();
+            let mut underruns = 0u32;
+            let mut hard_trims = 0u32;
+
+            for step in 0..1000 {
+                // Output drains 20ms between 20ms bursts (with alternating +-2ms OS jitter)
+                let jitter: isize = match step % 4 {
+                    0 => 96,   // +2ms late input wake
+                    2 => -96,  // -2ms early input wake
+                    _ => 0,
+                };
+                let pull_count = (burst_len as isize + jitter) as usize;
+                for _ in 0..pull_count {
+                    let (_, ur) = guard.next_sample(&mut out_ring);
+                    if ur {
+                        underruns += 1;
+                    }
+                }
+                // Alternate active speech and gated pauses to stress silence-snap & drift stretch
+                let (buf, peak) = if (step / 25) % 2 == 0 {
+                    (&speech_burst, 0.4_f32)
+                } else {
+                    (&silent_burst, 0.0_f32)
+                };
+                if push_with_drift_compensation_adaptive(
+                    &mut out_ring,
+                    buf,
+                    48000,
+                    low_lat,
+                    peak,
+                    burst_len,
+                    0.0,
+                ) {
+                    hard_trims += 1;
+                }
+            }
+
+            assert_eq!(
+                underruns, 0,
+                "Bursty 20ms WASAPI mic must achieve 0 underruns (low_lat={low_lat}, target={target})"
+            );
+            assert_eq!(
+                hard_trims, 0,
+                "Bursty 20ms WASAPI mic must not trigger emergency hard trims (low_lat={low_lat})"
+            );
+        }
+
+        // Verify two slightly clustered 18ms bursts (36ms) are NOT falsely trimmed in raw input queue
+        let mut two_bursts = VecDeque::from(vec![0.1_f32; 864 * 2]);
+        assert_eq!(
+            trim_stale_input_backlog(&mut two_bursts, 48000, true, 864),
+            0,
+            "Two back-to-back 18ms bursts must never be falsely dropped"
+        );
+
+        // Verify AdaptiveUnderrunPad expands on underrun and decays after sustained clean audio
+        let mut pad = AdaptiveUnderrunPad::new(0);
+        for _ in 0..STARTUP_UNDERRUN_WARMUP_FRAMES {
+            assert_eq!(pad.update(0), 0.0);
+        }
+        assert_eq!(pad.update(1), ADAPTIVE_PAD_STEP_MS);
+        // Counter reset must preserve learned pad
+        assert_eq!(pad.update(0), ADAPTIVE_PAD_STEP_MS);
+        for _ in 0..ADAPTIVE_PAD_DECAY_FRAMES {
+            pad.update(0);
+        }
+        assert_eq!(pad.update(0), ADAPTIVE_PAD_STEP_MS - 1.0);
     }
 
     #[test]
@@ -3286,11 +3716,25 @@ mod dsp_probe {
 
         assert_eq!(classify_latency_health(false, false, 0.0, 0.0), "stopped");
         assert_eq!(classify_latency_health(false, true, 0.0, 0.0), "recovering");
-        assert_eq!(classify_latency_health(true, false, 48.0, 2.2), "healthy");
-        assert_eq!(classify_latency_health(true, false, 72.0, 2.2), "warn");
+        assert_eq!(classify_latency_health(true, false, 58.0, 2.2), "healthy");
+        assert_eq!(classify_latency_health(true, false, 78.0, 2.2), "warn");
         assert_eq!(classify_latency_health(true, false, 45.0, 6.5), "warn");
-        assert_eq!(classify_latency_health(true, false, 102.0, 2.5), "critical");
+        assert_eq!(classify_latency_health(true, false, 108.0, 2.5), "critical");
         assert_eq!(classify_latency_health(true, false, 45.0, 9.0), "critical");
+
+        // Safe Mode allows intentional extra cushion (71ms is healthy, >=90ms is warn, >=120ms is critical)
+        assert_eq!(
+            classify_latency_health_for_mode(true, false, 71.0, 2.2, false),
+            "healthy"
+        );
+        assert_eq!(
+            classify_latency_health_for_mode(true, false, 92.0, 2.2, false),
+            "warn"
+        );
+        assert_eq!(
+            classify_latency_health_for_mode(true, false, 122.0, 2.2, false),
+            "critical"
+        );
 
         assert!(!detect_sleep_wake_jump(520, 500));
         assert!(!detect_sleep_wake_jump(4500, 500));

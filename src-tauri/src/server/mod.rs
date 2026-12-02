@@ -199,21 +199,41 @@ const WORKLET_CODE = `
 class PcmRingProcessor extends AudioWorkletProcessor {{
   constructor() {{
     super();
-    this.cap = 4800; // 100 ms ring @ 48kHz
+    this.cap = 7200; // 150 ms ring @ 48kHz
     this.bufL = new Float32Array(this.cap);
     this.bufR = new Float32Array(this.cap);
     this.readIdx = 0;
     this.writeIdx = 0;
     this.count = 0;
+    this.priming = true;
+    this.minStart = 960; // 20 ms jitter cushion before playback starts/resumes
+    this.maxDepth = 2400; // 50 ms anti-drift ceiling
+    this.trimTarget = 1152; // 24 ms steady target
+    this.lastL = 0;
+    this.lastR = 0;
+    this.inUnderrun = false;
+    this.fadeStep = 32;
+    this.fadeStartL = 0;
+    this.fadeStartR = 0;
     this.port.onmessage = (e) => {{
       const [inL, inR] = e.data;
       const n = inL.length;
-      // Anti-drift latency guard: cap steady queue at <= 40 ms (1920 frames)
-      if (this.count + n > 1920) {{
-        const drop = (this.count + n) - 960;
+      if (n <= 0) return;
+      // Click-free anti-drift guard: crossfade over 32 samples if latency exceeds 50 ms
+      if (this.count + n > this.maxDepth) {{
+        const anchorL = this.count > 0 ? this.bufL[this.readIdx] : this.lastL;
+        const anchorR = this.count > 0 ? this.bufR[this.readIdx] : this.lastR;
+        const drop = (this.count + n) - this.trimTarget;
         if (drop > 0 && drop <= this.count) {{
           this.readIdx = (this.readIdx + drop) % this.cap;
           this.count -= drop;
+          const fadeLen = Math.min(32, this.count);
+          for (let i = 0; i < fadeLen; i++) {{
+            const idx = (this.readIdx + i) % this.cap;
+            const t = (i + 1) / (fadeLen + 1);
+            this.bufL[idx] = anchorL * (1 - t) + this.bufL[idx] * t;
+            this.bufR[idx] = anchorR * (1 - t) + this.bufR[idx] * t;
+          }}
         }}
       }}
       for (let i = 0; i < n; i++) {{
@@ -224,6 +244,9 @@ class PcmRingProcessor extends AudioWorkletProcessor {{
           this.count++;
         }}
       }}
+      if (this.priming && this.count >= this.minStart) {{
+        this.priming = false;
+      }}
     }};
   }}
   process(_inputs, outputs) {{
@@ -231,14 +254,37 @@ class PcmRingProcessor extends AudioWorkletProcessor {{
     const outL = out[0];
     const outR = out.length > 1 ? out[1] : out[0];
     for (let i = 0; i < outL.length; i++) {{
-      if (this.count > 0) {{
-        outL[i] = this.bufL[this.readIdx];
-        outR[i] = this.bufR[this.readIdx];
+      if (!this.priming && this.count > 0) {{
+        const vL = this.bufL[this.readIdx];
+        const vR = this.bufR[this.readIdx];
         this.readIdx = (this.readIdx + 1) % this.cap;
         this.count--;
+        if (this.inUnderrun) {{
+          this.inUnderrun = false;
+          this.fadeStartL = this.lastL;
+          this.fadeStartR = this.lastR;
+          this.fadeStep = 0;
+        }}
+        if (this.fadeStep < 32) {{
+          this.fadeStep++;
+          const t = this.fadeStep / 32;
+          this.lastL = this.fadeStartL + (vL - this.fadeStartL) * t;
+          this.lastR = this.fadeStartR + (vR - this.fadeStartR) * t;
+        }} else {{
+          this.lastL = vL;
+          this.lastR = vR;
+        }}
+        outL[i] = this.lastL;
+        outR[i] = this.lastR;
       }} else {{
-        outL[i] = 0;
-        outR[i] = 0;
+        if (!this.priming && this.count === 0) {{
+          this.priming = true;
+        }}
+        this.inUnderrun = true;
+        this.lastL *= 0.965;
+        this.lastR *= 0.965;
+        outL[i] = this.lastL;
+        outR[i] = this.lastR;
       }}
     }}
     return true;

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use tokio::sync::broadcast;
@@ -168,9 +168,11 @@ pub struct AudioRouter {
     pub vod_tx: broadcast::Sender<Arc<Vec<u8>>>,
     pub music_tx: broadcast::Sender<Arc<Vec<u8>>>,
     preview_ring: Arc<Mutex<VecDeque<(f32, f32)>>>,
+    preview_pull_samples: Arc<AtomicUsize>,
     preview_version: Arc<AtomicU32>,
     preview_error_flag: Arc<AtomicBool>,
     cable_ring: Arc<Mutex<VecDeque<(f32, f32)>>>,
+    cable_pull_samples: Arc<AtomicUsize>,
     cable_active: Arc<AtomicBool>,
     cable_version: Arc<AtomicU32>,
     cable_error_flag: Arc<AtomicBool>,
@@ -223,9 +225,11 @@ impl AudioRouter {
             vod_tx,
             music_tx,
             preview_ring: Arc::new(Mutex::new(VecDeque::with_capacity(9600))),
+            preview_pull_samples: Arc::new(AtomicUsize::new(480)),
             preview_version: Arc::new(AtomicU32::new(1)),
             preview_error_flag: Arc::new(AtomicBool::new(false)),
             cable_ring: Arc::new(Mutex::new(VecDeque::with_capacity(9600))),
+            cable_pull_samples: Arc::new(AtomicUsize::new(480)),
             cable_active: Arc::new(AtomicBool::new(false)),
             cable_version: Arc::new(AtomicU32::new(1)),
             cable_error_flag: Arc::new(AtomicBool::new(false)),
@@ -759,21 +763,29 @@ impl AudioRouter {
                             let out_fmt = sup_cfg.sample_format();
 
                             let prev_q = router.preview_ring.clone();
+                            let prev_pull = router.preview_pull_samples.clone();
                             let prev_mode = router.preview_mode.clone();
                             let err_flag = router.preview_error_flag.clone();
+
+                            // Pre-fill 30ms silence cushion so preview activation starts click-free
+                            if let Ok(mut pq) = prev_q.lock() {
+                                pq.clear();
+                                pq.resize(1440, (0.0, 0.0));
+                            }
 
                             let ratio = 48000.0_f64 / (out_sr.max(8000) as f64);
                             let mut frac_pos = 0.0_f64;
                             let mut cur_frame = (0.0_f32, 0.0_f32);
                             let mut next_frame = (0.0_f32, 0.0_f32);
+                            let mut underrun_guard = StereoUnderrunGuard::new();
 
                             let mut next_pair_from = move |pq: &mut VecDeque<(f32, f32)>| -> (f32, f32) {
                                 if (ratio - 1.0).abs() < 1e-6 {
-                                    return pq.pop_front().unwrap_or((0.0, 0.0));
+                                    return underrun_guard.next_pair(pq);
                                 }
                                 while frac_pos >= 1.0 {
                                     cur_frame = next_frame;
-                                    next_frame = pq.pop_front().unwrap_or((0.0, 0.0));
+                                    next_frame = underrun_guard.next_pair(pq);
                                     frac_pos -= 1.0;
                                 }
                                 let f = frac_pos as f32;
@@ -784,11 +796,17 @@ impl AudioRouter {
                             };
 
                             let sc: cpal::StreamConfig = sup_cfg.clone().into();
+                            let ch = out_ch.max(1);
 
                             let stream_res = match out_fmt {
                                 SampleFormat::F32 => out_dev.build_output_stream(
                                     &sc,
                                     move |data: &mut [f32], _| {
+                                        let n_frames = data.len() / ch;
+                                        if n_frames > 0 {
+                                            let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                                            prev_pull.store(eq_48k.max(1), Ordering::Relaxed);
+                                        }
                                         if !prev_mode.load(Ordering::Relaxed) {
                                             if let Ok(mut pq) = prev_q.try_lock() {
                                                 if !pq.is_empty() {
@@ -799,7 +817,7 @@ impl AudioRouter {
                                             return;
                                         }
                                         if let Ok(mut pq) = prev_q.lock() {
-                                            for frame in data.chunks_mut(out_ch.max(1)) {
+                                            for frame in data.chunks_mut(ch) {
                                                 let (l, r) = next_pair_from(&mut pq);
                                                 frame[0] = l;
                                                 if frame.len() >= 2 {
@@ -822,6 +840,11 @@ impl AudioRouter {
                                 SampleFormat::I16 => out_dev.build_output_stream(
                                     &sc,
                                     move |data: &mut [i16], _| {
+                                        let n_frames = data.len() / ch;
+                                        if n_frames > 0 {
+                                            let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                                            prev_pull.store(eq_48k.max(1), Ordering::Relaxed);
+                                        }
                                         if !prev_mode.load(Ordering::Relaxed) {
                                             if let Ok(mut pq) = prev_q.try_lock() {
                                                 if !pq.is_empty() {
@@ -832,7 +855,7 @@ impl AudioRouter {
                                             return;
                                         }
                                         if let Ok(mut pq) = prev_q.lock() {
-                                            for frame in data.chunks_mut(out_ch.max(1)) {
+                                            for frame in data.chunks_mut(ch) {
                                                 let (l, r) = next_pair_from(&mut pq);
                                                 frame[0] =
                                                     (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
@@ -847,6 +870,90 @@ impl AudioRouter {
                                             }
                                         } else {
                                             data.fill(0);
+                                        }
+                                    },
+                                    move |e| {
+                                        eprintln!("Preview output error: {e}");
+                                        err_flag.store(true, Ordering::SeqCst);
+                                    },
+                                    None,
+                                ),
+                                SampleFormat::I32 => out_dev.build_output_stream(
+                                    &sc,
+                                    move |data: &mut [i32], _| {
+                                        let n_frames = data.len() / ch;
+                                        if n_frames > 0 {
+                                            let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                                            prev_pull.store(eq_48k.max(1), Ordering::Relaxed);
+                                        }
+                                        if !prev_mode.load(Ordering::Relaxed) {
+                                            if let Ok(mut pq) = prev_q.try_lock() {
+                                                if !pq.is_empty() {
+                                                    pq.clear();
+                                                }
+                                            }
+                                            data.fill(0);
+                                            return;
+                                        }
+                                        if let Ok(mut pq) = prev_q.lock() {
+                                            for frame in data.chunks_mut(ch) {
+                                                let (l, r) = next_pair_from(&mut pq);
+                                                frame[0] = (l as f64 * 2_147_483_647.0)
+                                                    .clamp(-2_147_483_648.0, 2_147_483_647.0)
+                                                    as i32;
+                                                if frame.len() >= 2 {
+                                                    frame[1] = (r as f64 * 2_147_483_647.0)
+                                                        .clamp(-2_147_483_648.0, 2_147_483_647.0)
+                                                        as i32;
+                                                }
+                                                for extra in frame.iter_mut().skip(2) {
+                                                    *extra = 0;
+                                                }
+                                            }
+                                        } else {
+                                            data.fill(0);
+                                        }
+                                    },
+                                    move |e| {
+                                        eprintln!("Preview output error: {e}");
+                                        err_flag.store(true, Ordering::SeqCst);
+                                    },
+                                    None,
+                                ),
+                                SampleFormat::U16 => out_dev.build_output_stream(
+                                    &sc,
+                                    move |data: &mut [u16], _| {
+                                        let n_frames = data.len() / ch;
+                                        if n_frames > 0 {
+                                            let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                                            prev_pull.store(eq_48k.max(1), Ordering::Relaxed);
+                                        }
+                                        if !prev_mode.load(Ordering::Relaxed) {
+                                            if let Ok(mut pq) = prev_q.try_lock() {
+                                                if !pq.is_empty() {
+                                                    pq.clear();
+                                                }
+                                            }
+                                            data.fill(32768);
+                                            return;
+                                        }
+                                        if let Ok(mut pq) = prev_q.lock() {
+                                            for frame in data.chunks_mut(ch) {
+                                                let (l, r) = next_pair_from(&mut pq);
+                                                frame[0] = ((l * 32767.0) + 32768.0)
+                                                    .clamp(0.0, 65535.0)
+                                                    as u16;
+                                                if frame.len() >= 2 {
+                                                    frame[1] = ((r * 32767.0) + 32768.0)
+                                                        .clamp(0.0, 65535.0)
+                                                        as u16;
+                                                }
+                                                for extra in frame.iter_mut().skip(2) {
+                                                    *extra = 32768;
+                                                }
+                                            }
+                                        } else {
+                                            data.fill(32768);
                                         }
                                     },
                                     move |e| {
@@ -903,10 +1010,10 @@ impl AudioRouter {
                             std::thread::sleep(std::time::Duration::from_millis(150));
                         }
 
-                        // Pre-fill 20ms silence cushion so initial WASAPI callbacks stay tight & glitch-free
+                        // Pre-fill 30ms silence cushion so initial WASAPI callbacks never underrun even on 20ms cables
                         if let Ok(mut cq) = router.cable_ring.lock() {
                             cq.clear();
-                            cq.resize(960, (0.0, 0.0));
+                            cq.resize(1440, (0.0, 0.0));
                         }
 
                         let host = cpal::default_host();
@@ -921,6 +1028,7 @@ impl AudioRouter {
                                 let out_ch = sup_cfg.channels() as usize;
                                 let out_fmt = sup_cfg.sample_format();
                                 let ring_q = router.cable_ring.clone();
+                                let pull_cb = router.cable_pull_samples.clone();
                                 let err_flag = router.cable_error_flag.clone();
                                 let ticks_cb = router.cable_callback_ticks.clone();
 
@@ -928,28 +1036,15 @@ impl AudioRouter {
                                 let mut frac_pos = 0.0_f64;
                                 let mut cur_f = (0.0_f32, 0.0_f32);
                                 let mut next_f = (0.0_f32, 0.0_f32);
-                                let mut last_pair = (0.0_f32, 0.0_f32);
+                                let mut underrun_guard = StereoUnderrunGuard::new();
 
                                 let mut next_pair_from = move |cq: &mut VecDeque<(f32, f32)>| -> (f32, f32) {
-                                    let mut pull = |q: &mut VecDeque<(f32, f32)>| -> (f32, f32) {
-                                        match q.pop_front() {
-                                            Some(v) => {
-                                                last_pair = v;
-                                                v
-                                            }
-                                            None => {
-                                                last_pair.0 *= 0.965;
-                                                last_pair.1 *= 0.965;
-                                                last_pair
-                                            }
-                                        }
-                                    };
                                     if (ratio - 1.0).abs() < 1e-6 {
-                                        return pull(cq);
+                                        return underrun_guard.next_pair(cq);
                                     }
                                     while frac_pos >= 1.0 {
                                         cur_f = next_f;
-                                        next_f = pull(cq);
+                                        next_f = underrun_guard.next_pair(cq);
                                         frac_pos -= 1.0;
                                     }
                                     let f = frac_pos as f32;
@@ -960,14 +1055,20 @@ impl AudioRouter {
                                 };
 
                                 let sc_default: cpal::StreamConfig = sup_cfg.clone().into();
+                                let ch = out_ch.max(1);
 
                                 let built = match out_fmt {
                                     SampleFormat::F32 => out_dev.build_output_stream(
                                         &sc_default,
                                         move |data: &mut [f32], _| {
                                             ticks_cb.fetch_add(1, Ordering::Relaxed);
+                                            let n_frames = data.len() / ch;
+                                            if n_frames > 0 {
+                                                let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                                                pull_cb.store(eq_48k.max(1), Ordering::Relaxed);
+                                            }
                                             if let Ok(mut cq) = ring_q.lock() {
-                                                for frame in data.chunks_mut(out_ch.max(1)) {
+                                                for frame in data.chunks_mut(ch) {
                                                     let (l, r) = next_pair_from(&mut cq);
                                                     frame[0] = l;
                                                     if frame.len() >= 2 {
@@ -991,8 +1092,13 @@ impl AudioRouter {
                                         &sc_default,
                                         move |data: &mut [i16], _| {
                                             ticks_cb.fetch_add(1, Ordering::Relaxed);
+                                            let n_frames = data.len() / ch;
+                                            if n_frames > 0 {
+                                                let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                                                pull_cb.store(eq_48k.max(1), Ordering::Relaxed);
+                                            }
                                             if let Ok(mut cq) = ring_q.lock() {
-                                                for frame in data.chunks_mut(out_ch.max(1)) {
+                                                for frame in data.chunks_mut(ch) {
                                                     let (l, r) = next_pair_from(&mut cq);
                                                     frame[0] =
                                                         (l * 32767.0).clamp(-32768.0, 32767.0)
@@ -1020,8 +1126,13 @@ impl AudioRouter {
                                         &sc_default,
                                         move |data: &mut [i32], _| {
                                             ticks_cb.fetch_add(1, Ordering::Relaxed);
+                                            let n_frames = data.len() / ch;
+                                            if n_frames > 0 {
+                                                let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                                                pull_cb.store(eq_48k.max(1), Ordering::Relaxed);
+                                            }
                                             if let Ok(mut cq) = ring_q.lock() {
-                                                for frame in data.chunks_mut(out_ch.max(1)) {
+                                                for frame in data.chunks_mut(ch) {
                                                     let (l, r) = next_pair_from(&mut cq);
                                                     frame[0] = (l as f64 * 2_147_483_647.0)
                                                         .clamp(-2_147_483_648.0, 2_147_483_647.0)
@@ -1040,6 +1151,40 @@ impl AudioRouter {
                                                 }
                                             } else {
                                                 data.fill(0);
+                                            }
+                                        },
+                                        move |e| {
+                                            eprintln!("Stream cable output error: {e}");
+                                            err_flag.store(true, Ordering::SeqCst);
+                                        },
+                                        None,
+                                    ),
+                                    SampleFormat::U16 => out_dev.build_output_stream(
+                                        &sc_default,
+                                        move |data: &mut [u16], _| {
+                                            ticks_cb.fetch_add(1, Ordering::Relaxed);
+                                            let n_frames = data.len() / ch;
+                                            if n_frames > 0 {
+                                                let eq_48k = ((n_frames as f64) * ratio).round() as usize;
+                                                pull_cb.store(eq_48k.max(1), Ordering::Relaxed);
+                                            }
+                                            if let Ok(mut cq) = ring_q.lock() {
+                                                for frame in data.chunks_mut(ch) {
+                                                    let (l, r) = next_pair_from(&mut cq);
+                                                    frame[0] = ((l * 32767.0) + 32768.0)
+                                                        .clamp(0.0, 65535.0)
+                                                        as u16;
+                                                    if frame.len() >= 2 {
+                                                        frame[1] = ((r * 32767.0) + 32768.0)
+                                                            .clamp(0.0, 65535.0)
+                                                            as u16;
+                                                    }
+                                                    for ex in frame.iter_mut().skip(2) {
+                                                        *ex = 32768;
+                                                    }
+                                                }
+                                            } else {
+                                                data.fill(32768);
                                             }
                                         },
                                         move |e| {
@@ -1315,45 +1460,38 @@ impl AudioRouter {
                     .vod_db_bits
                     .store((20.0 * (vod_peak + 1e-5).log10()).to_bits(), Ordering::Relaxed);
 
+                let mut limited_live = [(0.0_f32, 0.0_f32); HOP];
+                let mut limited_peak = 0.0_f32;
+                if is_preview || router.cable_active.load(Ordering::Relaxed) {
+                    for f in 0..HOP {
+                        let ll = soft_limit(live_mix[f].0);
+                        let lr = soft_limit(live_mix[f].1);
+                        limited_peak = limited_peak.max(ll.abs().max(lr.abs()));
+                        limited_live[f] = (ll, lr);
+                    }
+                }
+
                 if is_preview {
+                    let prev_pull = router.preview_pull_samples.load(Ordering::Relaxed);
                     if let Ok(mut pq) = router.preview_ring.lock() {
-                        for f in 0..HOP {
-                            pq.push_back((soft_limit(live_mix[f].0), soft_limit(live_mix[f].1)));
-                        }
-                        if pq.len() > 1920 {
-                            let drop_n = pq.len().saturating_sub(960);
-                            for _ in 0..drop_n {
-                                pq.pop_front();
-                            }
-                        }
+                        push_stereo_with_drift_compensation(
+                            &mut pq,
+                            &limited_live,
+                            limited_peak,
+                            prev_pull,
+                        );
                     }
                 }
 
                 if router.cable_active.load(Ordering::Relaxed) {
+                    let cable_pull = router.cable_pull_samples.load(Ordering::Relaxed);
                     if let Ok(mut cq) = router.cable_ring.lock() {
-                        for f in 0..HOP {
-                            cq.push_back((soft_limit(live_mix[f].0), soft_limit(live_mix[f].1)));
-                        }
-                        // Keep Stream Audio cable latency tightly anchored near ~20-28ms:
-                        // gentle 1-frame trim above 28ms (1344), click-free 32-sample crossfade snap above 44ms (2112).
-                        if cq.len() > 2112 {
-                            let anchor = cq.front().copied().unwrap_or((0.0, 0.0));
-                            let drop_n = cq.len().saturating_sub(960);
-                            for _ in 0..drop_n {
-                                cq.pop_front();
-                            }
-                            let fade_len = 32.min(cq.len());
-                            for i in 0..fade_len {
-                                let t = (i + 1) as f32 / (fade_len as f32 + 1.0);
-                                let cur = cq[i];
-                                cq[i] = (
-                                    anchor.0 * (1.0 - t) + cur.0 * t,
-                                    anchor.1 * (1.0 - t) + cur.1 * t,
-                                );
-                            }
-                        } else if cq.len() > 1344 {
-                            let _ = cq.pop_front();
-                        }
+                        push_stereo_with_drift_compensation(
+                            &mut cq,
+                            &limited_live,
+                            limited_peak,
+                            cable_pull,
+                        );
                     }
                 }
 
@@ -1386,6 +1524,161 @@ fn soft_limit(x: f32) -> f32 {
     } else {
         x.signum() * (0.85 + 0.14 * ((x.abs() - 0.85) * 4.0).tanh())
     }
+}
+
+/// Click-free stereo underrun guard for WASAPI output callbacks:
+/// smoothly decays on buffer dry-out and crossfades back in over 32 samples (~0.66 ms).
+struct StereoUnderrunGuard {
+    last_pair: (f32, f32),
+    in_underrun: bool,
+    fade_step: u32,
+    fade_start: (f32, f32),
+}
+
+impl StereoUnderrunGuard {
+    fn new() -> Self {
+        Self {
+            last_pair: (0.0, 0.0),
+            in_underrun: false,
+            fade_step: 32,
+            fade_start: (0.0, 0.0),
+        }
+    }
+
+    #[inline]
+    fn next_pair(&mut self, q: &mut VecDeque<(f32, f32)>) -> (f32, f32) {
+        match q.pop_front() {
+            Some(v) => {
+                if self.in_underrun {
+                    self.in_underrun = false;
+                    self.fade_start = self.last_pair;
+                    self.fade_step = 0;
+                }
+                let out = if self.fade_step < 32 {
+                    self.fade_step += 1;
+                    let t = (self.fade_step as f32) / 32.0;
+                    (
+                        self.fade_start.0 + (v.0 - self.fade_start.0) * t,
+                        self.fade_start.1 + (v.1 - self.fade_start.1) * t,
+                    )
+                } else {
+                    v
+                };
+                self.last_pair = out;
+                out
+            }
+            None => {
+                self.in_underrun = true;
+                self.last_pair.0 *= 0.965;
+                self.last_pair.1 *= 0.965;
+                self.last_pair
+            }
+        }
+    }
+}
+
+const ROUTER_SILENCE_PEAK: f32 = 0.0018;
+const ROUTER_TROUGH_MARGIN_48K: usize = 672; // 14 ms safety margin @ 48 kHz
+
+/// Burst-aware bidirectional stereo clock-drift compensation for 48 kHz router outputs
+/// (Stream Virtual Cable & Headphone Preview). Eliminates raw 1-sample pops and fast-clock underruns.
+fn push_stereo_with_drift_compensation(
+    q: &mut VecDeque<(f32, f32)>,
+    frames: &[(f32, f32)],
+    frame_peak: f32,
+    observed_pull_48k: usize,
+) -> bool {
+    if frames.is_empty() {
+        return false;
+    }
+    let burst = observed_pull_48k.max(frames.len()).clamp(480, 1440);
+    let target_post = (burst + ROUTER_TROUGH_MARGIN_48K).clamp(1152, 2112); // 24..44 ms post-push peak
+    let low_water_post = target_post.saturating_sub(192); // -4 ms
+    let critical_low_post = target_post.saturating_sub(336); // -7 ms
+    let silence_snap_post = target_post + 144; // +3 ms
+    let soft_drift_post = target_post + 240; // +5 ms
+    let fast_drift_post = target_post + 576; // +12 ms
+    let hard_cap_post = target_post + 1056; // +22 ms
+
+    let projected_post = q.len() + frames.len();
+
+    // 1. Symmetric Silence-Snap & Silence-Refill
+    if frame_peak < ROUTER_SILENCE_PEAK {
+        if projected_post > silence_snap_post {
+            q.extend(frames.iter().copied());
+            let drop_n = q.len().saturating_sub(target_post);
+            let drop_tail = drop_n.min(frames.len());
+            for _ in 0..drop_tail {
+                q.pop_back();
+            }
+            let drop_head = drop_n.saturating_sub(drop_tail);
+            for _ in 0..drop_head {
+                q.pop_front();
+            }
+            return false;
+        }
+        if projected_post < low_water_post {
+            q.extend(frames.iter().copied());
+            let pad_n = target_post.saturating_sub(q.len());
+            for _ in 0..pad_n {
+                q.push_back((0.0, 0.0));
+            }
+            return false;
+        }
+    }
+
+    // 2. Proportional bidirectional linear resampling during active audio (click-free)
+    let resample_delta: isize = if frames.len() >= 120 {
+        if projected_post > fast_drift_post {
+            -12
+        } else if projected_post > soft_drift_post {
+            -5
+        } else if projected_post < critical_low_post {
+            9
+        } else if projected_post < low_water_post {
+            5
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    if resample_delta != 0 {
+        let target_n = (frames.len() as isize + resample_delta).max(1) as usize;
+        let last_idx = frames.len() - 1;
+        for k in 0..target_n {
+            let pos = (k as f64) * (last_idx as f64) / ((target_n - 1).max(1) as f64);
+            let i0 = pos.floor() as usize;
+            let i1 = (i0 + 1).min(last_idx);
+            let frac = (pos - i0 as f64) as f32;
+            let l = frames[i0].0 + (frames[i1].0 - frames[i0].0) * frac;
+            let r = frames[i0].1 + (frames[i1].1 - frames[i0].1) * frac;
+            q.push_back((l, r));
+        }
+    } else {
+        q.extend(frames.iter().copied());
+    }
+
+    // 3. Click-free 32-sample crossfaded hard ceiling
+    if q.len() > hard_cap_post {
+        let anchor = q.front().copied().unwrap_or((0.0, 0.0));
+        let drop_n = q.len().saturating_sub(target_post);
+        for _ in 0..drop_n {
+            q.pop_front();
+        }
+        let fade_len = 32.min(q.len());
+        for i in 0..fade_len {
+            let t = (i + 1) as f32 / (fade_len as f32 + 1.0);
+            let cur = q[i];
+            q[i] = (
+                anchor.0 * (1.0 - t) + cur.0 * t,
+                anchor.1 * (1.0 - t) + cur.1 * t,
+            );
+        }
+        return true;
+    }
+    false
 }
 
 /// Discovers all running user apps on Windows 11:
@@ -1788,3 +2081,48 @@ fn apply_windows_session_volumes(targets: &HashMap<u32, (f32, bool)>) {
 
 #[cfg(not(windows))]
 fn apply_windows_session_volumes(_targets: &HashMap<u32, (f32, bool)>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stereo_drift_compensation_prevents_fast_clock_underrun_and_slow_clock_clicks() {
+        let mut q = VecDeque::with_capacity(4096);
+        q.resize(1440, (0.0, 0.0)); // 30ms prefill
+        let hop: Vec<(f32, f32)> = (0..480)
+            .map(|i| {
+                let s = ((i as f32) * 0.05).sin() * 0.4;
+                (s, -s)
+            })
+            .collect();
+
+        // Virtual cable clock running +0.2% faster with 20ms (960-frame) bursts
+        let mut guard = StereoUnderrunGuard::new();
+        for step in 0..1000 {
+            let trimmed = push_stereo_with_drift_compensation(&mut q, &hop, 0.4, 960);
+            assert!(!trimmed, "Steady fast-clock stream must never hard-trim");
+            if step % 2 == 1 {
+                for _ in 0..962 {
+                    assert!(!q.is_empty(), "Router ring must never underrun on fast 20ms cable");
+                    let _ = guard.next_pair(&mut q);
+                }
+            }
+        }
+
+        // Verify silence-refill restores an empty ring immediately
+        let mut starved = VecDeque::new();
+        let silent = vec![(0.0_f32, 0.0_f32); 480];
+        push_stereo_with_drift_compensation(&mut starved, &silent, 0.0, 960);
+        assert!(starved.len() >= 1440, "Silence-refill must restore cushion immediately");
+
+        // Verify StereoUnderrunGuard fades back in smoothly instead of popping
+        let mut g = StereoUnderrunGuard::new();
+        let mut empty = VecDeque::new();
+        let _ = g.next_pair(&mut empty);
+        let mut resumed = VecDeque::from(vec![(0.9_f32, -0.9_f32); 64]);
+        let first = g.next_pair(&mut resumed);
+        assert!(first.0.abs() < 0.05 && first.1.abs() < 0.05);
+    }
+}
+

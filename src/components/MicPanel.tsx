@@ -8,7 +8,7 @@ import {
   RotateCcw,
   Radio,
   Mic,
-  Volume2,
+  Headphones,
   X,
   Save,
   Sparkles,
@@ -326,10 +326,7 @@ export default function MicPanel() {
     vad_prob: 0,
     lsnr_db: -15,
     primary_speaker_prob: 0,
-    recording_test: false,
-    playing_test: false,
-    has_test_clip: false,
-    test_clip_secs: 0,
+    monitoring: false,
     route_status: "Stopped",
     latency_total_ms: 0,
     latency_input_ms: 0,
@@ -693,29 +690,16 @@ export default function MicPanel() {
     }
   };
 
-  const handleTestRecord = async () => {
-    setError(null);
-    if (meters.recording_test) {
-      await invoke("stop_mic_test_record");
-    } else {
-      try {
-        if (!meters.running) {
-          await invoke("start_mic_engine", {
-            inputDevice: selectedInput || null,
-            outputDevice: selectedOutput === "None (Metering Only)" ? null : selectedOutput,
-          });
-        }
-        await invoke("start_mic_test_record");
-      } catch (e) {
-        setError(String(e));
-      }
-    }
-  };
-
-  const handleTestPlay = async () => {
+  const handleToggleMonitor = async () => {
     setError(null);
     try {
-      await invoke("toggle_mic_test_playback");
+      if (!meters.running && !meters.monitoring) {
+        await invoke("start_mic_engine", {
+          inputDevice: selectedInput || null,
+          outputDevice: selectedOutput === "None (Metering Only)" ? null : selectedOutput,
+        });
+      }
+      await invoke("toggle_mic_monitor");
     } catch (e) {
       setError(String(e));
     }
@@ -1372,39 +1356,43 @@ export default function MicPanel() {
           </div>
         </div>
 
-        {/* TEST */}
+        {/* LIVE MONITOR (HEAR MYSELF) */}
         <div className="lg:col-span-2 space-y-1.5">
           <div className="flex items-center justify-between text-[10px] font-bold tracking-wider text-zinc-400 uppercase">
-            <span>TEST</span>
-            {meters.has_test_clip && (
-              <span className="text-cyan-400 font-mono">{meters.test_clip_secs.toFixed(1)}s</span>
-            )}
+            <span>LIVE MONITOR</span>
+            <span
+              className={`font-mono ${
+                meters.monitoring ? "text-cyan-400" : "text-zinc-500"
+              }`}
+            >
+              {meters.monitoring ? "LIVE" : "OFF"}
+            </span>
           </div>
-          <div className="bg-[#232730] border border-white/10 rounded-lg p-1.5 flex flex-col gap-1.5 h-[74px]">
+          <div className="bg-[#232730] border border-white/10 rounded-lg p-1.5 flex flex-col h-[74px]">
             <button
-              onClick={handleTestRecord}
-              className={`flex-1 rounded flex items-center justify-center gap-1.5 text-[11px] font-semibold transition ${
-                meters.recording_test
-                  ? "bg-rose-600 text-white animate-pulse"
+              type="button"
+              onClick={handleToggleMonitor}
+              title="Hear your live processed AI mic in your default headphones or speakers in real time"
+              className={`flex-1 rounded flex flex-col items-center justify-center gap-1 px-2 text-[11px] font-semibold transition ${
+                meters.monitoring
+                  ? "bg-cyan-600/90 hover:bg-cyan-500 text-white shadow-inner shadow-cyan-300/20"
                   : "bg-[#2d323e] hover:bg-[#383e4c] text-zinc-200"
               }`}
             >
-              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 border border-white/40" />
-              {meters.recording_test ? "Stop Rec" : "Record"}
-            </button>
-            <button
-              onClick={handleTestPlay}
-              disabled={!meters.has_test_clip && !meters.playing_test}
-              className={`flex-1 rounded flex items-center justify-center gap-1.5 text-[11px] font-semibold transition ${
-                meters.playing_test
-                  ? "bg-cyan-600 text-white"
-                  : meters.has_test_clip
-                  ? "bg-[#2d323e] hover:bg-[#383e4c] text-zinc-200"
-                  : "bg-[#1c2028] text-zinc-600 cursor-not-allowed"
-              }`}
-            >
-              {meters.playing_test ? <Volume2 className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-              {meters.playing_test ? "Stop Loop" : "Play Live"}
+              <div className="flex items-center gap-1.5">
+                {meters.monitoring && (
+                  <span className="w-2 h-2 rounded-full bg-emerald-300 animate-pulse" />
+                )}
+                <Headphones className="w-3.5 h-3.5" />
+                <span>{meters.monitoring ? "Stop Hearing" : "Hear Myself"}</span>
+              </div>
+              <span
+                className={`text-[9.5px] font-normal ${
+                  meters.monitoring ? "text-cyan-100" : "text-zinc-400"
+                }`}
+              >
+                {meters.monitoring ? "Listening live in headset" : "Live processed sidetone"}
+              </span>
             </button>
           </div>
         </div>

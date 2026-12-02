@@ -410,18 +410,8 @@ fn apply_mic_preset(state: State<'_, AppState>, preset_id: String) -> Option<Mic
 }
 
 #[tauri::command]
-fn start_mic_test_record(state: State<'_, AppState>) -> Result<(), String> {
-    state.mic.start_test_record()
-}
-
-#[tauri::command]
-fn stop_mic_test_record(state: State<'_, AppState>) {
-    state.mic.stop_test_record();
-}
-
-#[tauri::command]
-fn toggle_mic_test_playback(state: State<'_, AppState>) -> Result<bool, String> {
-    state.mic.toggle_test_playback()
+fn toggle_mic_monitor(state: State<'_, AppState>) -> Result<bool, String> {
+    state.mic.toggle_monitor()
 }
 
 #[tauri::command]
@@ -2478,9 +2468,7 @@ pub fn run() {
             get_mic_settings,
             update_mic_settings,
             apply_mic_preset,
-            start_mic_test_record,
-            stop_mic_test_record,
-            toggle_mic_test_playback,
+            toggle_mic_monitor,
             list_audio_devices,
             start_mic_engine,
             stop_mic_engine,
