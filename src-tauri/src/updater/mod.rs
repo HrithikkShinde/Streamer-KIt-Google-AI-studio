@@ -22,7 +22,7 @@ pub fn repo_slug() -> &'static str {
 
 fn releases_api_url() -> String {
     format!(
-        "https://api.github.com/repos/{}/releases?per_page=15",
+        "https://api.github.com/repos/{}/releases?per_page=30",
         repo_slug()
     )
 }

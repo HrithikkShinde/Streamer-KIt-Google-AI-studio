@@ -823,7 +823,16 @@ mod tests {
         assert!(validate_backup_folder_path("//attacker/share/kit").is_err());
         assert!(validate_backup_folder_path("/tmp/streamerkit/../etc").is_err());
         assert!(validate_backup_folder_path("/tmp/streamerkit\0bad").is_err());
-        assert!(validate_backup_folder_path("/tmp/streamerkit").is_ok());
+        #[cfg(windows)]
+        {
+            assert!(validate_backup_folder_path(r"C:\Users\Streamer\..\Windows").is_err());
+            assert!(validate_backup_folder_path(r"C:\Users\Streamer\StreamerKit").is_ok());
+            assert!(validate_backup_folder_path(r"G:\My Drive\StreamerKit").is_ok());
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(validate_backup_folder_path("/tmp/streamerkit").is_ok());
+        }
     }
 
     #[test]
