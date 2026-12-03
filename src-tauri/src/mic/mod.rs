@@ -1690,7 +1690,7 @@ impl MicEngine {
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok());
 
-        let profile = loaded_profile.unwrap_or_else(|| PersistedMicProfile {
+        let mut profile = loaded_profile.unwrap_or_else(|| PersistedMicProfile {
             selected_input: String::new(),
             selected_output: String::new(),
             auto_start_mic: false,
@@ -3841,7 +3841,7 @@ mod dsp_probe {
 
     #[test]
     fn nan_and_inf_dsp_settings_are_sanitized_without_silencing_biquad() {
-        let mut bq = Biquad::new();
+        let mut bq = Biquad::identity();
         bq.update("peakingEQ", f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 48000.0);
         let y = bq.process(0.5);
         assert!(y.is_finite() && y.abs() > 0.1);
