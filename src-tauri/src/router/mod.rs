@@ -792,6 +792,14 @@ impl AudioRouter {
         self.get_state()
     }
 
+    /// Lightweight app-only refresh used by the "+ App" picker and manual app rescan.
+    /// Runs a single-pass Windows session/window scan and reuses cached playback/cable
+    /// hardware info instead of running a slow CPAL output device probe.
+    pub fn refresh_apps_fast(&self) -> RouterState {
+        self.sync_windows_sessions_now();
+        self.get_state_fast()
+    }
+
     pub fn update_strip(&self, mut updated: StripConfig, persist: bool) -> RouterState {
         updated.monitor_volume = sanitize_volume(updated.monitor_volume, 0.0, 1.0, 1.0);
         updated.stream_volume = sanitize_volume(updated.stream_volume, 0.0, 1.25, 1.0);
@@ -823,23 +831,16 @@ impl AudioRouter {
             }
         };
 
-        // If user removed an app from the mixer, restore all its PIDs & sessions back to normal 100% unmuted Windows volume!
+        // If user removed an app from the mixer, restore all its sessions back to normal 100% unmuted Windows volume!
         if removed {
-            let discovered = discover_windows_apps();
-            let mut restore_targets = HashMap::new();
             let mut restore_keys = HashMap::new();
-            restore_keys.insert(clean_key.clone(), (1.0_f32, false));
-            for (pid, key, _, _, has_audio) in discovered {
-                if has_audio && key == clean_key {
-                    restore_targets.insert(pid, (1.0_f32, false));
-                }
-            }
-            apply_windows_session_volumes(&restore_targets, &restore_keys);
+            restore_keys.insert(clean_key, (1.0_f32, false));
+            apply_windows_session_volumes(&HashMap::new(), &restore_keys);
         }
 
         self.save_config();
         self.sync_windows_sessions_now();
-        self.get_state()
+        self.get_state_fast()
     }
 
     pub fn update_master(
@@ -966,14 +967,10 @@ impl AudioRouter {
     }
 
     fn sync_windows_sessions_now(&self) {
-        let discovered = discover_windows_apps();
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let preview = self.preview_mode.load(Ordering::Relaxed);
 
-        let mut list = Vec::new();
-        let mut vol_targets: HashMap<u32, (f32, bool)> = HashMap::new();
         let mut app_key_targets: HashMap<String, (f32, bool)> = HashMap::new();
-
         for (app_key, strip_id) in &cfg.app_assignments {
             if let Some(strip) = cfg.strips.iter().find(|s| &s.id == strip_id) {
                 app_key_targets.insert(
@@ -983,34 +980,29 @@ impl AudioRouter {
             }
         }
 
-        for (pid, key, proc_name, display_name, has_audio_session) in discovered {
-            let assigned_strip = cfg.app_assignments.get(&key).cloned();
+        // Single-pass Windows discovery + opt-in session volume sync (avoids a redundant
+        // second COM endpoint enumeration & IAudioSessionManager2 activation walk).
+        let targets_opt = if app_key_targets.is_empty() {
+            None
+        } else {
+            Some(&app_key_targets)
+        };
+        let discovered = discover_and_sync_windows_apps(targets_opt);
 
-            // STRICT OPT-IN RULE: NEVER touch or capture apps the user did NOT add!
-            if has_audio_session {
-                if let Some(ref strip_id) = assigned_strip {
-                    if let Some(strip) = cfg.strips.iter().find(|s| &s.id == strip_id) {
-                        vol_targets.insert(
-                            pid,
-                            compute_applied_monitor_volume(strip, &cfg, preview),
-                        );
-                    }
+        let list: Vec<AvailableAppInfo> = discovered
+            .into_iter()
+            .map(|(pid, key, proc_name, display_name, has_audio_session)| {
+                let assigned_strip = cfg.app_assignments.get(&key).cloned();
+                AvailableAppInfo {
+                    pid,
+                    app_key: key,
+                    display_name,
+                    process_name: proc_name,
+                    assigned_strip,
+                    has_audio_session,
                 }
-            }
-
-            list.push(AvailableAppInfo {
-                pid,
-                app_key: key,
-                display_name,
-                process_name: proc_name,
-                assigned_strip,
-                has_audio_session,
-            });
-        }
-
-        if !vol_targets.is_empty() || !app_key_targets.is_empty() {
-            apply_windows_session_volumes(&vol_targets, &app_key_targets);
-        }
+            })
+            .collect();
 
         if let Ok(mut g) = self.discovered_apps.lock() {
             *g = list;
@@ -1498,7 +1490,7 @@ impl AudioRouter {
             let mut ticks: u64 = 0;
             loop {
                 router_sync.sync_windows_sessions_now();
-                if ticks % 10 == 0 {
+                if ticks % 20 == 0 {
                     let _ = router_sync.get_state();
                 }
                 ticks = ticks.wrapping_add(1);
@@ -2152,13 +2144,19 @@ fn resolve_exe_name(pid: u32) -> Option<String> {
     }
 }
 
-#[cfg(windows)]
 fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
+    discover_and_sync_windows_apps(None)
+}
+
+#[cfg(windows)]
+fn discover_and_sync_windows_apps(
+    app_key_targets: Option<&HashMap<String, (f32, bool)>>,
+) -> Vec<(u32, String, String, String, bool)> {
     use windows::core::Interface;
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::Media::Audio::{
         eRender, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2,
-        IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+        IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -2190,12 +2188,14 @@ fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
 
     let mut result: Vec<(u32, String, String, String, bool)> = Vec::new();
     let mut seen_pids: HashSet<u32> = HashSet::new();
+    let mut pid_info_cache: HashMap<u32, Option<(String, String, String)>> = HashMap::new();
     let self_pid = std::process::id();
 
     unsafe {
         let _com_guard = ComMtaGuard::init();
 
-        // Pass 1: Enumerate audio sessions across ALL active playback endpoints
+        // Pass 1: Enumerate audio sessions across ALL active playback endpoints and
+        // optionally apply opt-in per-app monitor volumes in the same COM pass.
         if let Ok(enumerator) =
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
         {
@@ -2226,16 +2226,44 @@ fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
                             continue;
                         }
                         let pid = ctrl2.GetProcessId().unwrap_or(0);
-                        if pid == 0 || pid == self_pid || !seen_pids.insert(pid) {
+                        if pid == 0 || pid == self_pid {
                             continue;
                         }
-                        let Some(proc_name) = resolve_exe_name(pid) else {
+                        let cached = pid_info_cache.entry(pid).or_insert_with(|| {
+                            let proc_name = resolve_exe_name(pid)?;
+                            let (app_key, display_name) = canonical_app_info(&proc_name)?;
+                            Some((app_key, proc_name, display_name))
+                        });
+                        let Some((app_key, proc_name, display_name)) = cached.as_ref() else {
                             continue;
                         };
-                        let Some((app_key, display_name)) = canonical_app_info(&proc_name) else {
-                            continue;
-                        };
-                        result.push((pid, app_key, proc_name, display_name, true));
+
+                        // STRICT OPT-IN RULE: only touch apps explicitly present in app_key_targets
+                        if let Some(targets) = app_key_targets {
+                            if let Some(&(volume, muted)) = targets.get(app_key) {
+                                if let Ok(sav) = ctrl.cast::<ISimpleAudioVolume>() {
+                                    let cur_v = sav.GetMasterVolume().unwrap_or(-1.0);
+                                    let cur_m = sav.GetMute().map(|b| b.as_bool()).unwrap_or(!muted);
+                                    let clamped = volume.clamp(0.0, 1.0);
+                                    if (cur_v - clamped).abs() > 1e-5 {
+                                        let _ = sav.SetMasterVolume(clamped, std::ptr::null());
+                                    }
+                                    if cur_m != muted {
+                                        let _ = sav.SetMute(muted, std::ptr::null());
+                                    }
+                                }
+                            }
+                        }
+
+                        if seen_pids.insert(pid) {
+                            result.push((
+                                pid,
+                                app_key.clone(),
+                                proc_name.clone(),
+                                display_name.clone(),
+                                true,
+                            ));
+                        }
                     }
                 }
             }
@@ -2249,7 +2277,7 @@ fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
         );
 
         for (hwnd, owner_pid) in top_windows {
-            if owner_pid == 0 || owner_pid == self_pid {
+            if owner_pid == 0 || owner_pid == self_pid || seen_pids.contains(&owner_pid) {
                 continue;
             }
             let Some(owner_exe) = resolve_exe_name(owner_pid) else {
@@ -2421,7 +2449,9 @@ fn canonical_app_info(proc_name: &str) -> Option<(String, String)> {
 }
 
 #[cfg(not(windows))]
-fn discover_windows_apps() -> Vec<(u32, String, String, String, bool)> {
+fn discover_and_sync_windows_apps(
+    _app_key_targets: Option<&HashMap<String, (f32, bool)>>,
+) -> Vec<(u32, String, String, String, bool)> {
     vec![]
 }
 

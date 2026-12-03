@@ -2055,6 +2055,7 @@ class WebSandboxRuntime {
       // --- Router ---
       case "get_router_state_instant":
       case "refresh_audio_router":
+      case "refresh_router_apps":
         return this.getRouterState() as T;
 
       case "get_router_audio_urls": {

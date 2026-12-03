@@ -140,6 +140,9 @@ describe("WebSandboxRuntime IPC hardening", () => {
     expect(updatedMic.input_gain_db).toBe(3.5);
 
     const router = await rt.invoke<RouterState>("refresh_audio_router");
+    const fastApps = await rt.invoke<RouterState>("refresh_router_apps");
+    expect(Array.isArray(fastApps.available_apps)).toBe(true);
+    expect(fastApps.strips.length).toBe(router.strips.length);
     const strip0 = router.strips[0];
     const updatedRouter = await rt.invoke<RouterState>("update_router_strip", {
       strip: { ...strip0, monitor_volume: 0.72 },

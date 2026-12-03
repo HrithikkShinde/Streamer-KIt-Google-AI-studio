@@ -294,6 +294,7 @@ export default function RouterPanel() {
   });
   const [openPickerStrip, setOpenPickerStrip] = useState<string | null>(null);
   const [pickerSearch, setPickerSearch] = useState("");
+  const [refreshingApps, setRefreshingApps] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [iemDrawerOpen, setIemDrawerOpen] = useState(false);
   const [showIemExplain, setShowIemExplain] = useState(true);
@@ -336,6 +337,15 @@ export default function RouterPanel() {
   } | null>(null);
   const stateRef = useRef<RouterState | null>(state);
   stateRef.current = state;
+  const isMountedRef = useRef(true);
+  const appsRefreshInFlightRef = useRef(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const applyRouterState = (st: RouterState) => {
     routerStateCache = st;
@@ -350,7 +360,40 @@ export default function RouterPanel() {
 
   const refreshRouter = async () => {
     const st = await invoke<RouterState>("refresh_audio_router");
-    applyRouterState(st);
+    if (isMountedRef.current) {
+      applyRouterState(st);
+    }
+  };
+
+  const refreshRouterApps = async () => {
+    if (appsRefreshInFlightRef.current) return;
+    appsRefreshInFlightRef.current = true;
+    if (isMountedRef.current) {
+      setRefreshingApps(true);
+    }
+    const seqBefore = mutationSeqRef.current;
+    try {
+      let st: RouterState;
+      try {
+        st = await invoke<RouterState>("refresh_router_apps");
+      } catch {
+        st = await invoke<RouterState>("refresh_audio_router");
+      }
+      if (
+        isMountedRef.current &&
+        activeMutationsRef.current === 0 &&
+        mutationSeqRef.current === seqBefore
+      ) {
+        applyRouterState(st);
+      }
+    } catch {
+      // Background refresh failure is non-fatal; cached app list remains interactive.
+    } finally {
+      appsRefreshInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setRefreshingApps(false);
+      }
+    }
   };
 
   const inDesktopRuntime = isInteractiveRuntime();
@@ -411,7 +454,10 @@ export default function RouterPanel() {
       }
       sessionInFlight = true;
       const seqBefore = mutationSeqRef.current;
-      invoke<RouterState>("refresh_audio_router")
+      // Backend sync thread already refreshes Windows sessions every 500ms and hardware
+      // caches periodically, so reading the in-memory snapshot avoids redundant CPAL probes.
+      invoke<RouterState>("get_router_state_instant")
+        .catch(() => invoke<RouterState>("refresh_router_apps"))
         .then((st) => {
           if (
             !cancelled &&
@@ -419,6 +465,7 @@ export default function RouterPanel() {
             mutationSeqRef.current === seqBefore
           ) {
             routerStateCache = st;
+            stateRef.current = st;
             setState(st);
           }
         })
@@ -1576,11 +1623,11 @@ export default function RouterPanel() {
 
                   <button
                     type="button"
-                    onClick={async () => {
+                    onClick={() => {
                       if (!pickerOpen) {
                         setPickerSearch("");
-                        await refreshRouter().catch(() => {});
                         setOpenPickerStrip(strip.id);
+                        void refreshRouterApps();
                       } else {
                         setOpenPickerStrip(null);
                       }
@@ -1633,11 +1680,18 @@ export default function RouterPanel() {
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
-                          onClick={() => refreshRouter()}
-                          className="p-1 text-zinc-400 hover:text-white"
-                          title="Rescan running apps"
+                          onClick={() => {
+                            void refreshRouterApps();
+                          }}
+                          disabled={refreshingApps}
+                          className="p-1 text-zinc-400 hover:text-white disabled:opacity-60"
+                          title={refreshingApps ? "Scanning running apps..." : "Rescan running apps"}
                         >
-                          <RefreshCw className="w-3 h-3" />
+                          <RefreshCw
+                            className={`w-3 h-3 ${
+                              refreshingApps ? "animate-spin text-indigo-400" : ""
+                            }`}
+                          />
                         </button>
                         <button
                           type="button"
@@ -1692,8 +1746,8 @@ export default function RouterPanel() {
                                   }`}
                                   title={
                                     app.has_audio_session
-                                      ? "Active audio session"
-                                      : "Open desktop app"
+                                      ? "Active Windows audio session (playing or recently played sound)"
+                                      : "Open app with no active audio stream right now — still routes automatically once it plays"
                                   }
                                 />
                                 <span className="truncate font-medium">
@@ -1713,6 +1767,16 @@ export default function RouterPanel() {
                           ))}
                       </div>
                     )}
+                    <div className="flex items-center gap-2.5 px-1.5 pt-1 border-t border-white/[0.06] text-[9.5px] text-zinc-500">
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                        Active audio
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-1.5 h-1.5 rounded-full bg-zinc-600" />
+                        Silent (auto-routes on sound)
+                      </span>
+                    </div>
                   </div>
                 )}
               </div>

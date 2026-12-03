@@ -867,6 +867,14 @@ async fn refresh_audio_router(state: State<'_, AppState>) -> Result<RouterState,
 }
 
 #[tauri::command]
+async fn refresh_router_apps(state: State<'_, AppState>) -> Result<RouterState, String> {
+    let router = state.router.clone();
+    tokio::task::spawn_blocking(move || router.refresh_apps_fast())
+        .await
+        .map_err(|e| format!("Failed to refresh running apps: {e}"))
+}
+
+#[tauri::command]
 fn get_router_meters(state: State<'_, AppState>) -> RouterMeterSnapshot {
     state.router.get_meters()
 }
@@ -2524,6 +2532,7 @@ pub fn run() {
             send_discord_keybind_after_delay,
             get_router_state_instant,
             refresh_audio_router,
+            refresh_router_apps,
             get_router_meters,
             update_router_strip,
             assign_router_app,
