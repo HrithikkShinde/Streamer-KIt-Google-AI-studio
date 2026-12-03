@@ -85,7 +85,10 @@ struct GitHubRelease {
 }
 
 pub fn current_version_info() -> AppVersionInfo {
-    let ver = env!("CARGO_PKG_VERSION").to_string();
+    let ver = option_env!("STREAMER_KIT_APP_VERSION")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .to_string();
     let tag = option_env!("STREAMER_KIT_BUILD_TAG")
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())

@@ -47,6 +47,11 @@ if (-not $iscc) {
 }
 
 Write-Host "[4/4] Compiling Windows Installer..." -ForegroundColor Cyan
-& $iscc "$PSScriptRoot\StreamerKit.iss"
+$isccArgs = @()
+if ($env:STREAMER_KIT_APP_VERSION -and $env:STREAMER_KIT_APP_VERSION.Trim() -ne "") {
+    $isccArgs += "/DMyAppVersion=$($env:STREAMER_KIT_APP_VERSION.Trim())"
+}
+$isccArgs += "$PSScriptRoot\StreamerKit.iss"
+& $iscc @isccArgs
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed (exit code $LASTEXITCODE)." }
 Write-Host "Done! Installer created in $PSScriptRoot\output\" -ForegroundColor Green
