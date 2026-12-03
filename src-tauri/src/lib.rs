@@ -1189,11 +1189,13 @@ fn apply_overlay_visibility_internal(
         if visible {
             #[cfg(windows)]
             {
+                // Apply WS_EX_NOACTIVATE / capture flags first, then call win.show() so
+                // WebView2 activates its visual surface (put_IsVisible(TRUE)) on first show.
                 apply_ghost_hud_win32_flags(&win, hide_cap, clickthrough);
+                win.show().map_err(|e| e.to_string())?;
                 if clickthrough {
                     show_ghost_hud_no_focus_steal(&win);
                 } else {
-                    win.show().map_err(|e| e.to_string())?;
                     let _ = win.set_always_on_top(true);
                 }
             }
@@ -1216,13 +1218,18 @@ fn apply_overlay_clickthrough_internal(
     chat: &Arc<ChatAggregator>,
     clickthrough: bool,
 ) -> Result<ChatOverlayState, String> {
-    let hide_cap = {
+    let (hide_cap, auto_show) = {
         let mut ov = chat.overlay_state.lock().map_err(|e| e.to_string())?;
         ov.clickthrough = clickthrough;
+        let mut should_show = false;
         if !clickthrough {
             ov.cursor_hovering = false;
+            if !ov.visible {
+                ov.visible = true;
+                should_show = true;
+            }
         }
-        ov.hide_from_capture
+        (ov.hide_from_capture, should_show)
     };
 
     if let Some(win) = app.get_webview_window("chat-overlay") {
@@ -1241,6 +1248,10 @@ fn apply_overlay_clickthrough_internal(
             .map_err(|e| e.to_string())?;
         #[cfg(windows)]
         apply_ghost_hud_win32_flags(&win, hide_cap, clickthrough);
+        if auto_show {
+            win.show().map_err(|e| e.to_string())?;
+            let _ = win.set_always_on_top(true);
+        }
         let _ = win.emit("overlay-lock-changed", clickthrough);
     }
 
