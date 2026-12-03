@@ -313,7 +313,7 @@ export default function ChatPanel() {
   };
 
   const handleConnect = async () => {
-    const latest = pendingConfigRef.current ?? config;
+    const latest = pendingConfigRef.current ?? configRef.current;
     if (saveTimerRef.current !== null) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -820,7 +820,7 @@ export default function ChatPanel() {
                   </label>
                   <input
                     type="text"
-                    placeholder="e.g. hrithik"
+                    placeholder="e.g. StreamerName"
                     value={config.streamer_name}
                     onChange={(e) => patchConfig({ streamer_name: e.target.value })}
                     className="w-full bg-surface-900 border border-white/10 rounded-lg px-3 py-1.5 text-xs"
@@ -1220,7 +1220,7 @@ export default function ChatPanel() {
                           VIP
                         </span>
                       )}
-                      {m.badges.includes("SUPERCHAT") && (
+                      {m.badges.some((b) => b.toLowerCase() === "superchat") && (
                         <span className="inline-block text-[9px] font-extrabold px-1.5 py-0.5 rounded mr-1.5 bg-amber-400 text-zinc-950 align-middle">
                           SUPERCHAT
                         </span>

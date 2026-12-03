@@ -258,9 +258,13 @@ impl Biquad {
     }
 
     fn update(&mut self, filter_type: &str, freq: f32, gain_db: f32, q: f32, sample_rate: f32) {
-        let f0 = freq.clamp(20.0, sample_rate * 0.45);
-        let q_val = q.clamp(0.15, 12.0);
-        let g_db = gain_db.clamp(-15.0, 15.0);
+        if !sample_rate.is_finite() || sample_rate <= 1000.0 {
+            self.set_identity();
+            return;
+        }
+        let f0 = sanitize_finite(freq, 20.0, sample_rate * 0.45, 1000.0);
+        let q_val = sanitize_finite(q, 0.15, 12.0, 1.0);
+        let g_db = sanitize_finite(gain_db, -15.0, 15.0, 0.0);
         let w0 = 2.0 * PI * f0 / sample_rate;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
@@ -325,11 +329,29 @@ impl Biquad {
             ),
         };
 
-        self.b0 = b0 / a0;
-        self.b1 = b1 / a0;
-        self.b2 = b2 / a0;
-        self.a1 = a1 / a0;
-        self.a2 = a2 / a0;
+        if !a0.is_finite() || a0.abs() < 1e-12 {
+            self.set_identity();
+            return;
+        }
+        let nb0 = b0 / a0;
+        let nb1 = b1 / a0;
+        let nb2 = b2 / a0;
+        let na1 = a1 / a0;
+        let na2 = a2 / a0;
+        if !(nb0.is_finite()
+            && nb1.is_finite()
+            && nb2.is_finite()
+            && na1.is_finite()
+            && na2.is_finite())
+        {
+            self.set_identity();
+            return;
+        }
+        self.b0 = nb0;
+        self.b1 = nb1;
+        self.b2 = nb2;
+        self.a1 = na1;
+        self.a2 = na2;
     }
 
     #[inline]
@@ -632,7 +654,14 @@ impl MicDspProcessor {
         self.sync_if_needed(cfg, version);
 
         if cfg.bypass {
-            output.copy_from_slice(input);
+            for i in 0..FRAME_SIZE {
+                let s = input[i];
+                output[i] = if s.is_finite() {
+                    s.clamp(-0.999, 0.999)
+                } else {
+                    0.0
+                };
+            }
             self.last_gate_open = true;
             self.last_gain_reduction_db = 0.0;
             self.deess_gr_db = 0.0;
@@ -1675,6 +1704,14 @@ impl MicEngine {
             settings: default_settings,
         });
 
+        sanitize_mic_dsp_settings(&mut profile.settings);
+        for p in &mut profile.custom_presets {
+            sanitize_eq_filters(&mut p.filters);
+            sanitize_noise_gate(&mut p.noise_gate);
+            p.compressor.amount = sanitize_finite(p.compressor.amount, 0.0, 1.0, 0.45);
+            sanitize_noise_reduction(&mut p.noise_reduction);
+            p.ai_noise_canceling.mix = sanitize_finite(p.ai_noise_canceling.mix, 0.0, 1.0, 1.0);
+        }
         let settings = profile.settings.clone();
 
         let engine = Self {
@@ -1822,7 +1859,15 @@ impl MicEngine {
             .clone()
     }
 
-    pub fn import_profile(&self, next: PersistedMicProfile) {
+    pub fn import_profile(&self, mut next: PersistedMicProfile) {
+        sanitize_mic_dsp_settings(&mut next.settings);
+        for p in &mut next.custom_presets {
+            sanitize_eq_filters(&mut p.filters);
+            sanitize_noise_gate(&mut p.noise_gate);
+            p.compressor.amount = sanitize_finite(p.compressor.amount, 0.0, 1.0, 0.45);
+            sanitize_noise_reduction(&mut p.noise_reduction);
+            p.ai_noise_canceling.mix = sanitize_finite(p.ai_noise_canceling.mix, 0.0, 1.0, 1.0);
+        }
         if let Ok(mut s) = self.settings.lock() {
             *s = next.settings.clone();
         }
@@ -1839,9 +1884,10 @@ impl MicEngine {
 
     pub fn update_settings_with_persist(
         &self,
-        next: MicDspSettings,
+        mut next: MicDspSettings,
         persist: bool,
     ) -> MicDspSettings {
+        sanitize_mic_dsp_settings(&mut next);
         if let Ok(mut g) = self.settings.lock() {
             *g = next.clone();
         }
@@ -2044,6 +2090,7 @@ impl MicEngine {
         let monitoring_flag = self.monitoring.clone();
         let ring_cb = self.monitor_ring.clone();
         let pull_cb = self.monitor_pull_samples.clone();
+        let err_stop_tx = tx.clone();
 
         let join_handle = std::thread::spawn(move || {
             let host = cpal::default_host();
@@ -2103,7 +2150,10 @@ impl MicEngine {
                             data.fill(0.0);
                         }
                     },
-                    |e| eprintln!("Live mic monitor output error: {e}"),
+                    move |e| {
+                        eprintln!("Live mic monitor output error: {e}");
+                        let _ = err_stop_tx.send(());
+                    },
                     None,
                 ),
                 SampleFormat::I16 => out_dev.build_output_stream(
@@ -2127,7 +2177,10 @@ impl MicEngine {
                             data.fill(0);
                         }
                     },
-                    |e| eprintln!("Live mic monitor output error: {e}"),
+                    move |e| {
+                        eprintln!("Live mic monitor output error: {e}");
+                        let _ = err_stop_tx.send(());
+                    },
                     None,
                 ),
                 SampleFormat::I32 => out_dev.build_output_stream(
@@ -2151,7 +2204,10 @@ impl MicEngine {
                             data.fill(0);
                         }
                     },
-                    |e| eprintln!("Live mic monitor output error: {e}"),
+                    move |e| {
+                        eprintln!("Live mic monitor output error: {e}");
+                        let _ = err_stop_tx.send(());
+                    },
                     None,
                 ),
                 SampleFormat::U16 => out_dev.build_output_stream(
@@ -2175,7 +2231,10 @@ impl MicEngine {
                             data.fill(32768);
                         }
                     },
-                    |e| eprintln!("Live mic monitor output error: {e}"),
+                    move |e| {
+                        eprintln!("Live mic monitor output error: {e}");
+                        let _ = err_stop_tx.send(());
+                    },
                     None,
                 ),
                 other => {
@@ -3779,4 +3838,80 @@ mod dsp_probe {
         assert_eq!(snap.gain_reduction_db, 0.0);
         assert!(!engine.is_voice_active());
     }
+
+    #[test]
+    fn nan_and_inf_dsp_settings_are_sanitized_without_silencing_biquad() {
+        let mut bq = Biquad::new();
+        bq.update("peakingEQ", f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 48000.0);
+        let y = bq.process(0.5);
+        assert!(y.is_finite() && y.abs() > 0.1);
+
+        let engine = MicEngine::new();
+        let mut bad = engine.settings.lock().unwrap().clone();
+        bad.input_gain_db = f32::NAN;
+        bad.compressor.amount = f32::INFINITY;
+        bad.noise_gate.threshold_db = f32::NEG_INFINITY;
+        bad.ai_noise_canceling.mix = f32::NAN;
+        bad.broadcast.low_cut_hz = f32::NAN;
+        bad.broadcast.target_lufs = f32::INFINITY;
+        if let Some(f) = bad.filters.first_mut() {
+            f.frequency = f32::NAN;
+            f.gain = f32::INFINITY;
+            f.q = f32::NAN;
+        }
+        let clean = engine.update_settings_with_persist(bad, false);
+        assert!(clean.input_gain_db.is_finite());
+        assert!(clean.compressor.amount.is_finite());
+        assert!(clean.noise_gate.threshold_db.is_finite());
+        assert!(clean.ai_noise_canceling.mix.is_finite());
+        assert!(clean.broadcast.low_cut_hz.is_finite());
+        assert!(clean.broadcast.target_lufs.is_finite());
+        if let Some(f) = clean.filters.first() {
+            assert!(f.frequency.is_finite() && f.gain.is_finite() && f.q.is_finite());
+        }
+    }
+}
+
+fn sanitize_finite(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
+}
+
+fn sanitize_eq_filters(filters: &mut [EqFilterBand]) {
+    for f in filters.iter_mut() {
+        f.frequency = sanitize_finite(f.frequency, 20.0, 20000.0, 1000.0);
+        f.gain = sanitize_finite(f.gain, -15.0, 15.0, 0.0);
+        f.q = sanitize_finite(f.q, 0.15, 12.0, 1.0);
+    }
+}
+
+fn sanitize_noise_gate(ng: &mut NoiseGateConfig) {
+    ng.threshold_db = sanitize_finite(ng.threshold_db, -80.0, -5.0, -45.0);
+    ng.auto_offset_db = sanitize_finite(ng.auto_offset_db, 0.0, 24.0, 8.0);
+}
+
+fn sanitize_noise_reduction(nr: &mut NoiseReductionConfig) {
+    nr.background = sanitize_finite(nr.background, 0.0, 1.0, 0.4);
+    nr.impact = sanitize_finite(nr.impact, 0.0, 1.0, 0.4);
+}
+
+fn sanitize_mic_dsp_settings(s: &mut MicDspSettings) {
+    s.input_gain_db = sanitize_finite(s.input_gain_db, -24.0, 24.0, 0.0);
+    sanitize_eq_filters(&mut s.filters);
+    sanitize_noise_gate(&mut s.noise_gate);
+    s.compressor.amount = sanitize_finite(s.compressor.amount, 0.0, 1.0, 0.45);
+    sanitize_noise_reduction(&mut s.noise_reduction);
+    s.ai_noise_canceling.mix = sanitize_finite(s.ai_noise_canceling.mix, 0.0, 1.0, 1.0);
+    if s.ai_noise_canceling.engine != "deepfilter" && s.ai_noise_canceling.engine != "rnnoise" {
+        s.ai_noise_canceling.engine = default_ai_engine();
+    }
+    s.broadcast.low_cut_hz = sanitize_finite(s.broadcast.low_cut_hz, 40.0, 180.0, default_hpf_hz());
+    s.broadcast.warmth_amount = sanitize_finite(s.broadcast.warmth_amount, 0.0, 1.0, 0.30);
+    s.broadcast.deesser_amount =
+        sanitize_finite(s.broadcast.deesser_amount, 0.0, 1.0, default_deesser_amount());
+    s.broadcast.target_lufs =
+        sanitize_finite(s.broadcast.target_lufs, -28.0, -10.0, default_target_lufs());
 }

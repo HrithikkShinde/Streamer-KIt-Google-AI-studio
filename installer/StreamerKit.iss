@@ -1,6 +1,6 @@
 #define MyAppName "Streamer Kit"
 #define MyAppVersion "0.1.0"
-#define MyAppPublisher "Hrithik"
+#define MyAppPublisher "Streamer Kit"
 #define MyAppExeName "StreamerKit.exe"
 
 [Setup]

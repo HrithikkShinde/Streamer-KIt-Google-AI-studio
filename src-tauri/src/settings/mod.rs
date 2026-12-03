@@ -187,18 +187,17 @@ impl AppSettingsManager {
         if !next.auto_backup_folder.is_empty() {
             let _ = validate_backup_folder_path(&next.auto_backup_folder)?;
         }
-        let prev_launch = self
-            .inner
-            .lock()
-            .map(|g| g.launch_at_startup)
-            .unwrap_or(next.launch_at_startup);
-        if next.launch_at_startup != prev_launch {
-            sync_windows_startup_registry(next.launch_at_startup, false)?;
+        let prev = self.get();
+        atomic_write_json(&app_settings_path(), &next)?;
+        if next.launch_at_startup != prev.launch_at_startup {
+            if let Err(e) = sync_windows_startup_registry(next.launch_at_startup, false) {
+                let _ = atomic_write_json(&app_settings_path(), &prev);
+                return Err(e);
+            }
         }
         if let Ok(mut g) = self.inner.lock() {
             *g = next.clone();
         }
-        atomic_write_json(&app_settings_path(), &next)?;
         Ok(next)
     }
 

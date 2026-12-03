@@ -641,12 +641,7 @@ fn parse_twitch_privmsg(line: &str) -> Option<ChatMessage> {
         .or(irc_login)
         .unwrap_or("TwitchUser")
         .to_string();
-    let color = tags
-        .get("color")
-        .copied()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("#9146FF")
-        .to_string();
+    let color = sanitize_hex_color(tags.get("color").copied(), "#9146FF");
     let id = tags
         .get("id")
         .copied()
@@ -1066,7 +1061,22 @@ async fn run_kick_chat(
     let ws_url =
         "wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0&flash=false";
 
+    let kick_redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.error("Too many redirects from Kick API");
+        }
+        let url = attempt.url();
+        let is_https = url.scheme() == "https";
+        let host_ok = url.host_str().map(is_allowed_kick_host).unwrap_or(false);
+        if is_https && host_ok {
+            attempt.follow()
+        } else {
+            attempt.error("Blocked Kick redirect to untrusted host")
+        }
+    });
+
     let client = reqwest::Client::builder()
+        .redirect(kick_redirect_policy)
         .timeout(std::time::Duration::from_secs(10))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .build()
@@ -1210,10 +1220,11 @@ async fn run_kick_chat(
                                                             .as_str()
                                                             .unwrap_or("KickUser")
                                                             .to_string();
-                                                        let color = data["sender"]["identity"]["color"]
-                                                            .as_str()
-                                                            .unwrap_or("#53FC18")
-                                                            .to_string();
+                                                        let color = sanitize_hex_color(
+                                                            data["sender"]["identity"]["color"]
+                                                                .as_str(),
+                                                            "#53FC18",
+                                                        );
                                                         let text =
                                                             data["content"].as_str().unwrap_or("").to_string();
                                                         let id = data["id"]
@@ -1316,4 +1327,39 @@ mod tests {
         let blank_line = "@badge-info=;badges=;color=#FFFFFF;display-name=User;id=msg-2 :user!user@user.tmi.twitch.tv PRIVMSG #streamer :   ";
         assert!(parse_twitch_privmsg(blank_line).is_none());
     }
+
+    #[test]
+    fn sanitizes_untrusted_chat_colors_and_kick_redirect_hosts() {
+        let injected = "@badge-info=;badges=;color=red;background:url(https://evil.example);display-name=Mallory;id=msg-3 :m!m@m.tmi.twitch.tv PRIVMSG #streamer :hi";
+        let parsed = parse_twitch_privmsg(injected).expect("should parse message");
+        assert_eq!(parsed.color, "#9146FF");
+
+        assert_eq!(sanitize_hex_color(Some("#00FF7F"), "#9146FF"), "#00FF7F");
+        assert_eq!(sanitize_hex_color(Some("#abc"), "#9146FF"), "#abc");
+        assert_eq!(sanitize_hex_color(Some("javascript:alert(1)"), "#53FC18"), "#53FC18");
+        assert_eq!(sanitize_hex_color(Some("#12345678"), "#53FC18"), "#53FC18");
+
+        assert!(is_allowed_kick_host("kick.com"));
+        assert!(is_allowed_kick_host("www.kick.com"));
+        assert!(!is_allowed_kick_host("kick.com.evil.example"));
+        assert!(!is_allowed_kick_host("127.0.0.1"));
+    }
+}
+
+fn sanitize_hex_color(raw: Option<&str>, fallback: &str) -> String {
+    if let Some(s) = raw.map(str::trim) {
+        let bytes = s.as_bytes();
+        if (bytes.len() == 4 || bytes.len() == 7)
+            && bytes[0] == b'#'
+            && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+        {
+            return s.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+fn is_allowed_kick_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "kick.com" || h.ends_with(".kick.com")
 }

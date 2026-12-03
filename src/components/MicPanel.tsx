@@ -310,6 +310,8 @@ export default function MicPanel() {
   const [selectedBandIdx, setSelectedBandIdx] = useState<number | null>(null);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const settingsRef = useRef<MicDspSettings | null>(settings);
+  settingsRef.current = settings;
   const persistSettingsTimerRef = useRef<number | null>(null);
   const pendingSettingsRef = useRef<MicDspSettings | null>(null);
 
@@ -608,7 +610,8 @@ export default function MicPanel() {
   }, []);
 
   const pushSettings = async (next: MicDspSettings, persist = true) => {
-    const prev = settings;
+    const prev = settingsRef.current;
+    settingsRef.current = next;
     setSettings(next);
     if (persist) {
       if (persistSettingsTimerRef.current !== null) {
@@ -632,7 +635,10 @@ export default function MicPanel() {
     try {
       await invoke("update_mic_settings", { settings: next, persist });
     } catch (e) {
-      if (prev) setSettings(prev);
+      if (prev) {
+        settingsRef.current = prev;
+        setSettings(prev);
+      }
       setError(String(e));
     }
   };
@@ -787,13 +793,14 @@ export default function MicPanel() {
   }, [settings]);
 
   const handleSvgPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (draggingIdx === null || !settings || !svgRef.current) return;
+    const curr = settingsRef.current;
+    if (draggingIdx === null || !curr || !svgRef.current) return;
     const rect = svgRef.current.getBoundingClientRect();
     const x = ((e.clientX - rect.left) / rect.width) * W;
     const y = ((e.clientY - rect.top) / rect.height) * H;
     const nextFreq = Math.round(xToFreq(x, W));
     const nextGain = Math.round(yToDb(y, H) * 2) / 2;
-    const nextFilters = [...settings.filters];
+    const nextFilters = [...curr.filters];
     const band = nextFilters[draggingIdx];
     nextFilters[draggingIdx] = {
       ...band,
@@ -801,7 +808,7 @@ export default function MicPanel() {
       frequency: nextFreq,
       gain: band.filter_type === "highPass" ? 0 : nextGain,
     };
-    pushSettings({ ...settings, filters: nextFilters }, false);
+    pushSettings({ ...curr, filters: nextFilters }, false);
   };
 
   const waveAmp = meters.running
@@ -967,7 +974,8 @@ export default function MicPanel() {
 
           <button
             onClick={handleToggleRun}
-            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-bold ${
+            disabled={togglingRun}
+            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-bold disabled:opacity-60 disabled:cursor-wait ${
               meters.running
                 ? "bg-rose-600 hover:bg-rose-500 text-white"
                 : "bg-[#5b6ef5] hover:bg-[#4e60e6] text-white"
@@ -1417,8 +1425,9 @@ export default function MicPanel() {
             <button
               type="button"
               onClick={handleToggleMonitor}
+              disabled={togglingMonitor}
               title="Hear your live processed AI mic in your default headphones or speakers in real time"
-              className={`flex-1 rounded flex flex-col items-center justify-center gap-1 px-2 text-[11px] font-semibold transition ${
+              className={`flex-1 rounded flex flex-col items-center justify-center gap-1 px-2 text-[11px] font-semibold transition disabled:opacity-60 disabled:cursor-wait ${
                 meters.monitoring
                   ? "bg-cyan-600/90 hover:bg-cyan-500 text-white shadow-inner shadow-cyan-300/20"
                   : "bg-[#2d323e] hover:bg-[#383e4c] text-zinc-200"

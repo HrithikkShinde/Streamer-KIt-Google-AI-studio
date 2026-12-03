@@ -22,6 +22,12 @@ import {
   Tag,
   Search,
   Wrench,
+  Volume2,
+  Lock,
+  HelpCircle,
+  ChevronDown,
+  ChevronRight,
+  ArrowRight,
 } from "lucide-react";
 import type {
   AvailableAppInfo,
@@ -29,6 +35,22 @@ import type {
   RouterState,
   StripConfig,
 } from "../types";
+
+const BROWSER_APP_KEYS = new Set([
+  "chrome.exe",
+  "msedge.exe",
+  "brave.exe",
+  "firefox.exe",
+  "opera.exe",
+  "vivaldi.exe",
+  "arc.exe",
+]);
+const IEM_PAD_PRESETS = [12, 18, 24, 30] as const;
+const DISCORD_LOCKABLE_STRIPS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "browser", label: "Browser" },
+  { id: "game", label: "Game" },
+  { id: "music", label: "Music" },
+];
 
 const STRIP_META: Record<
   string,
@@ -273,6 +295,10 @@ export default function RouterPanel() {
   const [openPickerStrip, setOpenPickerStrip] = useState<string | null>(null);
   const [pickerSearch, setPickerSearch] = useState("");
   const [connectOpen, setConnectOpen] = useState(false);
+  const [iemDrawerOpen, setIemDrawerOpen] = useState(false);
+  const [showIemExplain, setShowIemExplain] = useState(true);
+  const [iemBusy, setIemBusy] = useState(false);
+  const [iemError, setIemError] = useState<string | null>(null);
   const [setupMode, setSetupMode] = useState<"cable" | "browser" | "obs">("cable");
   const [customLabelInput, setCustomLabelInput] = useState("Stream Audio");
   const [provisioningDriver, setProvisioningDriver] = useState(false);
@@ -302,9 +328,18 @@ export default function RouterPanel() {
   const pendingStripsRef = useRef<Map<string, StripConfig>>(new Map());
   const masterPersistTimerRef = useRef<number | null>(null);
   const pendingMasterRef = useRef<RouterState | null>(null);
+  const iemPadTimerRef = useRef<number | null>(null);
+  const pendingIemRef = useRef<{
+    enabled: boolean;
+    padDb: number;
+    boostStrips: string[];
+  } | null>(null);
+  const stateRef = useRef<RouterState | null>(state);
+  stateRef.current = state;
 
   const applyRouterState = (st: RouterState) => {
     routerStateCache = st;
+    stateRef.current = st;
     setState(st);
     setInitError(null);
     setObsPort(st.obs_ws_port || 4455);
@@ -433,6 +468,20 @@ export default function RouterPanel() {
           persist: true,
         }).catch(() => {});
       }
+      if (iemPadTimerRef.current !== null) {
+        clearTimeout(iemPadTimerRef.current);
+        iemPadTimerRef.current = null;
+      }
+      const pendingIem = pendingIemRef.current;
+      if (pendingIem) {
+        pendingIemRef.current = null;
+        invoke("update_discord_iem_mode", {
+          enabled: pendingIem.enabled,
+          padDb: pendingIem.padDb,
+          boostStrips: pendingIem.boostStrips,
+          persist: true,
+        }).catch(() => {});
+      }
     };
   }, []);
 
@@ -473,7 +522,7 @@ export default function RouterPanel() {
         persist,
       });
       if (mutationSeqRef.current === seq) {
-        setState(saved);
+        applyRouterState(saved);
       }
     } catch (e) {
       setRenameFeedback({ ok: false, msg: `Mixer update failed: ${String(e)}` });
@@ -493,7 +542,7 @@ export default function RouterPanel() {
         stripId,
       });
       if (mutationSeqRef.current === seq) {
-        setState(saved);
+        applyRouterState(saved);
       }
       setOpenPickerStrip(null);
     } catch (e) {
@@ -504,12 +553,15 @@ export default function RouterPanel() {
   };
 
   const pushMaster = async (patch: Partial<RouterState>, persist = true) => {
-    if (!state) return;
+    const base = stateRef.current;
+    if (!base) return;
     const seq = ++mutationSeqRef.current;
     activeMutationsRef.current += 1;
     lastLocalEditMsRef.current = Date.now();
-    const merged = { ...state, ...patch };
-    setState((curr) => (curr ? { ...curr, ...patch } : curr));
+    const merged = { ...base, ...patch };
+    stateRef.current = merged;
+    routerStateCache = merged;
+    setState(merged);
     if (masterPersistTimerRef.current !== null) {
       clearTimeout(masterPersistTimerRef.current);
       masterPersistTimerRef.current = null;
@@ -545,7 +597,7 @@ export default function RouterPanel() {
         persist,
       });
       if (mutationSeqRef.current === seq) {
-        setState(saved);
+        applyRouterState(saved);
       }
     } catch (e) {
       setRenameFeedback({ ok: false, msg: `Master update failed: ${String(e)}` });
@@ -555,13 +607,83 @@ export default function RouterPanel() {
     }
   };
 
+  const commitDiscordIemMode = async (
+    enabled: boolean,
+    padDb: number,
+    boostStrips: string[],
+    persist = true
+  ) => {
+    if (!state) return;
+    if (iemPadTimerRef.current !== null) {
+      clearTimeout(iemPadTimerRef.current);
+      iemPadTimerRef.current = null;
+    }
+    pendingIemRef.current = null;
+    const seq = ++mutationSeqRef.current;
+    activeMutationsRef.current += 1;
+    lastLocalEditMsRef.current = Date.now();
+    setIemBusy(true);
+    setIemError(null);
+    setState((curr) =>
+      curr
+        ? {
+            ...curr,
+            discord_iem_mode: enabled,
+            discord_iem_pad_db: padDb,
+            discord_iem_boost_strips: boostStrips,
+          }
+        : curr
+    );
+    try {
+      const saved = await invoke<RouterState>("update_discord_iem_mode", {
+        enabled,
+        padDb,
+        boostStrips,
+        persist,
+      });
+      if (mutationSeqRef.current === seq) {
+        applyRouterState(saved);
+      }
+    } catch (e) {
+      setIemError(String(e));
+      refreshRouter().catch(() => {});
+    } finally {
+      setIemBusy(false);
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
+    }
+  };
+
+  const scheduleDiscordIemPadDb = (nextPadDb: number) => {
+    if (!state) return;
+    const enabled = Boolean(state.discord_iem_mode);
+    const boostStrips = state.discord_iem_boost_strips ?? ["browser"];
+    lastLocalEditMsRef.current = Date.now();
+    setIemError(null);
+    setState((curr) =>
+      curr ? { ...curr, discord_iem_pad_db: nextPadDb } : curr
+    );
+    pendingIemRef.current = { enabled, padDb: nextPadDb, boostStrips };
+    if (iemPadTimerRef.current !== null) {
+      clearTimeout(iemPadTimerRef.current);
+    }
+    iemPadTimerRef.current = window.setTimeout(() => {
+      iemPadTimerRef.current = null;
+      const latest = pendingIemRef.current;
+      if (!latest) return;
+      pendingIemRef.current = null;
+      commitDiscordIemMode(latest.enabled, latest.padDb, latest.boostStrips, true).catch(
+        () => {}
+      );
+    }, 90);
+  };
+
   const handleSelectStreamCable = async (devName: string) => {
     try {
       const saved = await invoke<RouterState>("set_router_stream_cable", {
         deviceName: devName,
         customLabel: customLabelInput.trim() || "Stream Mix",
       });
-      setState(saved);
+      applyRouterState(saved);
     } catch (e) {
       setRenameFeedback({ ok: false, msg: String(e) });
     }
@@ -575,7 +697,7 @@ export default function RouterPanel() {
       const saved = await invoke<RouterState>("install_bundled_stream_driver", {
         customName: customLabelInput.trim() || "Stream Audio",
       });
-      setState(saved);
+      applyRouterState(saved);
       setRenameFeedback({
         ok: true,
         msg: `Pre-installed and named '${customLabelInput.trim() || "Stream Audio"} (Streamer Kit)'! Select it under Audio Input Device in Meld Studio.`,
@@ -721,6 +843,18 @@ export default function RouterPanel() {
   const streamActive = cableLive || browserLive;
   const routedCount = uniqueAvailableApps.filter((a) => a.assigned_strip).length;
 
+  const discordIemActive = Boolean(state.discord_iem_mode);
+  const discordIemPadDb = state.discord_iem_pad_db ?? 18;
+  const discordBoostStrips = state.discord_iem_boost_strips ?? ["browser"];
+  const iemEp = state.iem_endpoint;
+  const showIemPanel = iemDrawerOpen || discordIemActive;
+  const unassignedBrowsers = uniqueAvailableApps.filter(
+    (a) => BROWSER_APP_KEYS.has(a.app_key) && a.assigned_strip !== "browser"
+  );
+  const browserStripHasApps = uniqueAvailableApps.some(
+    (a) => a.assigned_strip === "browser"
+  );
+
   const hasPreinstalledStreamCable = state.cable_options.some(
     (o) => o.is_recommended_cable && !o.is_mic_cable && !o.is_headset
   );
@@ -804,7 +938,25 @@ export default function RouterPanel() {
         </div>
 
         {/* Clean Action Controls */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setIemDrawerOpen((v) => !v)}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
+              discordIemActive
+                ? "bg-emerald-500/20 border-emerald-400/60 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.2)]"
+                : showIemPanel
+                ? "bg-indigo-500/20 border-indigo-400/50 text-indigo-200"
+                : "bg-[#1a1f2c] hover:bg-[#22293a] border-white/10 text-zinc-300"
+            }`}
+            title="Attenuate boosted motherboard IEM output in dB while keeping Browser at 100% for loud Discord Screen Share"
+          >
+            <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
+            {discordIemActive
+              ? `IEM Pad -${discordIemPadDb.toFixed(0)} dB`
+              : "Discord IEM Pad"}
+          </button>
+
           <button
             type="button"
             onClick={() =>
@@ -853,6 +1005,275 @@ export default function RouterPanel() {
           </button>
         </div>
       </div>
+
+      {/* DISCORD STREAM / IEM HARDWARE PAD CONSOLE STRIP */}
+      {showIemPanel && (
+        <div
+          className={`rounded-xl border px-4 py-3.5 space-y-3 text-xs shadow-xl transition ${
+            discordIemActive
+              ? "bg-[#11191f] border-emerald-500/40"
+              : "bg-[#131720] border-white/[0.09]"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <div className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center text-emerald-300">
+                <Volume2 className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-bold text-white tracking-tight">
+                    Discord Stream · IEM Headphone Pad
+                  </span>
+                  {iemEp?.hardware_volume_supported ? (
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-300">
+                      Hardware DAC Pad (Pre-Loopback)
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-[10px] font-semibold text-amber-300">
+                      Share App Window in Discord
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  Lowers your boosted{" "}
+                  <span className="text-zinc-200 font-medium">
+                    {iemEp?.device_name || state.monitor_device_name}
+                  </span>{" "}
+                  DAC directly in dB while keeping Discord-shared apps at 100% full loudness.
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowIemExplain((v) => !v)}
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[11px] font-medium text-zinc-300 transition"
+                title="Explain what Discord IEM Pad does"
+              >
+                <HelpCircle className="w-3.5 h-3.5 text-emerald-300" />
+                <span>How it works</span>
+                {showIemExplain ? (
+                  <ChevronDown className="w-3 h-3 text-zinc-400" />
+                ) : (
+                  <ChevronRight className="w-3 h-3 text-zinc-400" />
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={iemBusy}
+                onClick={() =>
+                  commitDiscordIemMode(
+                    !discordIemActive,
+                    discordIemPadDb,
+                    discordBoostStrips,
+                    true
+                  )
+                }
+                className={`px-3.5 py-1.5 rounded-lg font-bold transition disabled:opacity-50 ${
+                  discordIemActive
+                    ? "bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-[0_0_14px_rgba(16,185,129,0.3)]"
+                    : "bg-[#5b6ef5] hover:bg-[#4b5ee6] text-white"
+                }`}
+              >
+                {iemBusy
+                  ? "Applying..."
+                  : discordIemActive
+                  ? "IEM Pad: ON (Restore Normal)"
+                  : "Enable Discord IEM Pad"}
+              </button>
+              {!discordIemActive && (
+                <button
+                  type="button"
+                  onClick={() => setIemDrawerOpen(false)}
+                  className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5"
+                  title="Close panel"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {showIemExplain && (
+            <div className="rounded-lg bg-[#0c0f16] border border-white/[0.07] p-3 space-y-2.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11px] leading-relaxed">
+                <div className="rounded-md bg-rose-500/[0.06] border border-rose-500/20 px-2.5 py-2">
+                  <div className="font-bold text-rose-300 mb-0.5">The Problem</div>
+                  <p className="text-zinc-300">
+                    Sensitive IEMs or loud motherboard audio force you to turn your browser/app
+                    volume way down. Discord grabs audio{" "}
+                    <strong className="text-white">from that app volume</strong>, so your friends
+                    hear a whisper-quiet stream—and turning it up hurts your ears.
+                  </p>
+                </div>
+
+                <div className="rounded-md bg-emerald-500/[0.06] border border-emerald-500/20 px-2.5 py-2">
+                  <div className="font-bold text-emerald-300 mb-0.5">How This Fixes It</div>
+                  <p className="text-zinc-300">
+                    Locks your shared app (like Browser) at{" "}
+                    <strong className="text-white">100%</strong> so Discord captures loud, clear
+                    sound—then lowers your{" "}
+                    <strong className="text-white">headphone output afterward</strong> so it stays
+                    comfortable in your ears (and boosts Voice Chat back up so friends stay clear).
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium text-zinc-300 pt-0.5">
+                <span className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-400/30 text-indigo-200">
+                  1. Shared App locked at 100%
+                </span>
+                <ArrowRight className="w-3 h-3 text-zinc-500 flex-shrink-0" />
+                <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/30 text-emerald-200">
+                  2. Discord captures full loudness
+                </span>
+                <ArrowRight className="w-3 h-3 text-zinc-500 flex-shrink-0" />
+                <span className="px-2 py-0.5 rounded bg-white/[0.06] border border-white/10 text-zinc-200">
+                  3. Headphone output lowered (-{discordIemPadDb.toFixed(0)} dB) for your ears
+                </span>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-1 border-t border-white/[0.06]">
+            {/* Attenuation Slider & Presets */}
+            <div className="md:col-span-7 bg-[#0c0f16] border border-white/[0.07] rounded-lg p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-zinc-300">
+                  IEM Ear Attenuation
+                </span>
+                <div className="flex items-center gap-2 font-mono text-[11px]">
+                  <span className="text-emerald-300 font-bold">
+                    -{discordIemPadDb.toFixed(1)} dB
+                  </span>
+                  {iemEp && (
+                    <span className="text-zinc-500">
+                      {discordIemActive && iemEp.saved_normal_db != null
+                        ? `Normal ${iemEp.saved_normal_db.toFixed(1)} dB → Now ${iemEp.current_db.toFixed(1)} dB (${iemEp.current_scalar_pct}%)`
+                        : `DAC Now: ${iemEp.current_db.toFixed(1)} dB (${iemEp.current_scalar_pct}%)`}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <input
+                type="range"
+                min={0}
+                max={40}
+                step={0.5}
+                value={discordIemPadDb}
+                onChange={(e) => scheduleDiscordIemPadDb(parseFloat(e.target.value))}
+                className="w-full accent-emerald-400 cursor-pointer"
+              />
+
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  {IEM_PAD_PRESETS.map((db) => {
+                    const selected = Math.abs(discordIemPadDb - db) < 0.25;
+                    return (
+                      <button
+                        key={db}
+                        type="button"
+                        onClick={() =>
+                          commitDiscordIemMode(
+                            discordIemActive,
+                            db,
+                            discordBoostStrips,
+                            true
+                          )
+                        }
+                        className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold border transition ${
+                          selected
+                            ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-200"
+                            : "bg-white/[0.04] border-white/10 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        -{db} dB
+                      </button>
+                    );
+                  })}
+                </div>
+                <span className="text-[10px] text-zinc-500">
+                  Auto-restores normal Windows volume on OFF or app exit
+                </span>
+              </div>
+            </div>
+
+            {/* Discord 100% Protected Strips */}
+            <div className="md:col-span-5 bg-[#0c0f16] border border-white/[0.07] rounded-lg p-3 space-y-2 flex flex-col justify-between">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-zinc-300 flex items-center gap-1.5">
+                    <Lock className="w-3 h-3 text-indigo-400" />
+                    Lock at 100% for Discord Stream
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {DISCORD_LOCKABLE_STRIPS.map((item) => {
+                    const active = discordBoostStrips.includes(item.id);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          const next = active
+                            ? discordBoostStrips.filter((id) => id !== item.id)
+                            : [...discordBoostStrips, item.id];
+                          commitDiscordIemMode(
+                            discordIemActive,
+                            discordIemPadDb,
+                            next,
+                            true
+                          );
+                        }}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border transition ${
+                          active
+                            ? "bg-indigo-500/25 border-indigo-400/60 text-indigo-200"
+                            : "bg-white/[0.04] border-white/10 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {discordBoostStrips.includes("browser") &&
+                  !browserStripHasApps &&
+                  unassignedBrowsers.length > 0 && (
+                    <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                      {unassignedBrowsers.slice(0, 2).map((br) => (
+                        <button
+                          key={br.app_key}
+                          type="button"
+                          onClick={() => assignApp(br.app_key, "browser")}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-[10px] font-semibold text-emerald-200"
+                        >
+                          <Plus className="w-3 h-3" />
+                          Route {br.display_name} to Browser
+                        </button>
+                      ))}
+                    </div>
+                  )}
+              </div>
+
+              <div className="text-[10px] text-zinc-400 leading-snug">
+                Keep YouTube / browser player at{" "}
+                <strong className="text-zinc-200">100%</strong> and lower volume with the IEM Pad
+                above — Voice Chat auto-rebalances so friends stay clear.
+              </div>
+            </div>
+          </div>
+
+          {iemError && (
+            <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-200">
+              {iemError}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* STREAM CABLE SETUP & CUSTOM RENAMER DRAWER */}
       {connectOpen && (
@@ -1297,6 +1718,15 @@ export default function RouterPanel() {
               </div>
 
               {/* Precision Dual Faders + Center Segmented LED Meter */}
+              {discordIemActive && discordBoostStrips.includes(strip.id) && (
+                <div
+                  className="flex items-center justify-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-semibold text-emerald-200"
+                  title="Windows session locked at 100% for loud Discord Screen Share; use IEM Pad above to lower ear volume"
+                >
+                  <Lock className="w-2.5 h-2.5 text-emerald-300" />
+                  Discord 100% · Controlled by IEM Pad
+                </div>
+              )}
               <div className="flex items-center justify-center gap-2 py-1">
                 <StudioPrecisionFader
                   label="You"

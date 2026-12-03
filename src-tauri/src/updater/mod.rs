@@ -244,6 +244,60 @@ pub fn parse_sha256_digest(raw: Option<&str>) -> Option<String> {
     }
 }
 
+fn is_valid_release_tag(tag: &str) -> bool {
+    let t = tag.trim();
+    !t.is_empty()
+        && t.len() <= 80
+        && !t.contains("..")
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn resolve_effective_expected_sha256(
+    provided: Option<String>,
+    published: Option<String>,
+) -> Result<Option<String>, String> {
+    match (provided, published) {
+        (Some(p), Some(g)) if p != g => Err(
+            "Refused update: installer SHA-256 digest does not match official GitHub Release metadata."
+                .into(),
+        ),
+        (Some(p), _) => Ok(Some(p)),
+        (None, Some(g)) => Ok(Some(g)),
+        (None, None) => Ok(None),
+    }
+}
+
+async fn fetch_published_asset_sha256(
+    client: &reqwest::Client,
+    tag_name: &str,
+    asset_name: &str,
+) -> Option<String> {
+    if !is_valid_release_tag(tag_name) {
+        return None;
+    }
+    let url = format!(
+        "https://api.github.com/repos/{}/releases/tags/{}",
+        repo_slug(),
+        tag_name.trim()
+    );
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let rel: GitHubRelease = resp.json().await.ok()?;
+    rel.assets
+        .into_iter()
+        .find(|a| a.name == asset_name)
+        .and_then(|a| parse_sha256_digest(a.digest.as_deref()))
+}
+
 
 
 fn resolve_update_staging_dir() -> PathBuf {
@@ -421,6 +475,11 @@ pub async fn download_and_launch_installer(
         .build()
         .map_err(|e| format!("Failed to create download client: {e}"))?;
 
+    // Cross-check official GitHub Release metadata so callers cannot silently omit or spoof a published SHA-256 digest.
+    let published_sha = fetch_published_asset_sha256(&client, tag_name, asset_name).await;
+    let effective_expected_sha =
+        resolve_effective_expected_sha256(normalized_expected_sha, published_sha)?;
+
     let mut resp = client
         .get(asset_url)
         .send()
@@ -517,7 +576,7 @@ pub async fn download_and_launch_installer(
         }
 
         let computed_sha256 = hasher.finalize_hex();
-        if let Some(expected) = normalized_expected_sha {
+        if let Some(expected) = effective_expected_sha {
             if computed_sha256 != expected {
                 let _ = std::fs::remove_file(&part_path);
                 return Err(format!(
@@ -704,5 +763,25 @@ mod tests {
         );
         assert_eq!(parse_sha256_digest(Some("sha256:short")), None);
         assert_eq!(parse_sha256_digest(None), None);
+    }
+
+    #[test]
+    fn enforces_published_digest_and_rejects_invalid_release_tags() {
+        let good = "69ae6f2179d731c78f0094fea0123456789abcdef0123456789abcdef0123456".to_string();
+        let other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        assert_eq!(
+            resolve_effective_expected_sha256(None, Some(good.clone())),
+            Ok(Some(good.clone()))
+        );
+        assert_eq!(
+            resolve_effective_expected_sha256(Some(good.clone()), Some(good.clone())),
+            Ok(Some(good.clone()))
+        );
+        assert!(resolve_effective_expected_sha256(Some(other), Some(good)).is_err());
+
+        assert!(is_valid_release_tag("v0.1.0-build.42"));
+        assert!(!is_valid_release_tag("../evil"));
+        assert!(!is_valid_release_tag("v1.0/../../foo"));
+        assert!(!is_valid_release_tag(""));
     }
 }

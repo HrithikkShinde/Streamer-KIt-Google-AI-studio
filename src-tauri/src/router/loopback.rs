@@ -304,7 +304,17 @@ fn run_process_loopback_thread(
                                 (num_frames as usize) * 2,
                             );
                             for pair in slice.chunks_exact(2) {
-                                q.push_back((pair[0], pair[1]));
+                                let l = if pair[0].is_finite() {
+                                    pair[0].clamp(-4.0, 4.0)
+                                } else {
+                                    0.0
+                                };
+                                let r = if pair[1].is_finite() {
+                                    pair[1].clamp(-4.0, 4.0)
+                                } else {
+                                    0.0
+                                };
+                                q.push_back((l, r));
                             }
                         }
                         // Cap ring at ~50 ms (2400 frames) so lag never accumulates while leaving

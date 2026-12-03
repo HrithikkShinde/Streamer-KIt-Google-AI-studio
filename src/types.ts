@@ -150,6 +150,16 @@ export interface OutputCableOption {
   is_headset: boolean;
 }
 
+export interface IemEndpointInfo {
+  device_name: string;
+  hardware_volume_supported: boolean;
+  min_db: number;
+  max_db: number;
+  current_db: number;
+  current_scalar_pct: number;
+  saved_normal_db?: number | null;
+}
+
 export interface RouterState {
   strips: StripConfig[];
   available_apps: AvailableAppInfo[];
@@ -165,6 +175,10 @@ export interface RouterState {
   custom_cable_label: string;
   cable_options: OutputCableOption[];
   stream_cable_active: boolean;
+  discord_iem_mode?: boolean;
+  discord_iem_pad_db?: number;
+  discord_iem_boost_strips?: string[];
+  iem_endpoint?: IemEndpointInfo;
 }
 
 export interface RouterMeterSnapshot {

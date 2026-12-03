@@ -35,7 +35,7 @@ function makeChatCfg(overrides: Partial<ChatConfig> = {}): ChatConfig {
     yt_vertical_url: "",
     kick_channel: "",
     kick_chatroom_id: "",
-    streamer_name: "Hrithik",
+    streamer_name: "AlexStream",
     hide_from_capture: true,
     auto_fade_secs: 10,
     mouse_dodge_enabled: true,
@@ -88,6 +88,11 @@ describe("Twitch IRC & moderation utilities", () => {
     expect(parsed?.badges).toEqual(["broadcaster", "subscriber"]);
     expect(parsed?.id).toBe("abc-123");
     expect(parseTwitchIrcLine("PING :tmi.twitch.tv")).toBeNull();
+
+    const injected =
+      "@badge-info=;badges=;color=red;background:url(https://evil.example);display-name=Mallory;id=bad-1 :m!m@m.tmi.twitch.tv PRIVMSG #demo :hello";
+    const parsedInjected = parseTwitchIrcLine(injected);
+    expect(parsedInjected?.color).toBe("#9146FF");
   });
 
   it("enforces bot, command, link, caps, blocked word, and blocked user filters", () => {
@@ -109,11 +114,11 @@ describe("Twitch IRC & moderation utilities", () => {
 
 describe("chatAudio mention & color helpers", () => {
   it("detects direct mentions and superchats accurately", () => {
-    expect(isDirectMentionOrSuperChat(makeMsg({ text: "hey @Hrithik nice shot" }), "Hrithik")).toBe(true);
-    expect(isDirectMentionOrSuperChat(makeMsg({ text: "hey @hrithik_fan" }), "Hrithik")).toBe(false);
-    expect(isDirectMentionOrSuperChat(makeMsg({ badges: ["superchat"] }), "Hrithik")).toBe(true);
-    expect(isMessageMentionOrPriority(makeMsg({ badges: ["moderator"] }), "Hrithik")).toBe(true);
-    expect(isMessageMentionOrPriority(makeMsg({ badges: ["subscriber"] }), "Hrithik")).toBe(false);
+    expect(isDirectMentionOrSuperChat(makeMsg({ text: "hey @AlexStream nice shot" }), "AlexStream")).toBe(true);
+    expect(isDirectMentionOrSuperChat(makeMsg({ text: "hey @alexstream_fan" }), "AlexStream")).toBe(false);
+    expect(isDirectMentionOrSuperChat(makeMsg({ badges: ["superchat"] }), "AlexStream")).toBe(true);
+    expect(isMessageMentionOrPriority(makeMsg({ badges: ["moderator"] }), "AlexStream")).toBe(true);
+    expect(isMessageMentionOrPriority(makeMsg({ badges: ["subscriber"] }), "AlexStream")).toBe(false);
   });
 
   it("brightens dark author colors and falls back on invalid hex", () => {
@@ -152,6 +157,31 @@ describe("WebSandboxRuntime IPC hardening", () => {
       persist: false,
     });
     expect(updatedMaster.monitor_master_volume).toBeCloseTo(0.85, 4);
+
+    // Discord IEM Headphone Pad mode works cleanly in Web Sandbox with dB clamping and strip filtering
+    const iemOn = await rt.invoke<RouterState>("update_discord_iem_mode", {
+      enabled: true,
+      padDb: 60, // should clamp to 45 dB
+      boostStrips: ["Browser", "invalid_strip", "game", "browser"],
+      persist: false,
+    });
+    expect(iemOn.discord_iem_mode).toBe(true);
+    expect(iemOn.discord_iem_pad_db).toBe(45);
+    expect(iemOn.discord_iem_boost_strips).toEqual(["browser", "game"]);
+    expect(iemOn.iem_endpoint?.saved_normal_db).toBe(-6);
+    expect(iemOn.iem_endpoint?.current_db).toBe(-51);
+
+    const iemOff = await rt.invoke<RouterState>("update_discord_iem_mode", {
+      enabled: false,
+      padDb: Number.NaN,
+      boostStrips: [],
+      persist: false,
+    });
+    expect(iemOff.discord_iem_mode).toBe(false);
+    expect(iemOff.discord_iem_pad_db).toBe(18);
+    expect(iemOff.discord_iem_boost_strips).toEqual(["browser"]);
+    expect(iemOff.iem_endpoint?.saved_normal_db).toBeNull();
+    expect(iemOff.iem_endpoint?.current_db).toBe(-6);
   });
 
   it("parses valid GitHub asset SHA-256 digests and ignores malformed ones", async () => {

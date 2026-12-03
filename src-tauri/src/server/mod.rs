@@ -358,7 +358,9 @@ async function connectWs() {{
       }}
       return;
     }}
-    const i16 = new Int16Array(ev.data);
+    if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 4) return;
+    const usableBytes = ev.data.byteLength & ~3;
+    const i16 = new Int16Array(ev.data, 0, usableBytes >> 1);
     const frames = i16.length >> 1;
     const fL = new Float32Array(frames);
     const fR = new Float32Array(frames);
@@ -385,6 +387,7 @@ window.addEventListener('beforeunload', () => {{
   clearInterval(resumeTimer);
   if (reconnectTimer !== null) clearTimeout(reconnectTimer);
   if (activeWs) {{ try {{ activeWs.close(); }} catch (_e) {{}} }}
+  if (ctx) {{ ctx.close().catch(() => {{}}); ctx = null; }}
 }});
 connectWs();
 </script>

@@ -46,12 +46,11 @@ import {
 
 type Tab = "mic" | "router" | "chat" | "music" | "settings";
 
-const TABS: { id: Tab; label: string; sub: string; icon: typeof Mic }[] = [
+const TABS: { id: Exclude<Tab, "settings">; label: string; sub: string; icon: typeof Mic }[] = [
   { id: "mic", label: "AI Mic Filter", sub: "Sonar Presets & Gate", icon: Mic },
   { id: "router", label: "Audio Router", sub: "Wave Link Dual-Mix", icon: SlidersHorizontal },
   { id: "chat", label: "Stream Chat", sub: "Ghost HUD & Whisper TTS", icon: MessageSquare },
   { id: "music", label: "Now Playing", sub: "Spotify & YT Music", icon: Music },
-  { id: "settings", label: "App Settings", sub: "Tray, 80% Mic & Latency", icon: Settings },
 ];
 
 export default function App() {
@@ -278,17 +277,7 @@ export default function App() {
               >
                 <Icon className={`w-4 h-4 ${active ? "text-indigo-400" : ""}`} />
                 <div className="flex-1 min-w-0">
-                  <div className="text-xs font-bold flex items-center justify-between gap-2">
-                    <span>{t.label}</span>
-                    {t.id === "settings" && updateAvailableTag && (
-                      <span
-                        className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-[9px] font-bold text-emerald-300"
-                        title={`Update available: ${updateAvailableTag}`}
-                      >
-                        Update
-                      </span>
-                    )}
-                  </div>
+                  <div className="text-xs font-bold">{t.label}</div>
                   <div className="text-[10px] text-zinc-500">{t.sub}</div>
                 </div>
               </button>
@@ -296,7 +285,7 @@ export default function App() {
           })}
         </nav>
 
-        <div className="mt-auto pt-3 border-t border-white/10 space-y-2.5">
+        <div className="mt-auto pt-3 border-t border-white/10 space-y-2">
           <button
             onClick={() =>
               invoke("hide_main_to_tray").catch((e) =>
@@ -310,7 +299,44 @@ export default function App() {
             <Minimize2 className="w-3.5 h-3.5 text-indigo-400" />
             Hide to System Tray
           </button>
-          <div className="px-2 text-[11px] text-zinc-500">
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("settings")}
+            className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-left transition ${
+              activeTab === "settings"
+                ? "bg-indigo-600/20 border border-indigo-500/40 text-white"
+                : updateAvailableTag
+                ? "bg-emerald-500/10 border border-emerald-400/35 text-emerald-100 hover:bg-emerald-500/15"
+                : "border border-transparent text-zinc-400 hover:bg-surface-700/60 hover:text-zinc-200"
+            }`}
+            title={
+              updateAvailableTag
+                ? `App Settings — Update available (${updateAvailableTag})`
+                : "App Settings (Tray, 80% Mic, Latency & Updates)"
+            }
+          >
+            <Settings
+              className={`w-4 h-4 flex-shrink-0 ${
+                activeTab === "settings"
+                  ? "text-indigo-400"
+                  : updateAvailableTag
+                  ? "text-emerald-400"
+                  : ""
+              }`}
+            />
+            <span className="flex-1 text-xs font-bold truncate">App Settings</span>
+            {updateAvailableTag && (
+              <span
+                className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-[9px] font-bold text-emerald-300 shrink-0"
+                title={`Update available: ${updateAvailableTag}`}
+              >
+                Update
+              </span>
+            )}
+          </button>
+
+          <div className="px-2 pt-0.5 text-[11px] text-zinc-500">
             OBS Server: <span className="font-mono text-zinc-300">127.0.0.1:17890</span>
           </div>
         </div>
@@ -537,7 +563,9 @@ export default function App() {
         {activeTab === "router" && <RouterPanel />}
         {activeTab === "chat" && <ChatPanel />}
         {activeTab === "music" && <MusicPanel />}
-        {activeTab === "settings" && <SettingsPanel />}
+        {activeTab === "settings" && (
+          <SettingsPanel onUpdateAvailable={setUpdateAvailableTag} />
+        )}
       </main>
 
       {/* Embedded Live Ghost HUD Preview in Web Sandbox Mode */}

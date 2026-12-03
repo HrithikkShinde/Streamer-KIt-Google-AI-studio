@@ -2,7 +2,7 @@
 name = "streamer-kit"
 version = "0.1.0"
 description = "All-in-one Streamer Kit: AI Mic Filter, Dual-Bus Audio Router, Multi-Platform Transparent Chat, and Now-Playing Overlay"
-authors = ["Hrithik"]
+authors = ["Streamer Kit Contributors"]
 edition = "2021"
 
 [lib]

@@ -272,7 +272,7 @@ export default function ChatOverlayWindow({ embedded = false }: { embedded?: boo
                 } ${highlighted ? "rounded bg-amber-500/25 pl-2 border-l-2 border-amber-400" : ""}`}
               >
                 <PlatformMiniDot platform={m.platform} />
-                {m.badges.includes("SUPERCHAT") && (
+                {m.badges.some((b) => b.toLowerCase() === "superchat") && (
                   <span
                     className="inline-block text-[9px] font-extrabold px-1 py-0.5 rounded mr-1 align-middle bg-amber-400 text-zinc-950"
                     style={{ textShadow: "none" }}
@@ -304,7 +304,7 @@ export default function ChatOverlayWindow({ embedded = false }: { embedded?: boo
               } ${isDying ? "opacity-15" : "opacity-100"}`}
             >
               <PlatformMiniDot platform={m.platform} />
-              {m.badges.includes("SUPERCHAT") && (
+              {m.badges.some((b) => b.toLowerCase() === "superchat") && (
                 <span className="inline-block text-[9px] font-extrabold px-1 py-0.5 rounded mr-1 align-middle bg-amber-400 text-zinc-950">
                   SUPER
                 </span>

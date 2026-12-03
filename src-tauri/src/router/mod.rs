@@ -45,6 +45,39 @@ fn default_stream_label() -> String {
     "Stream Audio".into()
 }
 
+fn default_iem_pad_db() -> f32 {
+    18.0
+}
+
+fn default_discord_boost_strips() -> Vec<String> {
+    vec!["browser".into()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IemEndpointInfo {
+    pub device_name: String,
+    pub hardware_volume_supported: bool,
+    pub min_db: f32,
+    pub max_db: f32,
+    pub current_db: f32,
+    pub current_scalar_pct: u32,
+    pub saved_normal_db: Option<f32>,
+}
+
+impl Default for IemEndpointInfo {
+    fn default() -> Self {
+        Self {
+            device_name: "Default Headphones / Speakers".into(),
+            hardware_volume_supported: false,
+            min_db: -65.25,
+            max_db: 0.0,
+            current_db: 0.0,
+            current_scalar_pct: 100,
+            saved_normal_db: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterPersistedConfig {
     #[serde(default)]
@@ -61,6 +94,14 @@ pub struct RouterPersistedConfig {
     pub stream_output_device: String, // e.g. "Stream Mix (VB-Audio Hi-Fi Cable)"
     #[serde(default = "default_stream_label")]
     pub custom_cable_label: String,
+    #[serde(default)]
+    pub discord_iem_mode: bool,
+    #[serde(default = "default_iem_pad_db")]
+    pub discord_iem_pad_db: f32,
+    #[serde(default = "default_discord_boost_strips")]
+    pub discord_iem_boost_strips: Vec<String>,
+    #[serde(default)]
+    pub discord_iem_saved_normal_db: Option<f32>,
 }
 
 impl Default for RouterPersistedConfig {
@@ -77,6 +118,10 @@ impl Default for RouterPersistedConfig {
             obs_ws_port: 4455,
             stream_output_device: String::new(),
             custom_cable_label: "Stream Audio".into(),
+            discord_iem_mode: false,
+            discord_iem_pad_db: default_iem_pad_db(),
+            discord_iem_boost_strips: default_discord_boost_strips(),
+            discord_iem_saved_normal_db: None,
         }
     }
 }
@@ -142,6 +187,10 @@ pub struct RouterState {
     pub custom_cable_label: String,
     pub cable_options: Vec<OutputCableOption>,
     pub stream_cable_active: bool,
+    pub discord_iem_mode: bool,
+    pub discord_iem_pad_db: f32,
+    pub discord_iem_boost_strips: Vec<String>,
+    pub iem_endpoint: IemEndpointInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +234,8 @@ pub struct AudioRouter {
     active_taps_count: AtomicU32,
     cached_monitor_device: Mutex<String>,
     cached_cable_options: Mutex<Vec<OutputCableOption>>,
+    cached_iem_endpoint: Mutex<IemEndpointInfo>,
+    iem_lock: Mutex<()>,
 }
 
 impl AudioRouter {
@@ -194,13 +245,26 @@ impl AudioRouter {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        // Migrate cleanly to 4-strip manual-selection v2 schema
-        if !loaded.manual_v2 || loaded.strips.len() != 4 {
+        // Migrate cleanly to 4-strip manual-selection v2 schema and enforce exact STRIP_IDS order
+        if !loaded.manual_v2 {
             loaded = RouterPersistedConfig::default();
         }
+        loaded.strips = canonicalize_strips(loaded.strips);
+        loaded.monitor_master_volume =
+            sanitize_volume(loaded.monitor_master_volume, 0.0, 1.0, 1.0);
+        loaded.stream_master_volume =
+            sanitize_volume(loaded.stream_master_volume, 0.0, 1.25, 1.0);
         loaded
             .app_assignments
             .retain(|_, strip_id| STRIP_IDS.contains(&strip_id.as_str()));
+        loaded.discord_iem_pad_db =
+            sanitize_volume(loaded.discord_iem_pad_db, 0.0, 45.0, default_iem_pad_db());
+        loaded.discord_iem_boost_strips = sanitize_boost_strips(loaded.discord_iem_boost_strips);
+        if let Some(saved_db) = loaded.discord_iem_saved_normal_db {
+            if !saved_db.is_finite() {
+                loaded.discord_iem_saved_normal_db = None;
+            }
+        }
 
         // Never open AudioRouter on the exact same virtual cable already assigned to AI Mic!
         let mic_out_init = mic.get_profile().selected_output;
@@ -215,6 +279,10 @@ impl AudioRouter {
         let (live_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(32);
         let (vod_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(32);
         let (music_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(32);
+
+        let resume_iem_mode = loaded.discord_iem_mode;
+        let resume_pad_db = loaded.discord_iem_pad_db;
+        let resume_boost_strips = loaded.discord_iem_boost_strips.clone();
 
         let neg90 = (-90.0_f32).to_bits();
         let router = Arc::new(Self {
@@ -247,7 +315,15 @@ impl AudioRouter {
             active_taps_count: AtomicU32::new(0),
             cached_monitor_device: Mutex::new("Default Headphones / Speakers".into()),
             cached_cable_options: Mutex::new(Vec::new()),
+            cached_iem_endpoint: Mutex::new(IemEndpointInfo::default()),
+            iem_lock: Mutex::new(()),
         });
+
+        // If Discord IEM Mode was left enabled from a prior session, cleanly re-apply the
+        // hardware pad BEFORE the mixer sync loop lifts protected strips to 100%.
+        if resume_iem_mode {
+            let _ = router.update_discord_iem_mode(true, resume_pad_db, resume_boost_strips, true);
+        }
 
         Self::spawn_mixer_engine(Arc::clone(&router), mic);
         Self::spawn_preview_player(Arc::clone(&router));
@@ -397,11 +473,17 @@ impl AudioRouter {
             }
         }
 
+        let mut iem_endpoint = read_default_render_endpoint_info(&mon_dev);
+        iem_endpoint.saved_normal_db = cfg.discord_iem_saved_normal_db;
+
         if let Ok(mut md) = self.cached_monitor_device.lock() {
             *md = mon_dev.clone();
         }
         if let Ok(mut co) = self.cached_cable_options.lock() {
             *co = cable_options.clone();
+        }
+        if let Ok(mut ie) = self.cached_iem_endpoint.lock() {
+            *ie = iem_endpoint.clone();
         }
 
         RouterState {
@@ -419,6 +501,10 @@ impl AudioRouter {
             custom_cable_label: cfg.custom_cable_label,
             cable_options,
             stream_cable_active: self.cable_active.load(Ordering::Relaxed),
+            discord_iem_mode: cfg.discord_iem_mode,
+            discord_iem_pad_db: cfg.discord_iem_pad_db,
+            discord_iem_boost_strips: cfg.discord_iem_boost_strips,
+            iem_endpoint,
         }
     }
 
@@ -441,6 +527,12 @@ impl AudioRouter {
             .lock()
             .map(|c| c.clone())
             .unwrap_or_default();
+        let mut iem_endpoint = self
+            .cached_iem_endpoint
+            .lock()
+            .map(|e| e.clone())
+            .unwrap_or_default();
+        iem_endpoint.saved_normal_db = cfg.discord_iem_saved_normal_db;
 
         RouterState {
             strips: cfg.strips,
@@ -457,24 +549,38 @@ impl AudioRouter {
             custom_cable_label: cfg.custom_cable_label,
             cable_options,
             stream_cable_active: self.cable_active.load(Ordering::Relaxed),
+            discord_iem_mode: cfg.discord_iem_mode,
+            discord_iem_pad_db: cfg.discord_iem_pad_db,
+            discord_iem_boost_strips: cfg.discord_iem_boost_strips,
+            iem_endpoint,
         }
     }
 
     pub fn import_persisted_config(&self, mut next: RouterPersistedConfig) -> RouterState {
-        if !next.manual_v2 || next.strips.len() != 4 {
+        let _iem_guard = self.iem_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !next.manual_v2 {
             next.strips = default_strips();
             next.manual_v2 = true;
-        }
-        for s in &mut next.strips {
-            s.monitor_volume = sanitize_volume(s.monitor_volume, 0.0, 1.0, 1.0);
-            s.stream_volume = sanitize_volume(s.stream_volume, 0.0, 1.25, 1.0);
+        } else {
+            next.strips = canonicalize_strips(next.strips);
         }
         next.monitor_master_volume = sanitize_volume(next.monitor_master_volume, 0.0, 1.0, 1.0);
         next.stream_master_volume = sanitize_volume(next.stream_master_volume, 0.0, 1.25, 1.0);
         next.app_assignments
             .retain(|_, strip_id| STRIP_IDS.contains(&strip_id.as_str()));
+        next.discord_iem_pad_db =
+            sanitize_volume(next.discord_iem_pad_db, 0.0, 45.0, default_iem_pad_db());
+        next.discord_iem_boost_strips = sanitize_boost_strips(next.discord_iem_boost_strips);
+        // Never adopt a saved endpoint dB from another machine's backup
+        next.discord_iem_saved_normal_db = None;
 
-        let removed_keys: Vec<String> = {
+        let want_iem = next.discord_iem_mode;
+        let want_pad = next.discord_iem_pad_db;
+        let want_boost = next.discord_iem_boost_strips.clone();
+        // Temporarily keep discord_iem_mode = false during config swap so we transition safely below
+        next.discord_iem_mode = false;
+
+        let (removed_keys, prev_saved_db): (Vec<String>, Option<f32>) = {
             let mut g = self.config.lock().unwrap_or_else(|e| e.into_inner());
             let removed = g
                 .app_assignments
@@ -482,8 +588,13 @@ impl AudioRouter {
                 .filter(|k| !next.app_assignments.contains_key(*k))
                 .cloned()
                 .collect();
+            let prev_saved = if g.discord_iem_mode {
+                g.discord_iem_saved_normal_db
+            } else {
+                None
+            };
             *g = next;
-            removed
+            (removed, prev_saved)
         };
 
         if !removed_keys.is_empty() {
@@ -494,10 +605,136 @@ impl AudioRouter {
             apply_windows_session_volumes(&HashMap::new(), &restore_keys);
         }
 
+        // First apply normal session volumes before restoring any previously active IEM hardware pad
+        self.sync_windows_sessions_now();
+        if let Some(restore_db) = prev_saved_db {
+            let _ = set_default_render_endpoint_db(restore_db);
+        }
+        drop(_iem_guard);
+
+        if want_iem {
+            let _ = self.update_discord_iem_mode(true, want_pad, want_boost, true);
+        }
+
         self.cable_version.fetch_add(1, Ordering::SeqCst);
         self.save_config();
-        self.sync_windows_sessions_now();
         self.get_state_instant()
+    }
+
+    /// Toggles or adjusts **Discord Stream / IEM Hardware Pad Mode**.
+    ///
+    /// Why this solves the IEM + Discord Go Live volume problem:
+    /// - Windows WASAPI Process Loopback (used by Discord Go Live) captures AFTER `ISimpleAudioVolume`
+    ///   (per-app Volume Mixer / YOU fader) but BEFORE hardware `IAudioEndpointVolume` (motherboard DAC).
+    /// - When active, this mode attenuates the user's physical IEM endpoint in exact decibels (`pad_db`)
+    ///   while locking Discord-shared strips (default: Browser) to 100% (`1.0`) so friends hear full
+    ///   loudness while the user's IEMs stay comfortable.
+    /// - Strict ear-safety ordering: always lowers hardware DAC *before* raising app sessions when
+    ///   attenuating, and always lowers app sessions *before* raising hardware DAC when restoring.
+    pub fn update_discord_iem_mode(
+        &self,
+        enabled: bool,
+        pad_db: f32,
+        boost_strips: Vec<String>,
+        persist: bool,
+    ) -> Result<RouterState, String> {
+        let _iem_guard = self.iem_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let clean_pad = sanitize_volume(pad_db, 0.0, 45.0, default_iem_pad_db());
+        let clean_strips = sanitize_boost_strips(boost_strips);
+
+        let mon_dev = self
+            .cached_monitor_device
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "Default Headphones / Speakers".into());
+
+        let (was_enabled, old_pad, old_boost, existing_saved_db) = {
+            let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                cfg.discord_iem_mode,
+                cfg.discord_iem_pad_db,
+                cfg.discord_iem_boost_strips.clone(),
+                cfg.discord_iem_saved_normal_db,
+            )
+        };
+
+        if enabled {
+            let mut ep_info = read_default_render_endpoint_info(&mon_dev);
+            // Preserve previously captured baseline dB across adjustments or crash recovery so
+            // we NEVER double-attenuate the user's hardware endpoint.
+            let normal_db = existing_saved_db
+                .filter(|v| v.is_finite())
+                .unwrap_or(ep_info.current_db);
+            let target_db =
+                compute_iem_target_db(normal_db, clean_pad, ep_info.min_db, ep_info.max_db);
+            let getting_quieter = !was_enabled || clean_pad >= old_pad;
+
+            if getting_quieter {
+                // SAFE ORDER: lower hardware DAC first, THEN lift protected app sessions to 100%!
+                set_default_render_endpoint_db(target_db)?;
+                {
+                    let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+                    cfg.discord_iem_mode = true;
+                    cfg.discord_iem_pad_db = clean_pad;
+                    cfg.discord_iem_boost_strips = clean_strips;
+                    cfg.discord_iem_saved_normal_db = Some(normal_db);
+                }
+                self.apply_cached_session_volumes_fast();
+            } else {
+                // SAFE ORDER: lower rebalanced app sessions first, THEN raise hardware DAC!
+                // Roll back config + session volumes if the hardware endpoint rejects the change.
+                {
+                    let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+                    cfg.discord_iem_mode = true;
+                    cfg.discord_iem_pad_db = clean_pad;
+                    cfg.discord_iem_boost_strips = clean_strips;
+                    cfg.discord_iem_saved_normal_db = Some(normal_db);
+                }
+                self.apply_cached_session_volumes_fast();
+                if let Err(err) = set_default_render_endpoint_db(target_db) {
+                    {
+                        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+                        cfg.discord_iem_mode = was_enabled;
+                        cfg.discord_iem_pad_db = old_pad;
+                        cfg.discord_iem_boost_strips = old_boost;
+                        cfg.discord_iem_saved_normal_db = existing_saved_db;
+                    }
+                    self.apply_cached_session_volumes_fast();
+                    return Err(err);
+                }
+            }
+
+            ep_info = read_default_render_endpoint_info(&mon_dev);
+            ep_info.saved_normal_db = Some(normal_db);
+            if let Ok(mut cached) = self.cached_iem_endpoint.lock() {
+                *cached = ep_info;
+            }
+        } else {
+            let restore_db = {
+                let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.discord_iem_mode = false;
+                cfg.discord_iem_pad_db = clean_pad;
+                cfg.discord_iem_boost_strips = clean_strips;
+                cfg.discord_iem_saved_normal_db.take()
+            };
+            // SAFE ORDER: drop app sessions back to normal YOU faders FIRST, THEN restore hardware DAC!
+            self.apply_cached_session_volumes_fast();
+            if was_enabled {
+                if let Some(norm_db) = restore_db.filter(|v| v.is_finite()) {
+                    let _ = set_default_render_endpoint_db(norm_db);
+                }
+            }
+            let mut ep_info = read_default_render_endpoint_info(&mon_dev);
+            ep_info.saved_normal_db = None;
+            if let Ok(mut cached) = self.cached_iem_endpoint.lock() {
+                *cached = ep_info;
+            }
+        }
+
+        if persist {
+            self.save_config();
+        }
+        Ok(self.get_state_fast())
     }
 
     /// Lightweight state snapshot reusing cached audio device enumeration so continuous fader drags
@@ -685,8 +922,17 @@ impl AudioRouter {
     }
 
     pub fn restore_all_sessions_on_exit(&self) {
+        let _iem_guard = self.iem_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.preview_mode.store(false, Ordering::SeqCst);
-        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (cfg, restore_endpoint_db) = {
+            let mut g = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            let saved_db = if g.discord_iem_mode {
+                g.discord_iem_saved_normal_db.take()
+            } else {
+                None
+            };
+            (g.clone(), saved_db)
+        };
         let discovered = discover_windows_apps();
         let mut restore_targets = HashMap::new();
         let mut restore_keys = HashMap::new();
@@ -707,8 +953,15 @@ impl AudioRouter {
                 restore_targets.insert(pid, target);
             }
         }
+        // SAFE ORDER: lower per-app sessions back to normal YOU faders FIRST,
+        // THEN restore Windows hardware IEM endpoint volume so ears are never blasted on exit!
         if !restore_targets.is_empty() || !restore_keys.is_empty() {
             apply_windows_session_volumes(&restore_targets, &restore_keys);
+        }
+        if let Some(norm_db) = restore_endpoint_db.filter(|v| v.is_finite()) {
+            let _ = set_default_render_endpoint_db(norm_db);
+            // Persist cleared saved_normal_db so next launch cleanly re-snapshots current volume
+            self.save_config();
         }
     }
 
@@ -1554,11 +1807,51 @@ fn compute_applied_monitor_volume(
         && cfg.stream_master_volume > 0.005;
 
     let effective_mon = (strip.monitor_volume * cfg.monitor_master_volume).clamp(0.0, 1.0);
-    let mon_muted = strip.monitor_muted
-        || cfg.monitor_master_muted
-        || effective_mon <= 0.005;
+    let explicit_mute = strip.monitor_muted || cfg.monitor_master_muted;
+    let mon_muted = explicit_mute || effective_mon <= 0.005;
 
-    if preview || mon_muted {
+    if preview {
+        return if want_stream {
+            (MONITOR_WHISPER_FLOOR, false)
+        } else {
+            (0.0, true)
+        };
+    }
+
+    if cfg.discord_iem_mode {
+        let is_discord_protected = cfg
+            .discord_iem_boost_strips
+            .iter()
+            .any(|id| id == &strip.id);
+        if is_discord_protected {
+            // Keep Discord-shared strip at 100% Windows session volume so Discord Go Live captures
+            // full loudness while the hardware IEM Pad attenuates the motherboard DAC safely!
+            if explicit_mute {
+                return if want_stream {
+                    (MONITOR_WHISPER_FLOOR, false)
+                } else {
+                    (0.0, true)
+                };
+            }
+            return (1.0, false);
+        }
+
+        if mon_muted {
+            return if want_stream {
+                (MONITOR_WHISPER_FLOOR, false)
+            } else {
+                (0.0, true)
+            };
+        }
+
+        // Proportionally lift non-protected strips (e.g. Voice Chat, Game, Music) by the IEM Pad dB
+        // amount (clamped at 1.0) so friends talking stay balanced while the DAC is padded down.
+        let pad_comp = 10.0_f32.powf(cfg.discord_iem_pad_db.clamp(0.0, 45.0) / 20.0);
+        let rebalanced = (effective_mon * effective_mon * pad_comp).clamp(MONITOR_WHISPER_FLOOR, 1.0);
+        return (rebalanced, false);
+    }
+
+    if mon_muted {
         if want_stream {
             (MONITOR_WHISPER_FLOOR, false)
         } else {
@@ -1570,6 +1863,35 @@ fn compute_applied_monitor_volume(
         let tapered = (effective_mon * effective_mon).clamp(MONITOR_WHISPER_FLOOR, 1.0);
         (tapered, false)
     }
+}
+
+fn sanitize_boost_strips(strips: Vec<String>) -> Vec<String> {
+    let mut clean = Vec::new();
+    for s in strips {
+        let low = s.trim().to_ascii_lowercase();
+        if STRIP_IDS.contains(&low.as_str()) && !clean.contains(&low) {
+            clean.push(low);
+        }
+    }
+    clean
+}
+
+/// Computes the exact idempotent hardware dB target for the default IEM playback endpoint.
+/// Never exceeds `normal_db` (cannot accidentally boost ears above the user's pre-pad baseline).
+fn compute_iem_target_db(normal_db: f32, pad_db: f32, min_db: f32, max_db: f32) -> f32 {
+    let lo = if min_db.is_finite() { min_db } else { -65.25 };
+    let hi = if max_db.is_finite() && max_db >= lo {
+        max_db
+    } else {
+        0.0_f32.max(lo)
+    };
+    let base = if normal_db.is_finite() {
+        normal_db.clamp(lo, hi)
+    } else {
+        hi
+    };
+    let pad = sanitize_volume(pad_db, 0.0, 45.0, default_iem_pad_db());
+    (base - pad).clamp(lo, hi)
 }
 
 #[inline]
@@ -2193,6 +2515,141 @@ fn apply_windows_session_volumes(
 ) {
 }
 
+/// Reads the Windows Default Playback (`eRender`, `eConsole`) hardware endpoint volume range,
+/// current dB / scalar level, and hardware DAC volume support (`ENDPOINT_HARDWARE_SUPPORT_VOLUME`).
+#[cfg(windows)]
+fn read_default_render_endpoint_info(fallback_name: &str) -> IemEndpointInfo {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ,
+    };
+
+    const ENDPOINT_HARDWARE_SUPPORT_VOLUME: u32 = 0x0000_0001;
+
+    let mut info = IemEndpointInfo {
+        device_name: fallback_name.to_string(),
+        ..IemEndpointInfo::default()
+    };
+
+    unsafe {
+        let _com_guard = ComMtaGuard::init();
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return info;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return info;
+        };
+        if let Ok(store) = device.OpenPropertyStore(STGM_READ) {
+            if let Ok(prop) = store.GetValue(&PKEY_Device_FriendlyName) {
+                if let Ok(pwstr) = PropVariantToStringAlloc(&prop) {
+                    let s = pwstr.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pwstr.0 as *const _));
+                    if !s.trim().is_empty() {
+                        info.device_name = s;
+                    }
+                }
+            }
+        }
+        let Ok(ep_vol): Result<IAudioEndpointVolume, _> = device.Activate(CLSCTX_ALL, None) else {
+            return info;
+        };
+
+        if let Ok(mask) = ep_vol.QueryHardwareSupport() {
+            info.hardware_volume_supported = (mask & ENDPOINT_HARDWARE_SUPPORT_VOLUME) != 0;
+        }
+        let mut min_db = -65.25_f32;
+        let mut max_db = 0.0_f32;
+        let mut inc_db = 0.5_f32;
+        if ep_vol
+            .GetVolumeRange(&mut min_db, &mut max_db, &mut inc_db)
+            .is_ok()
+            && min_db.is_finite()
+            && max_db.is_finite()
+            && max_db >= min_db
+        {
+            info.min_db = min_db;
+            info.max_db = max_db;
+        }
+        if let Ok(cur_db) = ep_vol.GetMasterVolumeLevel() {
+            if cur_db.is_finite() {
+                info.current_db = cur_db;
+            }
+        }
+        if let Ok(scalar) = ep_vol.GetMasterVolumeLevelScalar() {
+            if scalar.is_finite() {
+                info.current_scalar_pct = (scalar * 100.0).round().clamp(0.0, 100.0) as u32;
+            }
+        }
+    }
+
+    info
+}
+
+#[cfg(not(windows))]
+fn read_default_render_endpoint_info(fallback_name: &str) -> IemEndpointInfo {
+    IemEndpointInfo {
+        device_name: fallback_name.to_string(),
+        ..IemEndpointInfo::default()
+    }
+}
+
+/// Applies an exact decibel level (`SetMasterVolumeLevel`) on the Windows Default Playback endpoint.
+/// Clamped safely to the device's reported `GetVolumeRange()` bounds.
+#[cfg(windows)]
+fn set_default_render_endpoint_db(target_db: f32) -> Result<(), String> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+    if !target_db.is_finite() {
+        return Err("Invalid target dB level".into());
+    }
+
+    unsafe {
+        let _com_guard = ComMtaGuard::init();
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("Audio enumerator error: {e}"))?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|e| format!("No active default playback device found: {e}"))?;
+        let ep_vol: IAudioEndpointVolume = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("Failed to access IEM playback volume control: {e}"))?;
+
+        let mut min_db = -65.25_f32;
+        let mut max_db = 0.0_f32;
+        let mut inc_db = 0.5_f32;
+        let _ = ep_vol.GetVolumeRange(&mut min_db, &mut max_db, &mut inc_db);
+        let lo = if min_db.is_finite() { min_db } else { -65.25 };
+        let hi = if max_db.is_finite() && max_db >= lo {
+            max_db
+        } else {
+            0.0_f32.max(lo)
+        };
+        let clamped_db = target_db.clamp(lo, hi);
+
+        ep_vol
+            .SetMasterVolumeLevel(clamped_db, std::ptr::null())
+            .map_err(|e| format!("Failed to set IEM output attenuation: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn set_default_render_endpoint_db(_target_db: f32) -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2291,6 +2748,98 @@ mod tests {
         assert_eq!(sanitize_volume(-0.5, 0.0, 1.0, 1.0), 0.0);
         assert_eq!(sanitize_volume(2.0, 0.0, 1.25, 1.0), 1.25);
     }
+
+    #[test]
+    fn discord_iem_mode_locks_protected_strips_and_rebalances_others_safely() {
+        let mut cfg = RouterPersistedConfig::default();
+        cfg.discord_iem_mode = true;
+        cfg.discord_iem_pad_db = 12.0; // ~3.98x voltage compensation
+        cfg.discord_iem_boost_strips = sanitize_boost_strips(vec![
+            "Browser".into(),
+            "browser".into(),
+            "invalid".into(),
+        ]);
+        assert_eq!(cfg.discord_iem_boost_strips, vec!["browser"]);
+
+        // Browser strip with low YOU = 20% must still stay at 1.0 (100%) for Discord Go Live
+        let mut browser = cfg.strips[3].clone();
+        browser.monitor_volume = 0.20;
+        browser.monitor_muted = false;
+        let (b_vol, b_muted) = compute_applied_monitor_volume(&browser, &cfg, false);
+        assert!(!b_muted);
+        assert!((b_vol - 1.0).abs() < 1e-6);
+
+        // Explicit YOU mute on protected strip still silences cleanly (whisper floor if stream wants it)
+        browser.monitor_muted = true;
+        let (bm_vol, bm_muted) = compute_applied_monitor_volume(&browser, &cfg, false);
+        assert!(!bm_muted);
+        assert!((bm_vol - MONITOR_WHISPER_FLOOR).abs() < 1e-7);
+
+        // Preview mode still takes priority over Discord 100% lock
+        browser.monitor_muted = false;
+        let (bp_vol, bp_muted) = compute_applied_monitor_volume(&browser, &cfg, true);
+        assert!(!bp_muted);
+        assert!((bp_vol - MONITOR_WHISPER_FLOOR).abs() < 1e-7);
+
+        // Non-protected strip (Voice Chat @ 50% -> tapered 0.25) lifts proportionally by +12 dB (~0.995)
+        let mut voice = cfg.strips[1].clone();
+        voice.monitor_volume = 0.50;
+        voice.monitor_muted = false;
+        let (v_vol, v_muted) = compute_applied_monitor_volume(&voice, &cfg, false);
+        assert!(!v_muted);
+        assert!(v_vol > 0.95 && v_vol <= 1.0);
+
+        // Hardware dB target calculation is strictly idempotent and clamped within device bounds
+        assert!((compute_iem_target_db(-6.0, 18.0, -65.25, 0.0) - (-24.0)).abs() < 1e-5);
+        assert!((compute_iem_target_db(-50.0, 30.0, -65.25, 0.0) - (-65.25)).abs() < 1e-5);
+        assert!((compute_iem_target_db(f32::NAN, f32::NAN, -65.25, 0.0) - (-18.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn canonicalize_strips_enforces_strip_id_order_and_finite_volumes() {
+        let mut defaults = default_strips();
+        // Reverse order, duplicate "browser", drop "voice", inject NaN volume
+        let mut browser = defaults.pop().unwrap();
+        browser.monitor_volume = f32::NAN;
+        browser.stream_volume = 0.65;
+        let game = defaults.remove(0);
+        let input = vec![browser.clone(), browser, game];
+
+        let out = canonicalize_strips(input);
+        let ids: Vec<&str> = out.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, STRIP_IDS);
+        assert!((out[3].stream_volume - 0.65).abs() < 1e-6);
+        assert!(out[3].monitor_volume.is_finite());
+        assert_eq!(out[1].id, "voice");
+    }
+}
+
+/// Ensures router strips always match `STRIP_IDS` order (`["game", "voice", "music", "browser"]`)
+/// with finite sanitized volumes, preventing misaligned mixer indexing from reordered/corrupted backups.
+fn canonicalize_strips(strips: Vec<StripConfig>) -> Vec<StripConfig> {
+    let mut by_id: HashMap<String, StripConfig> = HashMap::new();
+    for s in strips {
+        let key = s.id.trim().to_ascii_lowercase();
+        if STRIP_IDS.contains(&key.as_str()) {
+            by_id.entry(key).or_insert(s);
+        }
+    }
+    default_strips()
+        .into_iter()
+        .map(|mut def| {
+            if let Some(found) = by_id.remove(&def.id) {
+                def.monitor_volume =
+                    sanitize_volume(found.monitor_volume, 0.0, 1.0, def.monitor_volume);
+                def.monitor_muted = found.monitor_muted;
+                def.stream_volume =
+                    sanitize_volume(found.stream_volume, 0.0, 1.25, def.stream_volume);
+                def.stream_muted = found.stream_muted;
+                def.vod_enabled = found.vod_enabled;
+                def.auto_duck = found.auto_duck;
+            }
+            def
+        })
+        .collect()
 }
 
 

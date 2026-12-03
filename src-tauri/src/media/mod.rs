@@ -82,6 +82,20 @@ fn media_config_path() -> PathBuf {
     crate::settings::resolve_config_path("streamer_kit_media.json")
 }
 
+pub fn sanitize_media_config(cfg: &mut MediaConfig) {
+    cfg.filter_mode = match cfg.filter_mode.trim().to_ascii_lowercase().as_str() {
+        "music_only" => "music_only".into(),
+        "spotify" => "spotify".into(),
+        "ytmusic" => "ytmusic".into(),
+        _ => "all".into(),
+    };
+    cfg.theme = match cfg.theme.trim().to_ascii_lowercase().as_str() {
+        "pill" => "pill".into(),
+        "vinyl" => "vinyl".into(),
+        _ => "glass".into(),
+    };
+}
+
 fn matches_filter_mode(platform: &str, filter_mode: &str) -> bool {
     match filter_mode {
         "spotify" => platform == "spotify",
@@ -103,10 +117,11 @@ impl MediaMonitor {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(32);
         let (overlay_tx, _) = broadcast::channel(32);
-        let loaded_cfg = fs::read_to_string(media_config_path())
+        let mut loaded_cfg = fs::read_to_string(media_config_path())
             .ok()
             .and_then(|s| serde_json::from_str::<MediaConfig>(&s).ok())
             .unwrap_or_default();
+        sanitize_media_config(&mut loaded_cfg);
 
         Self {
             current: Arc::new(Mutex::new(NowPlayingInfo::default())),
@@ -121,7 +136,8 @@ impl MediaMonitor {
         self.config.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    pub fn update_config(&self, next: MediaConfig) -> MediaConfig {
+    pub fn update_config(&self, mut next: MediaConfig) -> MediaConfig {
+        sanitize_media_config(&mut next);
         if let Ok(mut g) = self.config.lock() {
             *g = next.clone();
         }
@@ -479,4 +495,30 @@ fn run_media_poll_loop(
     _config: Arc<Mutex<MediaConfig>>,
     _shutdown: Arc<AtomicBool>,
 ) {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sanitize_media_config, MediaConfig};
+
+    #[test]
+    fn sanitizes_untrusted_media_config_enums() {
+        let mut bad = MediaConfig {
+            filter_mode: "invalid_mode".into(),
+            theme: "<script>".into(),
+            ..MediaConfig::default()
+        };
+        sanitize_media_config(&mut bad);
+        assert_eq!(bad.filter_mode, "all");
+        assert_eq!(bad.theme, "glass");
+
+        let mut valid = MediaConfig {
+            filter_mode: "  Spotify ".into(),
+            theme: " VINYL ".into(),
+            ..MediaConfig::default()
+        };
+        sanitize_media_config(&mut valid);
+        assert_eq!(valid.filter_mode, "spotify");
+        assert_eq!(valid.theme, "vinyl");
+    }
 }

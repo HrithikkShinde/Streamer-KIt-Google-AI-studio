@@ -237,7 +237,14 @@ async fn install_release_version(
         expected_sha256.as_deref(),
     )
     .await?;
-    // Cleanly stop chat/mic/media and restore Windows per-app session volumes before Inno Setup replaces StreamerKit.exe
+    // Flush auto-backup, stop chat/mic/media cleanly, and restore Windows per-app session volumes before Inno Setup replaces StreamerKit.exe
+    flush_auto_backup_on_exit(
+        &state.app_settings,
+        &state.mic,
+        &state.router,
+        &state.chat,
+        &state.media,
+    );
     state.media.stop_polling();
     state.chat.stop_all();
     state.mic.set_user_stopped();
@@ -908,6 +915,23 @@ fn update_router_master(
 }
 
 #[tauri::command]
+async fn update_discord_iem_mode(
+    state: State<'_, AppState>,
+    enabled: bool,
+    pad_db: f32,
+    boost_strips: Vec<String>,
+    persist: Option<bool>,
+) -> Result<RouterState, String> {
+    let router = state.router.clone();
+    let do_persist = persist.unwrap_or(true);
+    tokio::task::spawn_blocking(move || {
+        router.update_discord_iem_mode(enabled, pad_db, boost_strips, do_persist)
+    })
+    .await
+    .map_err(|e| format!("Failed to update Discord IEM mode: {e}"))?
+}
+
+#[tauri::command]
 async fn auto_setup_obs_audio(
     state: State<'_, AppState>,
     obs_port: Option<u16>,
@@ -1514,16 +1538,33 @@ fn import_full_backup(
     backup_json: String,
 ) -> Result<String, String> {
     let bundle = parse_backup_json(&backup_json)?;
-    let _ = state.app_settings.try_update(bundle.app_settings)?;
-    let mic_settings = bundle.mic_profile.settings.clone();
+    let saved_app = state.app_settings.try_update(bundle.app_settings)?;
+    state.mic.set_ultra_low_latency(saved_app.ultra_low_latency);
+    if let Some(win) = app.get_webview_window("main") {
+        if win.is_visible().unwrap_or(true) {
+            let _ = win.set_skip_taskbar(saved_app.always_hide_from_taskbar);
+        }
+    }
     state.mic.import_profile(bundle.mic_profile);
+    let mic_settings = state.mic.get_profile().settings;
     let _ = state.router.import_persisted_config(bundle.router_config);
     let chat_cfg = bundle.chat_config;
     state.chat.save_config(chat_cfg.clone());
+    if let Some(win) = app.get_webview_window("chat-overlay") {
+        let clickthrough = state
+            .chat
+            .overlay_state
+            .lock()
+            .map(|o| o.clickthrough)
+            .unwrap_or(false);
+        #[cfg(windows)]
+        apply_ghost_hud_win32_flags(&win, chat_cfg.hide_from_capture, clickthrough);
+    }
     let media_cfg = state.media.update_config(bundle.media_config);
     let _ = app.emit("app-settings-updated", ());
     let _ = app.emit("mic-settings-updated", &mic_settings);
     let _ = app.emit("chat-config-updated", &chat_cfg);
+    sync_and_emit_overlay_state(&app, &state.chat);
     let _ = app.emit("media-config-updated", &media_cfg);
     Ok(format!(
         "Restored Streamer Kit backup (exported {}).",
@@ -2487,6 +2528,7 @@ pub fn run() {
             update_router_strip,
             assign_router_app,
             update_router_master,
+            update_discord_iem_mode,
             auto_setup_obs_audio,
             get_router_audio_urls,
             set_router_stream_cable,

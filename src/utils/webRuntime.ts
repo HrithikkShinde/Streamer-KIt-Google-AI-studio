@@ -423,7 +423,7 @@ export function parseTwitchIrcLine(line: string): ChatMessage | null {
     ircLogin = (bang > 1 ? prefix.slice(1, bang) : prefix.slice(1)).trim();
   }
   const author = tags["display-name"] || ircLogin || "TwitchUser";
-  const color = tags["color"] || "#9146FF";
+  const color = sanitizeHexColor(tags["color"], "#9146FF");
   const id = tags["id"] || `tw-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const badges: string[] = [];
   if (tags["badges"]) {
@@ -478,6 +478,18 @@ type ListenerEntry = {
   handler: EventCallback<unknown>;
 };
 
+function sanitizeHexColor(raw: unknown, fallback: string): string {
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(s)) {
+      return s;
+    }
+  }
+  return fallback;
+}
+
+const VALID_STRIP_IDS = new Set(["game", "voice", "music", "browser"]);
+
 interface RouterStoredConfig {
   strips: StripConfig[];
   app_assignments: Record<string, string>;
@@ -489,6 +501,10 @@ interface RouterStoredConfig {
   obs_ws_port: number;
   stream_output_device: string;
   custom_cable_label: string;
+  discord_iem_mode: boolean;
+  discord_iem_pad_db: number;
+  discord_iem_boost_strips: string[];
+  discord_iem_saved_normal_db: number | null;
 }
 
 export const WORKLET_PROCESSOR_CODE = `
@@ -817,8 +833,15 @@ class WebSandboxRuntime {
       obs_ws_port: 4455,
       stream_output_device: DEFAULT_STREAM_CABLE,
       custom_cable_label: "Stream Audio",
+      discord_iem_mode: false,
+      discord_iem_pad_db: 18,
+      discord_iem_boost_strips: ["browser"],
+      discord_iem_saved_normal_db: null,
     };
-    this.routerConfig = loadStorage(STORAGE_KEY_ROUTER, defaultRouter);
+    this.routerConfig = {
+      ...defaultRouter,
+      ...loadStorage(STORAGE_KEY_ROUTER, defaultRouter),
+    };
     this.availableApps = defaultAvailableApps().map((app) => ({
       ...app,
       assigned_strip: this.routerConfig.app_assignments[app.app_key] ?? null,
@@ -1370,6 +1393,19 @@ class WebSandboxRuntime {
   }
 
   private getRouterState(): RouterState {
+    const padDb = Number.isFinite(this.routerConfig.discord_iem_pad_db)
+      ? Math.max(0, Math.min(45, this.routerConfig.discord_iem_pad_db))
+      : 18;
+    const savedNormalDb =
+      typeof this.routerConfig.discord_iem_saved_normal_db === "number" &&
+      Number.isFinite(this.routerConfig.discord_iem_saved_normal_db)
+        ? this.routerConfig.discord_iem_saved_normal_db
+        : null;
+    const baseDb = savedNormalDb ?? -6.0;
+    const currentDb = this.routerConfig.discord_iem_mode
+      ? Math.max(-65.25, Math.min(0, baseDb - padDb))
+      : baseDb;
+    const scalarPct = Math.round(Math.max(0, Math.min(100, ((currentDb + 65.25) / 65.25) * 100)));
     return {
       strips: this.routerConfig.strips.map((s) => ({ ...s })),
       available_apps: this.availableApps.map((a) => ({
@@ -1388,6 +1424,20 @@ class WebSandboxRuntime {
       custom_cable_label: this.routerConfig.custom_cable_label,
       cable_options: this.buildCableOptions(),
       stream_cable_active: this.streamCableActive && Boolean(this.routerConfig.stream_output_device),
+      discord_iem_mode: Boolean(this.routerConfig.discord_iem_mode),
+      discord_iem_pad_db: padDb,
+      discord_iem_boost_strips: (this.routerConfig.discord_iem_boost_strips || ["browser"]).filter(
+        (id) => VALID_STRIP_IDS.has(id)
+      ),
+      iem_endpoint: {
+        device_name: "Speakers / Headphones (Browser Audio)",
+        hardware_volume_supported: true,
+        min_db: -65.25,
+        max_db: 0,
+        current_db: Number(currentDb.toFixed(2)),
+        current_scalar_pct: scalarPct,
+        saved_normal_db: this.routerConfig.discord_iem_mode ? baseDb : null,
+      },
     };
   }
 
@@ -1555,7 +1605,7 @@ class WebSandboxRuntime {
                   id: data.id || `kick-${Date.now()}`,
                   platform: "kick",
                   author: data.sender?.username || "KickUser",
-                  color: data.sender?.identity?.color || "#53FC18",
+                  color: sanitizeHexColor(data.sender?.identity?.color, "#53FC18"),
                   text: data.content,
                   badges: ["KICK"],
                   timestamp: new Date().toISOString(),
@@ -2059,6 +2109,39 @@ class WebSandboxRuntime {
         this.previewStreamInHeadphones = Boolean(
           a.previewStreamInHeadphones ?? a.preview_stream_in_headphones ?? this.previewStreamInHeadphones
         );
+        if (persist) {
+          saveStorage(STORAGE_KEY_ROUTER, this.routerConfig);
+        }
+        return this.getRouterState() as T;
+      }
+
+      case "update_discord_iem_mode": {
+        const enabled = Boolean(a.enabled);
+        const rawPad = Number(a.padDb ?? a.pad_db ?? 18);
+        const cleanPad = Number.isFinite(rawPad) ? Math.max(0, Math.min(45, rawPad)) : 18;
+        const rawStrips = Array.isArray(a.boostStrips ?? a.boost_strips)
+          ? ((a.boostStrips ?? a.boost_strips) as unknown[])
+          : ["browser"];
+        const cleanStrips: string[] = [];
+        for (const item of rawStrips) {
+          const low = String(item).trim().toLowerCase();
+          if (VALID_STRIP_IDS.has(low) && !cleanStrips.includes(low)) {
+            cleanStrips.push(low);
+          }
+        }
+        const persist = a.persist !== false;
+        const existingSaved =
+          typeof this.routerConfig.discord_iem_saved_normal_db === "number" &&
+          Number.isFinite(this.routerConfig.discord_iem_saved_normal_db)
+            ? this.routerConfig.discord_iem_saved_normal_db
+            : null;
+        this.routerConfig = {
+          ...this.routerConfig,
+          discord_iem_mode: enabled,
+          discord_iem_pad_db: cleanPad,
+          discord_iem_boost_strips: cleanStrips.length > 0 ? cleanStrips : ["browser"],
+          discord_iem_saved_normal_db: enabled ? (existingSaved ?? -6.0) : null,
+        };
         if (persist) {
           saveStorage(STORAGE_KEY_ROUTER, this.routerConfig);
         }

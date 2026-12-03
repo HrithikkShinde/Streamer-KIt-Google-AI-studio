@@ -71,8 +71,8 @@ This tab cleans and polishes your microphone in real time before Discord, OBS, M
    - **OBS / Meld Studio:** Set your Mic/Aux input to **`CABLE Output (VB-Audio Virtual Cable)`**.
 
 ### Tuning Your Voice
-- **Presets Bar:** Start with a built-in Sonar-style preset (**Broadcast Low Pitch**, **Clarity High Pitch**, **Deep Voice**, **Flat**, etc.). You can favorite presets or click **Save Preset** after customizing.
-- **Test Recording:** Click **Record Test**, talk naturally for 5–10 seconds, then click **Stop & Play** to hear your exact processed mic output in your headphones.
+- **Presets Bar:** Start with a built-in Sonar-style preset (**Broadcast Low Pitch**, **Clarity High Pitch**, **Deep Voice**, **Flat**, etc.). You can favorite presets or click **Save Custom** after customizing.
+- **Live Monitor (`Hear Myself`):** Click **Hear Myself** to listen to your real-time processed AI Mic directly in your headphones/speakers while tweaking EQ, warmth, or gate settings (click **Stop Hearing** anytime when done).
 - **Broadcast Studio Polish:**
   - **24 dB Sub-Rumble Low-Cut:** Removes desk thumps, AC rumble, and PC fan hum below ~85 Hz. Keep **ON**.
   - **SM7B Capsule & Warmth:** Adds warm podcast chest tone and tames harsh condenser brightness (`35%–55%` is a great starting range).
@@ -116,6 +116,15 @@ Click **Connect to OBS / Meld** at the top of the Audio Router tab and choose th
   2. Add that cable as an Audio Input Capture in OBS / Meld Studio.
 - **Option C — OBS WebSocket Sync:**
   - Connect to your local OBS WebSocket (default port `4455`) to auto-create the browser audio sources in one click.
+
+### Discord Stream — IEM Headphone Pad (Fixing Quiet Discord Streams)
+If you use sensitive **IEMs** or a high-gain motherboard headphone amp, turning your browser down to `10%–20%` makes it comfortable for your ears, **but makes your Discord Go Live stream whisper-quiet for friends** (because Discord captures audio *after* per-app volume).
+
+1. Click **`Discord IEM Pad`** in the top Audio Router toolbar.
+2. Choose which strips stay locked at **100%** for Discord (default: **Browser**, plus optional **Game** / **Music**).
+3. Click **Enable Discord IEM Pad** and adjust the **IEM Ear Attenuation** slider (e.g., `-12 dB` to `-30 dB`) until your headphones feel comfortable.
+4. Keep your YouTube / browser player at **100%** — Discord captures full, loud audio for your friends while Streamer Kit lowers your physical headphone DAC afterward (and automatically rebalances Voice Chat so friends stay clear).
+5. When you turn **IEM Pad** off or exit Streamer Kit, your exact normal Windows headphone volume is automatically restored.
 
 ---
 
@@ -172,16 +181,20 @@ Discord does not expose a local API for toggling Streamer Mode from outside, so 
 
 ---
 
-## 8. Tab 5: App Settings, Updates & Rollback
+## 8. App Settings, Updates, Rollback & Cloud Backup
 
-- **Window & Tray:** Configure Close-to-Tray, Minimize-to-Tray, Start Minimized, and Launch at Windows Startup.
+Click **App Settings** at the **bottom-left** of the sidebar (it highlights green with an **Update** badge whenever a newer GitHub release is available):
+
+- **Window & Tray:** Configure Close-to-Tray, Minimize-to-Tray, Always-Hide-from-Taskbar, Start Minimized, and Launch at Windows Startup.
 - **Audio Engine Stability:**
   - **Ultra-Low Latency Mode:** Keeps WASAPI buffers tight for responsive monitoring and voice chat.
-  - **Auto-Recover Disconnected Audio:** Disabled by default so Windows sleep/wake events never unexpectedly stop your mic. Turn on only if you frequently unplug/replug a USB mic mid-session.
+  - **USB Unplug Hardware Auto-Reconnect:** Disabled by default so Windows sleep/wake events never unexpectedly reset your mic. Turn on if you frequently unplug/replug a USB mic mid-session.
 - **Updates & Rollback:**
-  - Click **Check for Updates** to fetch releases from GitHub.
-  - When a newer version is available, click **Update Now** — Streamer Kit streams the setup installer, verifies its **SHA-256 checksum**, cleanly shuts down audio/chat sessions, and runs the installer.
-  - Need to revert a build? Expand **Previous Versions (Rollback)** to roll back up to **2 recent versions** in one click, or click **View all releases on GitHub** for older archives.
+  - Click the refresh icon or **Update & Restart** — Streamer Kit streams the setup installer, verifies its official **SHA-256 checksum**, flushes your backup, cleanly shuts down audio/chat sessions, and runs the installer.
+  - Need to revert a build? Expand **Rollback (2)** to roll back up to **2 recent versions** in one click, or click **Releases** to browse older archives on GitHub.
+- **Backup & Cloud Folder Sync (`.json`):**
+  - Click **Export .json** / **Restore .json** to back up or migrate your entire setup (AI Mic presets, Audio Router strips, Chat settings, Now Playing theme, and App Settings).
+  - Or enter a synced local folder (such as `G:\My Drive\StreamerKit` or OneDrive) and click **Save** to automatically write `streamer-kit-backup.json` on every clean exit.
 
 ---
 
