@@ -188,6 +188,29 @@ function StudioPrecisionFader({
 
       <div
         ref={railRef}
+        role="slider"
+        tabIndex={0}
+        aria-label={isMon ? "Monitor volume" : "Stream volume"}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct}
+        aria-orientation="vertical"
+        onKeyDown={(e) => {
+          const step = e.shiftKey ? 0.01 : 0.05;
+          if (e.key === "ArrowUp" || e.key === "ArrowRight") {
+            e.preventDefault();
+            onChange(Math.min(1, Math.round((value + step) * 100) / 100));
+          } else if (e.key === "ArrowDown" || e.key === "ArrowLeft") {
+            e.preventDefault();
+            onChange(Math.max(0, Math.round((value - step) * 100) / 100));
+          } else if (e.key === "Home") {
+            e.preventDefault();
+            onChange(0);
+          } else if (e.key === "End") {
+            e.preventDefault();
+            onChange(1);
+          }
+        }}
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
           setDragging(true);
@@ -198,7 +221,7 @@ function StudioPrecisionFader({
         }}
         onPointerUp={() => setDragging(false)}
         onPointerCancel={() => setDragging(false)}
-        className="relative w-10 h-[184px] flex items-center justify-center cursor-ns-resize group"
+        className="relative w-10 h-[184px] flex items-center justify-center cursor-ns-resize group focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/70 rounded"
       >
         <div className="absolute inset-y-2 left-0.5 flex flex-col justify-between pointer-events-none">
           {[0, 1, 2, 3, 4].map((t) => (
@@ -354,7 +377,7 @@ export default function RouterPanel() {
     setInitError(null);
     setObsPort(st.obs_ws_port || 4455);
     if (st.custom_cable_label) {
-      setCustomLabelInput(st.custom_cable_label);
+      setCustomLabelInput((prev) => (prev ? prev : st.custom_cable_label));
     }
   };
 

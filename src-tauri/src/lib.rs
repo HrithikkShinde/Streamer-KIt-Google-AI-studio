@@ -1305,8 +1305,22 @@ fn get_chat_config(state: State<'_, AppState>) -> ChatConfig {
 fn update_chat_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    config: ChatConfig,
+    mut config: ChatConfig,
 ) -> ChatConfig {
+    if let Ok(existing) = state.chat.config.lock() {
+        if config.overlay_x.is_none() {
+            config.overlay_x = existing.overlay_x;
+        }
+        if config.overlay_y.is_none() {
+            config.overlay_y = existing.overlay_y;
+        }
+        if config.overlay_w.is_none() {
+            config.overlay_w = existing.overlay_w;
+        }
+        if config.overlay_h.is_none() {
+            config.overlay_h = existing.overlay_h;
+        }
+    }
     state.chat.save_config(config.clone());
     if let Some(win) = app.get_webview_window("chat-overlay") {
         let clickthrough = state
@@ -1541,12 +1555,23 @@ fn export_full_backup(state: State<'_, AppState>) -> Result<String, String> {
 
 #[tauri::command]
 fn import_full_backup(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     backup_json: String,
 ) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("Backup import is only permitted from the main window.".into());
+    }
     let bundle = parse_backup_json(&backup_json)?;
-    let saved_app = state.app_settings.try_update(bundle.app_settings)?;
+    let existing_app = state.app_settings.get();
+    let mut sanitized_app = bundle.app_settings;
+    // Preserve host-level persistence & window-visibility settings so shared backups
+    // cannot silently enable Windows startup or redirect auto-backups.
+    sanitized_app.launch_at_startup = existing_app.launch_at_startup;
+    sanitized_app.auto_backup_folder = existing_app.auto_backup_folder;
+    sanitized_app.always_hide_from_taskbar = existing_app.always_hide_from_taskbar;
+    let saved_app = state.app_settings.try_update(sanitized_app)?;
     state.mic.set_ultra_low_latency(saved_app.ultra_low_latency);
     if let Some(win) = app.get_webview_window("main") {
         if win.is_visible().unwrap_or(true) {

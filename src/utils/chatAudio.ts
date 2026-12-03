@@ -29,7 +29,7 @@ if (typeof window !== "undefined") {
 
 export function playMuteBeep(muted: boolean) {
   const ctx = getAudioContext();
-  if (!ctx) return;
+  if (!ctx || ctx.state !== "running") return;
   const now = ctx.currentTime;
   try {
     const osc = ctx.createOscillator();
@@ -61,7 +61,7 @@ export function playHeadphoneChime(
   platform: string = "twitch"
 ) {
   const ctx = getAudioContext();
-  if (!ctx) return;
+  if (!ctx || ctx.state !== "running") return;
 
   const now = ctx.currentTime;
   const clampedVol = Math.max(0.02, Math.min(1.0, volume));

@@ -213,6 +213,7 @@ pub struct AudioRouter {
     pub config: Arc<Mutex<RouterPersistedConfig>>,
     pub discovered_apps: Arc<Mutex<Vec<AvailableAppInfo>>>,
     pub preview_mode: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     pub live_tx: broadcast::Sender<Arc<Vec<u8>>>,
     pub vod_tx: broadcast::Sender<Arc<Vec<u8>>>,
     pub music_tx: broadcast::Sender<Arc<Vec<u8>>>,
@@ -289,6 +290,7 @@ impl AudioRouter {
             config: Arc::new(Mutex::new(loaded)),
             discovered_apps: Arc::new(Mutex::new(Vec::new())),
             preview_mode: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
             live_tx,
             vod_tx,
             music_tx,
@@ -923,6 +925,7 @@ impl AudioRouter {
     }
 
     pub fn restore_all_sessions_on_exit(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
         let _iem_guard = self.iem_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.preview_mode.store(false, Ordering::SeqCst);
         let (cfg, restore_endpoint_db) = {
@@ -967,6 +970,9 @@ impl AudioRouter {
     }
 
     fn sync_windows_sessions_now(&self) {
+        if self.shutdown.load(Ordering::Relaxed) {
+            return;
+        }
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let preview = self.preview_mode.load(Ordering::Relaxed);
 
@@ -1488,7 +1494,7 @@ impl AudioRouter {
         let router_sync = router.clone();
         std::thread::spawn(move || {
             let mut ticks: u64 = 0;
-            loop {
+            while !router_sync.shutdown.load(Ordering::Relaxed) {
                 router_sync.sync_windows_sessions_now();
                 if ticks % 20 == 0 {
                     let _ = router_sync.get_state();
@@ -1531,11 +1537,12 @@ impl AudioRouter {
             };
             const HOP: usize = 480; // 10.0 ms @ 48 kHz
             let mut taps: HashMap<u32, ProcessAudioTap> = HashMap::new();
+            let mut tap_retry_after: HashMap<u32, (std::time::Instant, u32)> = HashMap::new();
             let mut smooth_inv_comp: HashMap<u32, f32> = HashMap::new();
             let mut duck_gain = 1.0_f32;
             let mut next_deadline = std::time::Instant::now();
 
-            loop {
+            while !router.shutdown.load(Ordering::Relaxed) {
                 let cfg = router
                     .config
                     .lock()
@@ -1576,16 +1583,38 @@ impl AudioRouter {
                 }
 
                 // Immediately stop & drop any tap that was removed or closed!
+                let now_inst = std::time::Instant::now();
                 taps.retain(|pid, tap| {
-                    let keep = routed_pids.contains(pid) && tap.alive.load(Ordering::Relaxed);
+                    let alive = tap.alive.load(Ordering::Relaxed);
+                    let keep = routed_pids.contains(pid) && alive;
                     if !keep {
                         tap.stop();
+                        if routed_pids.contains(pid) && !alive {
+                            let entry = tap_retry_after
+                                .entry(*pid)
+                                .or_insert((now_inst, 0));
+                            let failures = entry.1.saturating_add(1);
+                            let backoff_secs = (1u64 << (failures - 1).min(3)).min(5);
+                            *entry = (
+                                now_inst + std::time::Duration::from_secs(backoff_secs),
+                                failures,
+                            );
+                        }
                     }
                     keep
                 });
+                tap_retry_after.retain(|pid, _| routed_pids.contains(pid));
                 smooth_inv_comp.retain(|pid, _| routed_pids.contains(pid));
                 for &pid in &routed_pids {
-                    taps.entry(pid).or_insert_with(|| ProcessAudioTap::spawn(pid));
+                    if taps.contains_key(&pid) {
+                        continue;
+                    }
+                    if let Some(&(retry_at, _)) = tap_retry_after.get(&pid) {
+                        if now_inst < retry_at {
+                            continue;
+                        }
+                    }
+                    taps.insert(pid, ProcessAudioTap::spawn(pid));
                 }
                 router
                     .active_taps_count

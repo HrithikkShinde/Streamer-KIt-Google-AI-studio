@@ -176,28 +176,31 @@ pub fn is_valid_installer_filename(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-pub fn is_trusted_release_download_url(url: &str) -> bool {
+pub fn parse_trusted_release_download_url(url: &str) -> Option<(&str, &str)> {
     let u = url.trim();
     let prefix = allowed_download_prefix();
-    let Some(head) = u.get(..prefix.len()) else {
-        return false;
-    };
+    let head = u.get(..prefix.len())?;
     if u.len() <= prefix.len() || !head.eq_ignore_ascii_case(&prefix) {
-        return false;
+        return None;
     }
     if u.contains('@') || u.contains("..") || u.contains('?') || u.contains('#') {
-        return false;
+        return None;
     }
     let rest = &u[prefix.len()..];
-    let Some(last_slash) = rest.rfind('/') else {
-        return false;
-    };
+    let last_slash = rest.rfind('/')?;
     let tag_part = &rest[..last_slash];
     let file_part = &rest[last_slash + 1..];
-    if tag_part.is_empty() || tag_part.contains('/') {
-        return false;
+    if tag_part.contains('/') || !is_valid_release_tag(tag_part) {
+        return None;
     }
-    is_valid_installer_filename(file_part)
+    if !is_valid_installer_filename(file_part) {
+        return None;
+    }
+    Some((tag_part, file_part))
+}
+
+pub fn is_trusted_release_download_url(url: &str) -> bool {
+    parse_trusted_release_download_url(url).is_some()
 }
 
 fn is_trusted_redirect_host(host: &str) -> bool {
@@ -256,16 +259,20 @@ fn is_valid_release_tag(tag: &str) -> bool {
 fn resolve_effective_expected_sha256(
     provided: Option<String>,
     published: Option<String>,
-) -> Result<Option<String>, String> {
-    match (provided, published) {
-        (Some(p), Some(g)) if p != g => Err(
-            "Refused update: installer SHA-256 digest does not match official GitHub Release metadata."
-                .into(),
-        ),
-        (Some(p), _) => Ok(Some(p)),
-        (None, Some(g)) => Ok(Some(g)),
-        (None, None) => Ok(None),
+) -> Result<String, String> {
+    let published = published.ok_or_else(|| {
+        "Refused update: could not verify installer SHA-256 digest from official GitHub Release metadata."
+            .to_string()
+    })?;
+    if let Some(p) = provided {
+        if p != published {
+            return Err(
+                "Refused update: installer SHA-256 digest does not match official GitHub Release metadata."
+                    .into(),
+            );
+        }
     }
+    Ok(published)
 }
 
 async fn fetch_published_asset_sha256(
@@ -413,17 +420,59 @@ pub async fn check_github_releases() -> Result<UpdateCheckResult, String> {
     })
 }
 
+static UPDATE_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct UpdateInFlightGuard;
+
+impl Drop for UpdateInFlightGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(windows)]
+fn system_powershell_path() -> PathBuf {
+    let sys_root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    PathBuf::from(sys_root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
 pub async fn download_and_launch_installer(
     asset_url: &str,
     asset_name: &str,
     tag_name: &str,
     expected_sha256: Option<&str>,
 ) -> Result<String, String> {
+    if UPDATE_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Err("An update installation is already in progress.".into());
+    }
+    let _in_flight_guard = UpdateInFlightGuard;
+
     if !is_valid_installer_filename(asset_name) {
         return Err("Refused update: invalid installer filename.".into());
     }
-    if !is_trusted_release_download_url(asset_url) {
+    let Some((url_tag, url_file)) = parse_trusted_release_download_url(asset_url) else {
         return Err("Refused update: untrusted release download URL.".into());
+    };
+    if url_tag != tag_name.trim() || url_file != asset_name.trim() {
+        return Err(
+            "Refused update: release tag or asset filename does not match download URL.".into(),
+        );
     }
     let normalized_expected_sha = match expected_sha256.filter(|s| !s.trim().is_empty()) {
         Some(raw) => match parse_sha256_digest(Some(raw)) {
@@ -576,15 +625,13 @@ pub async fn download_and_launch_installer(
         }
 
         let computed_sha256 = hasher.finalize_hex();
-        if let Some(expected) = effective_expected_sha {
-            if computed_sha256 != expected {
-                let _ = std::fs::remove_file(&part_path);
-                return Err(format!(
-                    "Refused update: SHA-256 checksum mismatch (expected {}, got {}).",
-                    &expected[..12],
-                    &computed_sha256[..12]
-                ));
-            }
+        if computed_sha256 != effective_expected_sha {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!(
+                "Refused update: SHA-256 checksum mismatch (expected {}, got {}).",
+                &effective_expected_sha[..12],
+                &computed_sha256[..12]
+            ));
         }
     }
 
@@ -606,7 +653,7 @@ pub async fn download_and_launch_installer(
         // when Streamer Kit runs normally. Launch via ShellExecute (Start-Process -Verb RunAs) with path passed in env var.
         let installer_path = final_path.clone();
         let launch_res = tokio::task::spawn_blocking(move || {
-            Command::new("powershell.exe")
+            Command::new(system_powershell_path())
                 .env("STREAMER_KIT_INSTALLER_PATH", &installer_path)
                 .args([
                     "-NoProfile",
@@ -771,13 +818,15 @@ mod tests {
         let other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
         assert_eq!(
             resolve_effective_expected_sha256(None, Some(good.clone())),
-            Ok(Some(good.clone()))
+            Ok(good.clone())
         );
         assert_eq!(
             resolve_effective_expected_sha256(Some(good.clone()), Some(good.clone())),
-            Ok(Some(good.clone()))
+            Ok(good.clone())
         );
-        assert!(resolve_effective_expected_sha256(Some(other), Some(good)).is_err());
+        assert!(resolve_effective_expected_sha256(Some(other), Some(good.clone())).is_err());
+        assert!(resolve_effective_expected_sha256(None, None).is_err());
+        assert!(resolve_effective_expected_sha256(Some(good), None).is_err());
 
         assert!(is_valid_release_tag("v0.1.0-build.42"));
         assert!(!is_valid_release_tag("../evil"));

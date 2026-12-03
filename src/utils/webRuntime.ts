@@ -1021,7 +1021,10 @@ class WebSandboxRuntime {
   private async startWebMic(inputDevice?: string | null, outputDevice?: string | null): Promise<void> {
     await this.stopWebMic();
     const chosenIn = inputDevice || this.micProfile.selected_input || BROWSER_LIVE_MIC;
-    const chosenOut = outputDevice || this.micProfile.selected_output || DEFAULT_OUTPUT_CABLE;
+    const chosenOut =
+      outputDevice === null
+        ? "None (Metering Only)"
+        : outputDevice || this.micProfile.selected_output || DEFAULT_OUTPUT_CABLE;
     this.micProfile.selected_input = chosenIn;
     this.micProfile.selected_output = chosenOut;
     saveStorage(STORAGE_KEY_MIC, this.micProfile);

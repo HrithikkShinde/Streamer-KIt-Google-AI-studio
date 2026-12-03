@@ -23,40 +23,44 @@ pub struct OverlayServerState {
     pub server_port: u16,
 }
 
-fn is_allowed_origin(origin: &str, port: u16) -> bool {
-    let o = origin.trim();
-    let allowed = [
+fn build_allowed_origins(port: u16) -> Vec<String> {
+    let mut origins = vec![
         format!("http://127.0.0.1:{port}"),
         format!("http://localhost:{port}"),
-        "http://127.0.0.1:1420".to_string(),
-        "http://localhost:1420".to_string(),
         "tauri://localhost".to_string(),
         "http://tauri.localhost".to_string(),
         "https://tauri.localhost".to_string(),
     ];
-    allowed.iter().any(|a| a.eq_ignore_ascii_case(o))
+    #[cfg(debug_assertions)]
+    {
+        origins.push("http://127.0.0.1:1420".to_string());
+        origins.push("http://localhost:1420".to_string());
+    }
+    origins
+}
+
+fn is_allowed_origin(origin: &str, port: u16) -> bool {
+    let o = origin.trim();
+    build_allowed_origins(port)
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(o))
 }
 
 fn check_ws_origin(headers: &HeaderMap, port: u16) -> bool {
-    match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    match headers.get(header::ORIGIN) {
         None => true,
-        Some(origin) => is_allowed_origin(origin, port),
+        Some(raw) => match raw.to_str() {
+            Ok(origin) => is_allowed_origin(origin, port),
+            Err(_) => false,
+        },
     }
 }
 
 pub async fn start_overlay_server(state: OverlayServerState, port: u16) {
-    let allowed_origins: Vec<HeaderValue> = [
-        format!("http://127.0.0.1:{port}"),
-        format!("http://localhost:{port}"),
-        "http://127.0.0.1:1420".to_string(),
-        "http://localhost:1420".to_string(),
-        "tauri://localhost".to_string(),
-        "http://tauri.localhost".to_string(),
-        "https://tauri.localhost".to_string(),
-    ]
-    .into_iter()
-    .filter_map(|o| HeaderValue::from_str(&o).ok())
-    .collect();
+    let allowed_origins: Vec<HeaderValue> = build_allowed_origins(port)
+        .into_iter()
+        .filter_map(|o| HeaderValue::from_str(&o).ok())
+        .collect();
 
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(allowed_origins))

@@ -447,7 +447,9 @@ export default function MicPanel() {
         if (defIn) setSelectedInput(defIn);
 
         let resolvedOut = profOut || "None (Metering Only)";
-        if (profOut && outs.some((d) => d.name === profOut)) {
+        if (profOut === "None (Metering Only)") {
+          resolvedOut = "None (Metering Only)";
+        } else if (profOut && outs.some((d) => d.name === profOut)) {
           resolvedOut = profOut;
         } else {
           const vb = outs.find((d) => d.name.toLowerCase().includes("cable input"));
@@ -483,7 +485,7 @@ export default function MicPanel() {
       hwInFlight = true;
       invoke<HwMicStatus>("get_hw_mic_status")
         .then((st) => {
-          if (!cancelled) setHwMic(st);
+          if (!cancelled && pendingHwMicVolRef.current === null) setHwMic(st);
         })
         .catch(() => {})
         .finally(() => {
@@ -644,6 +646,11 @@ export default function MicPanel() {
   };
 
   const handleApplyPreset = async (presetId: string) => {
+    if (persistSettingsTimerRef.current !== null) {
+      clearTimeout(persistSettingsTimerRef.current);
+      persistSettingsTimerRef.current = null;
+    }
+    pendingSettingsRef.current = null;
     try {
       const updated = await invoke<MicDspSettings | null>("apply_mic_preset", { presetId });
       if (updated) {

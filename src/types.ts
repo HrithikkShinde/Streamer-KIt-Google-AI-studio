@@ -219,6 +219,10 @@ export interface ChatConfig {
   font_size: number;
   max_messages: number;
   hotkeys_enabled: boolean;
+  overlay_x?: number | null;
+  overlay_y?: number | null;
+  overlay_w?: number | null;
+  overlay_h?: number | null;
 
   // #3 Private Headphone Audio Cues & Whisper TTS
   sound_enabled: boolean;

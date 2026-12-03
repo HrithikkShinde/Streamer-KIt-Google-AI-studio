@@ -337,7 +337,7 @@ describe("Mic latency telemetry modes", () => {
       });
 
       await rt.invoke("update_app_settings", {
-        cfg: { ...initialSettings, ultra_low_latency: true },
+        settings: { ...initialSettings, ultra_low_latency: true },
       });
       const lowLatMeters = await rt.invoke<{
         running: boolean;
@@ -348,7 +348,7 @@ describe("Mic latency telemetry modes", () => {
       expect(lowLatMeters.latency_health).toBe("healthy");
 
       await rt.invoke("update_app_settings", {
-        cfg: { ...initialSettings, ultra_low_latency: false },
+        settings: { ...initialSettings, ultra_low_latency: false },
       });
       const safeMeters = await rt.invoke<{
         running: boolean;
@@ -357,12 +357,12 @@ describe("Mic latency telemetry modes", () => {
       }>("get_mic_meters");
       expect(safeMeters.running).toBe(true);
       expect(safeMeters.latency_health).toBe("healthy");
-      expect((safeMeters.latency_total_ms ?? 0)).toBeGreaterThan(
-        lowLatMeters.latency_total_ms ?? 0
+      expect((safeMeters.latency_total_ms ?? 0) - (lowLatMeters.latency_total_ms ?? 0)).toBeGreaterThanOrEqual(
+        5
       );
     } finally {
       await rt.invoke("stop_mic_engine");
-      await rt.invoke("update_app_settings", { cfg: initialSettings });
+      await rt.invoke("update_app_settings", { settings: initialSettings });
     }
   });
 

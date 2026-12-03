@@ -239,13 +239,27 @@ mod win_policy {
     }
 
     pub fn extract_driver_family(name: &str) -> String {
-        name.rfind('(')
-            .and_then(|open| {
-                name.rfind(')')
-                    .filter(|&close| close > open + 1)
-                    .map(|close| name[open + 1..close].trim().to_lowercase())
-            })
-            .unwrap_or_else(|| name.to_lowercase())
+        let trimmed = name.trim();
+        if let Some(close) = trimmed.rfind(')') {
+            let mut depth: i32 = 0;
+            for (idx, ch) in trimmed[..=close].char_indices().rev() {
+                match ch {
+                    ')' => depth += 1,
+                    '(' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            let inner = trimmed[idx + 1..close].trim();
+                            if !inner.is_empty() {
+                                return inner.to_lowercase();
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        trimmed.to_lowercase()
     }
 
     pub struct PolicyConfigHandle {
@@ -714,10 +728,21 @@ pub fn rename_virtual_cable_endpoints(
 }
 
 #[cfg(windows)]
+fn system32_binary(rel_path: &str) -> std::path::PathBuf {
+    let sys_root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    std::path::PathBuf::from(sys_root)
+        .join("System32")
+        .join(rel_path)
+}
+
+#[cfg(windows)]
 pub fn open_windows_sound_panel() {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let _ = std::process::Command::new("control.exe")
+    let _ = std::process::Command::new(system32_binary("control.exe"))
         .arg("mmsys.cpl")
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
@@ -754,7 +779,7 @@ pub fn open_url_in_browser(url: &str) {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let _ = std::process::Command::new("rundll32.exe")
+        let _ = std::process::Command::new(system32_binary("rundll32.exe"))
             .args(["url.dll,FileProtocolHandler", normalized])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
@@ -789,7 +814,9 @@ pub fn run_bundled_driver_provisioner(custom_desc: &str) -> Result<String, Strin
             ));
         }
 
-        let status = std::process::Command::new("powershell.exe")
+        let status = std::process::Command::new(system32_binary(
+            r"WindowsPowerShell\v1.0\powershell.exe",
+        ))
             .args([
                 "-NoProfile",
                 "-ExecutionPolicy",

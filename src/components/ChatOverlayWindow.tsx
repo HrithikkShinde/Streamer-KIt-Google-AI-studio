@@ -146,16 +146,19 @@ export default function ChatOverlayWindow({ embedded = false }: { embedded?: boo
   const locked = overlayState.clickthrough;
   const isPeeking = overlayState.peeking;
   const isDodging = locked && config.mouse_dodge_enabled && overlayState.cursor_hovering;
+  const fadeMs = (config.auto_fade_secs ?? 0) * 1000;
+  const hasUnexpiredMessages =
+    fadeMs > 0 &&
+    messages.some((m) => nowTick - (m.receivedAt ?? nowTick) < fadeMs + 1000);
   const autoFadeActive =
     inDesktopRuntime &&
     locked &&
     !isPeeking &&
-    (config.auto_fade_secs ?? 0) > 0 &&
-    messages.length > 0;
+    fadeMs > 0 &&
+    hasUnexpiredMessages;
 
   useEffect(() => {
     if (!autoFadeActive) return;
-    setNowTick(Date.now());
     const fadeTimer = setInterval(() => {
       setNowTick(Date.now());
     }, 500);

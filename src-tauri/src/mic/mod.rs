@@ -356,6 +356,13 @@ impl Biquad {
 
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
+        if !x.is_finite() {
+            self.x1 = 0.0;
+            self.x2 = 0.0;
+            self.y1 = 0.0;
+            self.y2 = 0.0;
+            return 0.0;
+        }
         let mut y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
             - self.a1 * self.y1
             - self.a2 * self.y2;
@@ -487,7 +494,7 @@ impl MicDspProcessor {
 
         // Stage 0: 650 Hz voicing detector (click split uses phase-exact 1st-order RC @ 1.35 kHz)
         let mut click_voicing_lp = Biquad::identity();
-        click_voicing_lp.update("lowPass", 650.0, 0.0, 0.7071, DSP_SAMPLE_RATE);
+        click_voicing_lp.update("lowPass", 650.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, DSP_SAMPLE_RATE);
 
         // 4th-order Butterworth @ 6.4 kHz anti-aliasing filter for Hush 16kHz sidechain
         let xover_hz = 6400.0;
@@ -503,9 +510,9 @@ impl MicDspProcessor {
 
         // Wide Vocal Bandpass (200 Hz - 3600 Hz): captures all vowels, 'm'/'n' nasals, and consonants cleanly!
         let mut sc_hpf = Biquad::identity();
-        sc_hpf.update("highPass", 200.0, 0.0, 0.7071, DSP_SAMPLE_RATE);
+        sc_hpf.update("highPass", 200.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, DSP_SAMPLE_RATE);
         let mut sc_lpf = Biquad::identity();
-        sc_lpf.update("lowPass", 3600.0, 0.0, 0.7071, DSP_SAMPLE_RATE);
+        sc_lpf.update("lowPass", 3600.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, DSP_SAMPLE_RATE);
 
         let sm7b_chest = Biquad::identity();
         let sm7b_mud = Biquad::identity();
@@ -513,7 +520,7 @@ impl MicDspProcessor {
         let sm7b_smooth = Biquad::identity();
 
         let mut k_shelf = Biquad::identity();
-        k_shelf.update("highShelving", 1681.97, 4.0, 0.7071, DSP_SAMPLE_RATE);
+        k_shelf.update("highShelving", 1681.97, 4.0, std::f32::consts::FRAC_1_SQRT_2, DSP_SAMPLE_RATE);
         let mut k_hpf = Biquad::identity();
         k_hpf.update("highPass", 38.13, 0.0, 0.5, DSP_SAMPLE_RATE);
 
@@ -617,13 +624,13 @@ impl MicDspProcessor {
         // Rich 145Hz proximity chest warmth + 380Hz boxy room cut + 2.8kHz broadcast presence + gentle 7.8kHz air balance
         let w = cfg.broadcast.warmth_amount.clamp(0.0, 1.0);
         self.sm7b_chest
-            .update("lowShelving", 145.0, 5.5 * w, 0.7071, DSP_SAMPLE_RATE);
+            .update("lowShelving", 145.0, 5.5 * w, std::f32::consts::FRAC_1_SQRT_2, DSP_SAMPLE_RATE);
         self.sm7b_mud
             .update("peakingEQ", 380.0, -4.5 * w, 1.15, DSP_SAMPLE_RATE);
         self.sm7b_presence
             .update("peakingEQ", 2800.0, 3.0 * w, 0.85, DSP_SAMPLE_RATE);
         self.sm7b_smooth
-            .update("highShelving", 7800.0, -2.5 * w, 0.7071, DSP_SAMPLE_RATE);
+            .update("highShelving", 7800.0, -2.5 * w, std::f32::consts::FRAC_1_SQRT_2, DSP_SAMPLE_RATE);
 
         for i in 0..10 {
             if let Some(band) = cfg.filters.get(i) {
@@ -1137,13 +1144,21 @@ struct LinearResampler {
 
 impl LinearResampler {
     fn new(src_rate: u32, dst_rate: u32) -> Self {
+        let safe_src = src_rate.max(1);
+        let safe_dst = dst_rate.max(1);
         let mut aa_lpf = Biquad::identity();
-        if src_rate != dst_rate {
-            let min_sr = src_rate.min(dst_rate).max(8000) as f32;
-            aa_lpf.update("lowPass", min_sr * 0.43, 0.0, 0.7071, src_rate.max(8000) as f32);
+        if safe_src != safe_dst {
+            let min_sr = safe_src.min(safe_dst).max(8000) as f32;
+            aa_lpf.update(
+                "lowPass",
+                min_sr * 0.43,
+                0.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+                safe_src.max(8000) as f32,
+            );
         }
         Self {
-            ratio: src_rate as f64 / dst_rate.max(1) as f64,
+            ratio: safe_src as f64 / safe_dst as f64,
             pos: 0.0,
             prev: 0.0,
             aa_lpf,
@@ -2455,7 +2470,7 @@ impl MicEngine {
         }
 
         self.mark_recovering(true, Some(&format!("Reconnecting mic ({reason})...")));
-        match self.start(req_in, req_out) {
+        match self.start_internal(req_in, req_out, true) {
             Ok(()) => {
                 self.recovering.store(false, Ordering::SeqCst);
                 self.recovery_count.fetch_add(1, Ordering::Relaxed);
@@ -2466,7 +2481,11 @@ impl MicEngine {
                 Ok(msg)
             }
             Err(e) => {
-                self.mark_recovering(true, Some(&format!("Retrying mic recovery: {e}")));
+                if !self.wants_running() {
+                    self.recovering.store(false, Ordering::SeqCst);
+                } else {
+                    self.mark_recovering(true, Some(&format!("Retrying mic recovery: {e}")));
+                }
                 Err(e)
             }
         }
@@ -2485,7 +2504,20 @@ impl MicEngine {
     }
 
     pub fn start(&self, input_name: Option<String>, output_name: Option<String>) -> Result<(), String> {
+        self.start_internal(input_name, output_name, false)
+    }
+
+    fn start_internal(
+        &self,
+        input_name: Option<String>,
+        output_name: Option<String>,
+        require_desired: bool,
+    ) -> Result<(), String> {
         let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if require_desired && !self.desired_running.load(Ordering::SeqCst) {
+            self.recovering.store(false, Ordering::SeqCst);
+            return Err("Mic engine is stopped by user".into());
+        }
         self.stop_unlocked();
         self.desired_running.store(true, Ordering::SeqCst);
         self.stream_error_flag.store(false, Ordering::SeqCst);
