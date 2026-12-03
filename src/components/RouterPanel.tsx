@@ -932,26 +932,39 @@ export default function RouterPanel() {
   return (
     <div className="max-w-[1120px] mx-auto space-y-4 text-zinc-100 select-none pb-6">
       {!hasPreinstalledStreamCable && (
-        <div className="bg-indigo-500/15 border border-indigo-400/35 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div>
-            <span className="font-bold text-indigo-200">
-              1-Time Bundled Driver Setup:
-            </span>{" "}
-            <span className="text-zinc-300">
-              Click once to silently install &amp; pre-name the bundled{" "}
-              <strong>Stream Audio (Streamer Kit)</strong> virtual cable (keeps your Realtek headset untouched).
-            </span>
+        <div className="bg-indigo-500/15 border border-indigo-400/35 rounded-xl px-4 py-3 flex flex-col gap-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <span className="font-bold text-indigo-200">
+                1-Time Bundled Driver Setup:
+              </span>{" "}
+              <span className="text-zinc-300">
+                Click once to silently install &amp; pre-name the bundled{" "}
+                <strong>Stream Audio (Streamer Kit)</strong> virtual cable (keeps your Realtek headset untouched).
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={provisioningDriver}
+              onClick={handleInstallBundledDriver}
+              className="px-3.5 py-1.5 rounded-lg bg-[#5b6ef5] hover:bg-[#4b5ee6] disabled:opacity-60 disabled:cursor-wait font-bold text-white"
+            >
+              {provisioningDriver
+                ? "Installing Stream Audio Driver..."
+                : "Install Stream Audio Driver"}
+            </button>
           </div>
-          <button
-            type="button"
-            disabled={provisioningDriver}
-            onClick={handleInstallBundledDriver}
-            className="px-3.5 py-1.5 rounded-lg bg-[#5b6ef5] hover:bg-[#4b5ee6] font-bold text-white"
-          >
-            {provisioningDriver
-              ? "Installing Stream Audio Driver..."
-              : "Install Stream Audio Driver"}
-          </button>
+          {renameFeedback && (
+            <div
+              className={`text-[11px] rounded-lg px-2.5 py-1.5 border ${
+                renameFeedback.ok
+                  ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-200"
+                  : "bg-rose-500/15 border-rose-400/35 text-rose-200"
+              }`}
+            >
+              {renameFeedback.msg}
+            </div>
+          )}
         </div>
       )}
       {/* TOP CONSOLE HEADER BAR */}

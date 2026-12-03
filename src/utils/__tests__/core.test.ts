@@ -382,6 +382,21 @@ describe("Mic latency telemetry modes", () => {
       const metersOn = await rt.invoke<{ monitoring: boolean }>("get_mic_meters");
       expect(metersOn.monitoring).toBe(true);
 
+      // Verify switching Raw (bypass: true) vs Filtered (bypass: false) keeps live monitoring active
+      const prof = await rt.invoke<{ settings: Record<string, unknown> }>("get_mic_profile");
+      await rt.invoke("update_mic_settings", {
+        settings: { ...prof.settings, bypass: true },
+        persist: false,
+      });
+      const rawMeters = await rt.invoke<{ monitoring: boolean }>("get_mic_meters");
+      expect(rawMeters.monitoring).toBe(true);
+      await rt.invoke("update_mic_settings", {
+        settings: { ...prof.settings, bypass: false },
+        persist: false,
+      });
+      const filteredMeters = await rt.invoke<{ monitoring: boolean }>("get_mic_meters");
+      expect(filteredMeters.monitoring).toBe(true);
+
       const off = await rt.invoke<boolean>("toggle_mic_monitor");
       expect(off).toBe(false);
       const metersOff = await rt.invoke<{ monitoring: boolean }>("get_mic_meters");

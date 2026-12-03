@@ -748,6 +748,13 @@ export default function MicPanel() {
     setError(null);
     try {
       if (!meters.running && !meters.monitoring) {
+        // When the mic filter is OFF and the user clicks "Hear Myself", start in Raw (bypassed)
+        // mode so they hear their unfiltered mic first and can A/B compare against the AI filter.
+        if (settings && !settings.bypass) {
+          const rawSettings: MicDspSettings = { ...settings, bypass: true };
+          setSettings(rawSettings);
+          await invoke("update_mic_settings", { settings: rawSettings, persist: false });
+        }
         await invoke("start_mic_engine", {
           inputDevice: selectedInput || null,
           outputDevice: selectedOutput === "None (Metering Only)" ? null : selectedOutput,
@@ -1422,21 +1429,27 @@ export default function MicPanel() {
             <span>LIVE MONITOR</span>
             <span
               className={`font-mono ${
-                meters.monitoring ? "text-cyan-400" : "text-zinc-500"
+                !meters.monitoring
+                  ? "text-zinc-500"
+                  : settings.bypass
+                  ? "text-amber-300"
+                  : "text-cyan-400"
               }`}
             >
-              {meters.monitoring ? "LIVE" : "OFF"}
+              {!meters.monitoring ? "OFF" : settings.bypass ? "RAW MIC" : "FILTERED"}
             </span>
           </div>
-          <div className="bg-[#232730] border border-white/10 rounded-lg p-1.5 flex flex-col h-[74px]">
+          <div className="bg-[#232730] border border-white/10 rounded-lg p-1.5 flex flex-col gap-1 h-[74px]">
             <button
               type="button"
               onClick={handleToggleMonitor}
               disabled={togglingMonitor}
-              title="Hear your live processed AI mic in your default headphones or speakers in real time"
-              className={`flex-1 rounded flex flex-col items-center justify-center gap-1 px-2 text-[11px] font-semibold transition disabled:opacity-60 disabled:cursor-wait ${
+              title="Hear your live mic in your default headphones or speakers in real time"
+              className={`flex-1 rounded flex flex-col items-center justify-center gap-0.5 px-2 text-[11px] font-semibold transition disabled:opacity-60 disabled:cursor-wait ${
                 meters.monitoring
-                  ? "bg-cyan-600/90 hover:bg-cyan-500 text-white shadow-inner shadow-cyan-300/20"
+                  ? settings.bypass
+                    ? "bg-amber-600/80 hover:bg-amber-500 text-white shadow-inner shadow-amber-300/20"
+                    : "bg-cyan-600/90 hover:bg-cyan-500 text-white shadow-inner shadow-cyan-300/20"
                   : "bg-[#2d323e] hover:bg-[#383e4c] text-zinc-200"
               }`}
             >
@@ -1447,14 +1460,26 @@ export default function MicPanel() {
                 <Headphones className="w-3.5 h-3.5" />
                 <span>{meters.monitoring ? "Stop Hearing" : "Hear Myself"}</span>
               </div>
-              <span
-                className={`text-[9.5px] font-normal ${
-                  meters.monitoring ? "text-cyan-100" : "text-zinc-400"
+              {!meters.monitoring && (
+                <span className="text-[9.5px] font-normal text-zinc-400">
+                  Compare raw vs filtered live
+                </span>
+              )}
+            </button>
+            {meters.monitoring && (
+              <button
+                type="button"
+                onClick={() => pushSettings({ ...settings, bypass: !settings.bypass }, false)}
+                title="Flip between Raw unfiltered mic and Filtered AI mic while listening"
+                className={`rounded py-0.5 px-2 text-[10px] font-bold transition border ${
+                  settings.bypass
+                    ? "bg-cyan-500/20 hover:bg-cyan-500/30 border-cyan-400/40 text-cyan-200"
+                    : "bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/40 text-amber-200"
                 }`}
               >
-                {meters.monitoring ? "Listening live in headset" : "Live processed sidetone"}
-              </span>
-            </button>
+                {settings.bypass ? "Switch to Filtered Mic" : "Switch to Raw Mic"}
+              </button>
+            )}
           </div>
         </div>
       </div>

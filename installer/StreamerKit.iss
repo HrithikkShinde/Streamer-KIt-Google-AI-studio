@@ -14,6 +14,7 @@ AllowNoIcons=yes
 OutputDir=output
 OutputBaseFilename=StreamerKit-Setup-{#MyAppVersion}
 SetupIconFile=..\src-tauri\icons\icon.ico
+InfoBeforeFile=INSTALL_INFO.txt
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -29,7 +30,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "installstreamcable"; Description: "Install legacy bundled Hi-Fi Cable driver (optional — VB-Audio Virtual Cable is recommended instead)"; GroupDescription: "Audio Drivers:"; Flags: unchecked
+Name: "installstreamcable"; Description: "Install & sync Stream Audio (Streamer Kit) virtual cable (recommended — auto-skips if already installed)"; GroupDescription: "Audio Drivers:"
 
 [Files]
 Source: "..\StreamerKit.exe"; DestDir: "{app}"; Flags: ignoreversion

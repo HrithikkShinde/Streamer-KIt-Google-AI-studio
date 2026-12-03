@@ -1,4 +1,4 @@
-# Streamer Kit — Bundled WHQL Stream Audio Virtual Driver Silent Installer, Auto-Renamer & Bit-Perfect 48 kHz Syncer
+﻿# Streamer Kit — Bundled WHQL Stream Audio Virtual Driver Silent Installer, Auto-Renamer & Bit-Perfect 48 kHz Syncer
 # Safe to bundle and invoke from NSIS / InnoSetup / WiX installers or first-run provisioning.
 param(
     [Alias("CustomName")]
@@ -23,16 +23,16 @@ if ($CustomAdapter -notmatch '^[A-Za-z0-9 _\-\(\)\./&\+]{1,64}$') {
 # 1. Ensure Administrator privileges (standard Windows driver installation UAC prompt)
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    $env:STREAMER_KIT_DRIVER_SCRIPT = $PSCommandPath
-    $env:STREAMER_KIT_CUSTOM_DESC = $CustomDesc
-    $env:STREAMER_KIT_CUSTOM_ADAPTER = $CustomAdapter
+    $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     $elevArgs = @(
         "-NoProfile",
         "-ExecutionPolicy", "Bypass",
         "-WindowStyle", "Hidden",
-        "-Command", "& `$env:STREAMER_KIT_DRIVER_SCRIPT -CustomDesc `$env:STREAMER_KIT_CUSTOM_DESC -CustomAdapter `$env:STREAMER_KIT_CUSTOM_ADAPTER"
+        "-File", ('"{0}"' -f $PSCommandPath),
+        "-CustomDesc", ('"{0}"' -f $CustomDesc),
+        "-CustomAdapter", ('"{0}"' -f $CustomAdapter)
     )
-    $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $elevArgs -Verb RunAs -Wait -PassThru
+    $proc = Start-Process -FilePath $psExe -ArgumentList $elevArgs -Verb RunAs -Wait -PassThru
     exit $proc.ExitCode
 }
 
