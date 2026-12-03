@@ -1713,10 +1713,13 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
-            // Apply startup tray/taskbar visibility rules
+            // Apply startup tray/taskbar visibility rules.
+            // Only start minimized to tray when Windows auto-started the app (--autostart)
+            // so manual launches from the desktop/Start Menu always show the window.
+            let launched_via_autostart = std::env::args().any(|a| a.eq_ignore_ascii_case("--autostart"));
             let start_cfg = app_settings_setup.get();
             if let Some(main_win) = app.get_webview_window("main") {
-                if start_cfg.start_minimized_to_tray {
+                if start_cfg.start_minimized_to_tray && launched_via_autostart {
                     let _ = main_win.set_skip_taskbar(true);
                     let _ = main_win.hide();
                 } else if start_cfg.always_hide_from_taskbar {

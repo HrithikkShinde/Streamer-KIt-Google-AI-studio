@@ -458,6 +458,62 @@ pub fn get_or_set_physical_mic_volume(
     None
 }
 
+pub fn extract_startup_exe_path(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('\0').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end_quote) = rest.find('"') {
+            return rest[..end_quote].trim().to_string();
+        }
+        return rest.trim().to_string();
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+pub fn format_startup_command(exe_path: &str) -> String {
+    format!("\"{}\" --autostart", exe_path.trim().trim_matches('"'))
+}
+
+#[cfg(windows)]
+fn clear_startup_approved_block() {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+    };
+
+    let subkey: Vec<u16> =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+    let val_name: Vec<u16> = "StreamerKit"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn sync_windows_startup_registry(
     enable: bool,
@@ -494,6 +550,7 @@ pub fn sync_windows_startup_registry(
 
         let op_result: Result<(), String> = if enable {
             let mut skip_write = false;
+            let mut target_exe_override: Option<String> = None;
             if preserve_existing_valid_path {
                 let mut buf = vec![0u8; 1024];
                 let mut len = buf.len() as u32;
@@ -513,20 +570,31 @@ pub fn sync_windows_startup_registry(
                         .chunks_exact(2)
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))
                         .collect();
-                    let existing = String::from_utf16_lossy(&wide)
+                    let raw_existing = String::from_utf16_lossy(&wide)
                         .trim_end_matches('\0')
                         .trim()
-                        .trim_matches('"')
                         .to_string();
-                    if !existing.is_empty() && std::path::Path::new(&existing).exists() {
-                        skip_write = true;
+                    let existing_exe = extract_startup_exe_path(&raw_existing);
+                    if !existing_exe.is_empty() && std::path::Path::new(&existing_exe).exists() {
+                        if raw_existing.to_ascii_lowercase().contains("--autostart") {
+                            skip_write = true;
+                        } else {
+                            // Upgrade legacy Run entry in-place to include --autostart without clobbering Program Files path
+                            target_exe_override = Some(existing_exe);
+                        }
                     }
                 }
             }
             if !skip_write {
-                match std::env::current_exe() {
-                    Ok(exe_path) => {
-                        let cmd = format!("\"{}\"", exe_path.display());
+                let exe_str_res = match target_exe_override {
+                    Some(existing) => Ok(existing),
+                    None => std::env::current_exe()
+                        .map(|p| p.display().to_string())
+                        .map_err(|e| format!("Could not locate StreamerKit executable path: {e}")),
+                };
+                match exe_str_res {
+                    Ok(exe_str) => {
+                        let cmd = format_startup_command(&exe_str);
                         let wide_val = to_wide_null(&cmd);
                         let byte_slice = std::slice::from_raw_parts(
                             wide_val.as_ptr() as *const u8,
@@ -545,10 +613,13 @@ pub fn sync_windows_startup_registry(
                                 set_res.0
                             ))
                         } else {
+                            if !preserve_existing_valid_path {
+                                clear_startup_approved_block();
+                            }
                             Ok(())
                         }
                     }
-                    Err(e) => Err(format!("Could not locate StreamerKit executable path: {e}")),
+                    Err(e) => Err(e),
                 }
             } else {
                 Ok(())
@@ -838,6 +909,27 @@ mod tests {
     fn parse_backup_json_rejects_invalid_and_unsupported_versions() {
         assert!(parse_backup_json("not json").is_err());
         assert!(parse_backup_json(r#"{"schema_version":99}"#).is_err());
+    }
+
+    #[test]
+    fn startup_command_parser_handles_quoted_and_autostart_args() {
+        assert_eq!(
+            extract_startup_exe_path(r#""C:\Program Files\Streamer Kit\StreamerKit.exe" --autostart"#),
+            r"C:\Program Files\Streamer Kit\StreamerKit.exe"
+        );
+        assert_eq!(
+            extract_startup_exe_path(r#""C:\Program Files\Streamer Kit\StreamerKit.exe""#),
+            r"C:\Program Files\Streamer Kit\StreamerKit.exe"
+        );
+        assert_eq!(
+            extract_startup_exe_path(r"C:\StreamerKit\StreamerKit.exe --autostart"),
+            r"C:\StreamerKit\StreamerKit.exe"
+        );
+        assert_eq!(extract_startup_exe_path("   "), "");
+        assert_eq!(
+            format_startup_command(r"C:\Program Files\Streamer Kit\StreamerKit.exe"),
+            r#""C:\Program Files\Streamer Kit\StreamerKit.exe" --autostart"#
+        );
     }
 }
 
