@@ -5,6 +5,7 @@ mod router;
 mod server;
 mod settings;
 mod sha256;
+mod tray_icon;
 mod updater;
 
 use chat::{ChatAggregator, ChatConfig, ChatMessage, ChatOverlayState, ChatStatus};
@@ -37,7 +38,6 @@ use updater::{
     UpdateCheckResult,
 };
 use tauri::{
-    image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WindowEvent,
@@ -1953,10 +1953,15 @@ pub fn run() {
                 ],
             )?;
 
-            let tray_img = app
-                .default_window_icon()
-                .cloned()
-                .or_else(|| Image::from_bytes(include_bytes!("../icons/icon.png")).ok());
+            let tray_icons = Arc::new(tray_icon::MicTrayIconSet::new(32));
+            let initial_tray_state = if mic_setup.is_muted() {
+                tray_icon::MicTrayVisualState::Muted
+            } else if mic_setup.is_running() {
+                tray_icon::MicTrayVisualState::LiveIdle
+            } else {
+                tray_icon::MicTrayVisualState::Stopped
+            };
+            let tray_img = Some(tray_icons.icon_owned(initial_tray_state));
 
             let cfg_for_menu = app_settings_setup.clone();
             let mic_for_menu = mic_setup.clone();
@@ -1971,7 +1976,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&tray_menu)
-                .tooltip("Streamer Kit — AI Mic, Router & Ghost Chat")
+                .tooltip(initial_tray_state.tooltip())
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                     "open" => {
@@ -2063,6 +2068,68 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon);
             }
             let _tray = tray_builder.build(app)?;
+
+            // Live Discord-style dynamic Tray & Taskbar mic status icon watcher:
+            // blinks/glows bright green when speaking, turns crimson-red with slash when muted,
+            // indigo-cyan when live & idle, amber when reconnecting, and slate when stopped.
+            {
+                let handle_icon = handle.clone();
+                let mic_icon = mic_setup.clone();
+                let icons_watcher = tray_icons.clone();
+                tauri::async_runtime::spawn(async move {
+                    use std::time::{Duration, Instant};
+                    const SPEECH_HOLD: Duration = Duration::from_millis(240);
+                    let mut last_state = initial_tray_state;
+                    let mut last_speech_at: Option<Instant> = None;
+                    let mut last_main_visible = false;
+                    let mut interval = tokio::time::interval(Duration::from_millis(60));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                    loop {
+                        interval.tick().await;
+                        let next_state = if mic_icon.is_muted() {
+                            last_speech_at = None;
+                            tray_icon::MicTrayVisualState::Muted
+                        } else if mic_icon.is_recovering() {
+                            last_speech_at = None;
+                            tray_icon::MicTrayVisualState::Recovering
+                        } else if !mic_icon.is_running() {
+                            last_speech_at = None;
+                            tray_icon::MicTrayVisualState::Stopped
+                        } else if mic_icon.is_speaking_for_tray() {
+                            last_speech_at = Some(Instant::now());
+                            tray_icon::MicTrayVisualState::Speaking
+                        } else if last_speech_at.is_some_and(|t| t.elapsed() < SPEECH_HOLD) {
+                            tray_icon::MicTrayVisualState::Speaking
+                        } else {
+                            tray_icon::MicTrayVisualState::LiveIdle
+                        };
+
+                        let main_visible = handle_icon
+                            .get_webview_window("main")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false);
+
+                        if next_state != last_state {
+                            last_state = next_state;
+                            if let Some(tray) = handle_icon.tray_by_id("main-tray") {
+                                let _ = tray.set_icon(Some(icons_watcher.icon_owned(next_state)));
+                                let _ = tray.set_tooltip(Some(next_state.tooltip()));
+                            }
+                            if main_visible {
+                                if let Some(win) = handle_icon.get_webview_window("main") {
+                                    let _ = win.set_icon(icons_watcher.icon_owned(next_state));
+                                }
+                            }
+                        } else if main_visible && !last_main_visible {
+                            if let Some(win) = handle_icon.get_webview_window("main") {
+                                let _ = win.set_icon(icons_watcher.icon_owned(last_state));
+                            }
+                        }
+                        last_main_visible = main_visible;
+                    }
+                });
+            }
 
             // 0. Deferred AI Mic auto-start (off the main thread, strictly after AudioRouter exists)
             if let Some((auto_in, auto_out)) = mic_setup.auto_start_devices() {

@@ -1990,6 +1990,21 @@ impl MicEngine {
             && f32::from_bits(self.vad_prob_bits.load(Ordering::Relaxed)) > 0.42
     }
 
+    /// Returns true when the AI Mic engine is live, unmuted, and actively transmitting
+    /// audible voice output (works in both AI-filtered and Bypass/Raw modes).
+    pub fn is_speaking_for_tray(&self) -> bool {
+        if !self.running.load(Ordering::Relaxed) || self.muted.load(Ordering::Relaxed) {
+            return false;
+        }
+        let out_db = f32::from_bits(self.output_db_bits.load(Ordering::Relaxed));
+        if !out_db.is_finite() || out_db <= -44.0 {
+            return false;
+        }
+        (self.gate_open.load(Ordering::Relaxed)
+            && f32::from_bits(self.vad_prob_bits.load(Ordering::Relaxed)) > 0.35)
+            || out_db > -34.0
+    }
+
     pub fn get_meters(&self) -> MicMeterSnapshot {
         let is_running = self.running.load(Ordering::Relaxed);
         let is_recovering = self.recovering.load(Ordering::Relaxed);
@@ -3869,6 +3884,35 @@ mod dsp_probe {
         assert_eq!(snap.vad_prob, 0.0);
         assert_eq!(snap.gain_reduction_db, 0.0);
         assert!(!engine.is_voice_active());
+        assert!(!engine.is_speaking_for_tray());
+    }
+
+    #[test]
+    fn tray_speaking_indicator_tracks_live_audible_voice_and_mute() {
+        let engine = MicEngine::new();
+        assert!(!engine.is_speaking_for_tray());
+
+        engine.running.store(true, Ordering::Relaxed);
+        engine.gate_open.store(true, Ordering::Relaxed);
+        engine.vad_prob_bits.store(0.85_f32.to_bits(), Ordering::Relaxed);
+        engine.output_db_bits.store((-60.0_f32).to_bits(), Ordering::Relaxed);
+        // Silent output must not glow green
+        assert!(!engine.is_speaking_for_tray());
+
+        // Audible voice output glows green
+        engine.output_db_bits.store((-22.0_f32).to_bits(), Ordering::Relaxed);
+        assert!(engine.is_speaking_for_tray());
+
+        // Muting immediately suppresses speaking glow
+        engine.set_muted(true);
+        assert!(!engine.is_speaking_for_tray());
+        engine.set_muted(false);
+
+        // Bypass-style loud speech still lights up even if VAD is low
+        engine.gate_open.store(false, Ordering::Relaxed);
+        engine.vad_prob_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        engine.output_db_bits.store((-24.0_f32).to_bits(), Ordering::Relaxed);
+        assert!(engine.is_speaking_for_tray());
     }
 
     #[test]
