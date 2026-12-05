@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import { isInteractiveRuntime, safeInvoke as invoke } from "../utils/tauriBridge";
+import {
+  isInteractiveRuntime,
+  safeInvoke as invoke,
+  safeListen as listen,
+} from "../utils/tauriBridge";
 import {
   Headphones,
   Radio,
@@ -498,10 +502,24 @@ export default function RouterPanel() {
         });
     }, 2500);
 
+    const unlistenRouter = listen<RouterState>("router-state-updated", (ev) => {
+      if (cancelled) return;
+      if (
+        activeMutationsRef.current > 0 ||
+        Date.now() - lastLocalEditMsRef.current < 350
+      ) {
+        return;
+      }
+      routerStateCache = ev.payload;
+      stateRef.current = ev.payload;
+      setState(ev.payload);
+    });
+
     return () => {
       cancelled = true;
       clearInterval(meterTimer);
       clearInterval(sessionTimer);
+      unlistenRouter.then((f) => f()).catch(() => {});
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;

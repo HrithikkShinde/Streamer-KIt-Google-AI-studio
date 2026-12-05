@@ -28,6 +28,7 @@ import ChatPanel from "./components/ChatPanel";
 import MusicPanel from "./components/MusicPanel";
 import SettingsPanel from "./components/SettingsPanel";
 import ChatOverlayWindow from "./components/ChatOverlayWindow";
+import VolumeMixerWindow from "./components/VolumeMixerWindow";
 import type {
   AudioRecoveryEvent,
   ChatConfig,
@@ -57,6 +58,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<Tab>("mic");
   const [flight, setFlight] = useState<FlightCheckStatus | null>(null);
   const [webOverlay, setWebOverlay] = useState<ChatOverlayState | null>(null);
+  const [webVolumeMixerOpen, setWebVolumeMixerOpen] = useState(false);
   const [updateAvailableTag, setUpdateAvailableTag] = useState<string | null>(null);
   const [recoveryToast, setRecoveryToast] = useState<AudioRecoveryEvent | null>(null);
   const [streamerToast, setStreamerToast] = useState<StreamerModeStatus | null>(null);
@@ -143,6 +145,24 @@ export default function App() {
         setStreamerToast(null);
       }, 5000);
     });
+    const unlistenNav = listen<string>("navigate-tab", (ev) => {
+      if (cancelled) return;
+      const target = ev.payload;
+      if (
+        target === "mic" ||
+        target === "router" ||
+        target === "chat" ||
+        target === "music" ||
+        target === "settings"
+      ) {
+        setActiveTab(target);
+      }
+    });
+    const unlistenMixerVis = !inDesktopRuntime
+      ? listen<boolean>("volume-mixer-visibility", (ev) => {
+          if (!cancelled) setWebVolumeMixerOpen(ev.payload);
+        })
+      : Promise.resolve(() => {});
     invoke<UpdateCheckResult>("check_for_updates")
       .then((res) => {
         if (!cancelled && res.update_available && res.latest) {
@@ -165,6 +185,8 @@ export default function App() {
       unlistenOv.then((f) => f()).catch(() => {});
       unlistenRec.then((f) => f()).catch(() => {});
       unlistenStreamer.then((f) => f()).catch(() => {});
+      unlistenNav.then((f) => f()).catch(() => {});
+      unlistenMixerVis.then((f) => f()).catch(() => {});
     };
   }, [canRunRuntime, inDesktopRuntime]);
 
@@ -354,17 +376,26 @@ export default function App() {
                 <span className="font-mono">Alt+M</span> mute right here.
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                invoke("set_chat_overlay_visible", { visible: !(webOverlay?.visible ?? false) }).catch(
-                  () => {}
-                )
-              }
-              className="px-2.5 py-1 rounded-lg bg-emerald-600/30 hover:bg-emerald-600/45 border border-emerald-400/40 text-[11px] font-bold text-emerald-100 transition"
-            >
-              {webOverlay?.visible ? "Hide Live Ghost HUD" : "Show Live Ghost HUD"}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setWebVolumeMixerOpen((open) => !open)}
+                className="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/45 border border-indigo-400/40 text-[11px] font-bold text-indigo-100 transition whitespace-nowrap shrink-0"
+              >
+                {webVolumeMixerOpen ? "Hide Tray Volume Mixer" : "Try Tray Volume Mixer"}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  invoke("set_chat_overlay_visible", { visible: !(webOverlay?.visible ?? false) }).catch(
+                    () => {}
+                  )
+                }
+                className="px-2.5 py-1 rounded-lg bg-emerald-600/30 hover:bg-emerald-600/45 border border-emerald-400/40 text-[11px] font-bold text-emerald-100 transition whitespace-nowrap shrink-0"
+              >
+                {webOverlay?.visible ? "Hide Live Ghost HUD" : "Show Live Ghost HUD"}
+              </button>
+            </div>
           </div>
         )}
         {flight && (
@@ -571,11 +602,25 @@ export default function App() {
       {/* Embedded Live Ghost HUD Preview in Web Sandbox Mode */}
       {!inDesktopRuntime && webOverlay?.visible && (
         <div
-          className={`fixed bottom-5 right-5 w-[350px] h-[310px] z-50 rounded-2xl overflow-hidden ${
+          className={`fixed bottom-5 right-5 w-[350px] h-[310px] z-40 rounded-2xl overflow-hidden ${
             webOverlay.clickthrough ? "pointer-events-none" : "pointer-events-auto shadow-2xl"
           }`}
         >
           <ChatOverlayWindow embedded />
+        </div>
+      )}
+
+      {/* Embedded Tray Volume Mixer Preview in Web Sandbox Mode */}
+      {!inDesktopRuntime && webVolumeMixerOpen && (
+        <div className="fixed bottom-5 right-5 z-50">
+          <VolumeMixerWindow
+            embedded
+            onClose={() => setWebVolumeMixerOpen(false)}
+            onOpenFullMixer={() => {
+              setWebVolumeMixerOpen(false);
+              setActiveTab("router");
+            }}
+          />
         </div>
       )}
     </div>

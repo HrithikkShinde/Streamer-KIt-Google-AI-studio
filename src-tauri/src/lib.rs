@@ -77,6 +77,90 @@ fn restore_main_window(app: &AppHandle, always_hide_taskbar: bool) {
     }
 }
 
+fn position_volume_mixer_near_tray(win: &tauri::WebviewWindow) {
+    let win_size = win
+        .outer_size()
+        .unwrap_or(tauri::PhysicalSize::new(560, 368));
+    let margin = 12_i32;
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+        let mut work_area = RECT::default();
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work_area as *mut RECT as *mut core::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+        };
+        if ok {
+            let x = (work_area.right - win_size.width as i32 - margin).max(work_area.left + margin);
+            let y =
+                (work_area.bottom - win_size.height as i32 - margin).max(work_area.top + margin);
+            let _ =
+                win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+            return;
+        }
+    }
+
+    if let Ok(Some(monitor)) = win.primary_monitor() {
+        let pos = monitor.position();
+        let size = monitor.size();
+        let taskbar_pad = 56_i32;
+        let x = (pos.x + size.width as i32 - win_size.width as i32 - margin).max(pos.x + margin);
+        let y = (pos.y + size.height as i32 - win_size.height as i32 - taskbar_pad)
+            .max(pos.y + margin);
+        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+    }
+}
+
+fn show_volume_mixer_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("volume-mixer") {
+        let _ = win.set_skip_taskbar(true);
+        let _ = win.set_always_on_top(true);
+        position_volume_mixer_near_tray(&win);
+        let _ = win.unminimize();
+        let _ = win.show();
+        #[cfg(windows)]
+        if let Ok(raw) = win.hwnd() {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetForegroundWindow, ShowWindow, SW_RESTORE,
+            };
+            let hwnd = HWND(raw.0 as *mut core::ffi::c_void);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        let _ = win.set_focus();
+        let _ = app.emit("volume-mixer-visibility", true);
+    }
+}
+
+fn hide_volume_mixer_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("volume-mixer") {
+        let _ = win.hide();
+    }
+    let _ = app.emit("volume-mixer-visibility", false);
+}
+
+fn toggle_volume_mixer_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("volume-mixer") {
+        if win.is_visible().unwrap_or(false) {
+            hide_volume_mixer_window(app);
+        } else {
+            show_volume_mixer_window(app);
+        }
+    }
+}
+
 #[cfg(windows)]
 struct SingleInstanceGuard {
     mutex_handle: isize,
@@ -880,28 +964,53 @@ fn get_router_meters(state: State<'_, AppState>) -> RouterMeterSnapshot {
 }
 
 #[tauri::command]
+fn open_volume_mixer(app: AppHandle) {
+    show_volume_mixer_window(&app);
+}
+
+#[tauri::command]
+fn hide_volume_mixer(app: AppHandle) {
+    hide_volume_mixer_window(&app);
+}
+
+#[tauri::command]
+fn open_main_router(app: AppHandle, state: State<'_, AppState>) {
+    hide_volume_mixer_window(&app);
+    let c = state.app_settings.get();
+    restore_main_window(&app, c.always_hide_from_taskbar);
+    let _ = app.emit("navigate-tab", "router");
+}
+
+#[tauri::command]
 fn update_router_strip(
+    app: AppHandle,
     state: State<'_, AppState>,
     strip: StripConfig,
     persist: Option<bool>,
 ) -> RouterState {
-    state.router.update_strip(strip, persist.unwrap_or(true))
+    let updated = state.router.update_strip(strip, persist.unwrap_or(true));
+    let _ = app.emit("router-state-updated", &updated);
+    updated
 }
 
 #[tauri::command]
 async fn assign_router_app(
+    app: AppHandle,
     state: State<'_, AppState>,
     app_key: String,
     strip_id: Option<String>,
 ) -> Result<RouterState, String> {
     let router = state.router.clone();
-    tokio::task::spawn_blocking(move || router.set_app_assignment(app_key, strip_id))
+    let updated = tokio::task::spawn_blocking(move || router.set_app_assignment(app_key, strip_id))
         .await
-        .map_err(|e| format!("Failed to assign app strip: {e}"))
+        .map_err(|e| format!("Failed to assign app strip: {e}"))?;
+    let _ = app.emit("router-state-updated", &updated);
+    Ok(updated)
 }
 
 #[tauri::command]
 fn update_router_master(
+    app: AppHandle,
     state: State<'_, AppState>,
     monitor_master_volume: f32,
     stream_master_volume: f32,
@@ -911,7 +1020,7 @@ fn update_router_master(
     auto_duck_enabled: bool,
     persist: Option<bool>,
 ) -> RouterState {
-    state.router.update_master(
+    let updated = state.router.update_master(
         monitor_master_volume,
         stream_master_volume,
         monitor_master_muted,
@@ -919,11 +1028,14 @@ fn update_router_master(
         preview_stream_in_headphones,
         auto_duck_enabled,
         persist.unwrap_or(true),
-    )
+    );
+    let _ = app.emit("router-state-updated", &updated);
+    updated
 }
 
 #[tauri::command]
 async fn update_discord_iem_mode(
+    app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
     pad_db: f32,
@@ -932,11 +1044,13 @@ async fn update_discord_iem_mode(
 ) -> Result<RouterState, String> {
     let router = state.router.clone();
     let do_persist = persist.unwrap_or(true);
-    tokio::task::spawn_blocking(move || {
+    let updated = tokio::task::spawn_blocking(move || {
         router.update_discord_iem_mode(enabled, pad_db, boost_strips, do_persist)
     })
     .await
-    .map_err(|e| format!("Failed to update Discord IEM mode: {e}"))?
+    .map_err(|e| format!("Failed to update Discord IEM mode: {e}"))??;
+    let _ = app.emit("router-state-updated", &updated);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -960,14 +1074,18 @@ fn get_router_audio_urls(state: State<'_, AppState>) -> (String, String, String)
 
 #[tauri::command]
 async fn set_router_stream_cable(
+    app: AppHandle,
     state: State<'_, AppState>,
     device_name: String,
     custom_label: Option<String>,
 ) -> Result<RouterState, String> {
     let router = state.router.clone();
-    tokio::task::spawn_blocking(move || router.set_stream_cable(device_name, custom_label))
-        .await
-        .map_err(|e| format!("Failed to update stream cable: {e}"))
+    let updated =
+        tokio::task::spawn_blocking(move || router.set_stream_cable(device_name, custom_label))
+            .await
+            .map_err(|e| format!("Failed to update stream cable: {e}"))?;
+    let _ = app.emit("router-state-updated", &updated);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1686,6 +1804,14 @@ pub fn run() {
     tauri::Builder::default()
         .manage(state)
         .on_window_event(move |window, event| {
+            if window.label() == "volume-mixer" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let _ = window.app_handle().emit("volume-mixer-visibility", false);
+                }
+                return;
+            }
             if window.label() != "main" {
                 return;
             }
@@ -1780,6 +1906,8 @@ pub fn run() {
 
             // Build Windows System Tray Icon + Context Menu
             let open_item = MenuItem::with_id(app, "open", "Open Streamer Kit", true, None::<&str>)?;
+            let volume_mixer_item =
+                MenuItem::with_id(app, "volume_mixer", "Volume Mixer", true, None::<&str>)?;
             let streamer_mode_item = MenuItem::with_id(
                 app,
                 "toggle_streamer_mode",
@@ -1815,6 +1943,7 @@ pub fn run() {
                 app,
                 &[
                     &open_item,
+                    &volume_mixer_item,
                     &streamer_mode_item,
                     &ghost_hud_item,
                     &mic80_item,
@@ -1848,6 +1977,9 @@ pub fn run() {
                     "open" => {
                         let c = cfg_for_menu.get();
                         restore_main_window(app_handle, c.always_hide_from_taskbar);
+                    }
+                    "volume_mixer" => {
+                        toggle_volume_mixer_window(app_handle);
                     }
                     "toggle_streamer_mode" => {
                         let h = app_handle.clone();
@@ -2572,6 +2704,9 @@ pub fn run() {
             get_router_state_instant,
             refresh_audio_router,
             refresh_router_apps,
+            open_volume_mixer,
+            hide_volume_mixer,
+            open_main_router,
             get_router_meters,
             update_router_strip,
             assign_router_app,

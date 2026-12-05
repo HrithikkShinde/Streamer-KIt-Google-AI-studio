@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capabilities for Streamer Kit windows",
-  "windows": ["main", "chat-overlay"],
+  "windows": ["main", "chat-overlay", "volume-mixer"],
   "permissions": [
     "core:default",
     "core:window:allow-show",

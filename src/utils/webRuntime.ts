@@ -2061,6 +2061,19 @@ class WebSandboxRuntime {
       case "refresh_router_apps":
         return this.getRouterState() as T;
 
+      case "open_volume_mixer":
+        this.emit("volume-mixer-visibility", true);
+        return undefined as T;
+
+      case "hide_volume_mixer":
+        this.emit("volume-mixer-visibility", false);
+        return undefined as T;
+
+      case "open_main_router":
+        this.emit("volume-mixer-visibility", false);
+        this.emit("navigate-tab", "router");
+        return undefined as T;
+
       case "get_router_audio_urls": {
         const base = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:17890";
         return [
@@ -2083,7 +2096,9 @@ class WebSandboxRuntime {
         if (persist) {
           saveStorage(STORAGE_KEY_ROUTER, this.routerConfig);
         }
-        return this.getRouterState() as T;
+        const updated = this.getRouterState();
+        this.emit("router-state-updated", updated);
+        return updated as T;
       }
 
       case "assign_router_app": {
@@ -2097,7 +2112,9 @@ class WebSandboxRuntime {
         }
         this.routerConfig = { ...this.routerConfig, app_assignments: nextAssignments };
         saveStorage(STORAGE_KEY_ROUTER, this.routerConfig);
-        return this.getRouterState() as T;
+        const updated = this.getRouterState();
+        this.emit("router-state-updated", updated);
+        return updated as T;
       }
 
       case "update_router_master": {
@@ -2116,7 +2133,9 @@ class WebSandboxRuntime {
         if (persist) {
           saveStorage(STORAGE_KEY_ROUTER, this.routerConfig);
         }
-        return this.getRouterState() as T;
+        const updated = this.getRouterState();
+        this.emit("router-state-updated", updated);
+        return updated as T;
       }
 
       case "update_discord_iem_mode": {
@@ -2149,7 +2168,9 @@ class WebSandboxRuntime {
         if (persist) {
           saveStorage(STORAGE_KEY_ROUTER, this.routerConfig);
         }
-        return this.getRouterState() as T;
+        const updated = this.getRouterState();
+        this.emit("router-state-updated", updated);
+        return updated as T;
       }
 
       case "set_router_stream_cable": {
@@ -2161,7 +2182,9 @@ class WebSandboxRuntime {
           custom_cable_label: customLabel?.trim() || this.routerConfig.custom_cable_label,
         };
         saveStorage(STORAGE_KEY_ROUTER, this.routerConfig);
-        return this.getRouterState() as T;
+        const updated = this.getRouterState();
+        this.emit("router-state-updated", updated);
+        return updated as T;
       }
 
       case "install_bundled_stream_driver": {

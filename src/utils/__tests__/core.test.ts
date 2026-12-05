@@ -416,4 +416,48 @@ describe("Mic latency telemetry modes", () => {
   });
 });
 
+describe("Tray Volume Mixer window & cross-window sync", () => {
+  it("emits visibility, navigation, and router-state-updated sync events", async () => {
+    const rt = getWebSandboxRuntime();
+    const visEvents: boolean[] = [];
+    const navEvents: string[] = [];
+    const routerEvents: RouterState[] = [];
+
+    const uVis = await rt.listen<boolean>("volume-mixer-visibility", (ev) =>
+      visEvents.push(ev.payload)
+    );
+    const uNav = await rt.listen<string>("navigate-tab", (ev) =>
+      navEvents.push(ev.payload)
+    );
+    const uRouter = await rt.listen<RouterState>("router-state-updated", (ev) =>
+      routerEvents.push(ev.payload)
+    );
+
+    try {
+      await rt.invoke("open_volume_mixer");
+      await rt.invoke("hide_volume_mixer");
+      await rt.invoke("open_main_router");
+      expect(visEvents).toEqual([true, false, false]);
+      expect(navEvents).toEqual(["router"]);
+
+      const initial = await rt.invoke<RouterState>("get_router_state_instant");
+      const strip0 = initial.strips[0];
+      await rt.invoke("update_router_strip", {
+        strip: { ...strip0, monitor_volume: 0.42 },
+        persist: false,
+      });
+      expect(routerEvents.length).toBeGreaterThanOrEqual(1);
+      expect(routerEvents[routerEvents.length - 1].strips[0].monitor_volume).toBeCloseTo(
+        0.42,
+        4
+      );
+    } finally {
+      uVis();
+      uNav();
+      uRouter();
+    }
+  });
+});
+
+
 
